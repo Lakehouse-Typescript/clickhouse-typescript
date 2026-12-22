@@ -1,0 +1,188 @@
+export type EnumTypeName = 'Enum8' | 'Enum16';
+export type EnumDataType = `${EnumTypeName}(${string})`;
+
+export interface EnumValueDefinition {
+  readonly name: string;
+  readonly value: number;
+}
+
+export interface EnumTypeInfo {
+  readonly name: EnumTypeName;
+  readonly width: 8 | 16;
+  readonly values: readonly EnumValueDefinition[];
+  readonly byName: ReadonlyMap<string, number>;
+  readonly byValue: ReadonlyMap<number, string>;
+}
+
+export function isEnumDataType(value: string): value is EnumDataType {
+  return enumTypeInfo(value) !== undefined;
+}
+
+export function enumDataType(
+  name: EnumTypeName,
+  values: readonly EnumValueDefinition[],
+): EnumDataType {
+  const type = `${name}(${[...values].sort((left, right) => left.value - right.value).map(({ name: label, value }) =>
+    `'${escapeEnumLabel(label)}' = ${value}`,
+  ).join(', ')})`;
+  if (enumTypeInfo(type) === undefined) throw new Error(`Invalid ${name} definition`);
+  return type as EnumDataType;
+}
+
+export function enumTypeInfo(type: string): EnumTypeInfo | undefined {
+  const opening = /^(Enum8|Enum16)\(/.exec(type);
+  if (opening === null || !type.endsWith(')')) return undefined;
+
+  const name = opening[1] as EnumTypeName;
+  const width = name === 'Enum8' ? 8 : 16;
+  const minimum = width === 8 ? -128 : -32_768;
+  const maximum = width === 8 ? 127 : 32_767;
+  const limit = type.length - 1;
+  let position = opening[0].length;
+  const values: EnumValueDefinition[] = [];
+  const byName = new Map<string, number>();
+  const byValue = new Map<number, string>();
+
+  const skipWhitespace = (): void => {
+    while (position < limit && /\s/.test(type[position] ?? '')) position += 1;
+  };
+
+  skipWhitespace();
+  if (position === limit) return undefined;
+  while (position < limit) {
+    skipWhitespace();
+    const parsedLabel = parseEnumLabel(type, position, limit);
+    if (parsedLabel === undefined) return undefined;
+    const label = parsedLabel.value;
+    position = parsedLabel.position;
+    skipWhitespace();
+    if (type[position] !== '=') return undefined;
+    position += 1;
+    skipWhitespace();
+
+    const valueStart = position;
+    if (type[position] === '-' || type[position] === '+') position += 1;
+    const digitsStart = position;
+    while (position < limit && /[0-9]/.test(type[position] ?? '')) position += 1;
+    if (position === digitsStart) return undefined;
+    const value = Number(type.slice(valueStart, position));
+    if (
+      !Number.isSafeInteger(value) || value < minimum || value > maximum ||
+      byName.has(label) || byValue.has(value)
+    ) return undefined;
+    values.push({ name: label, value });
+    byName.set(label, value);
+    byValue.set(value, label);
+
+    skipWhitespace();
+    if (position === limit) break;
+    if (type[position] !== ',') return undefined;
+    position += 1;
+    skipWhitespace();
+    if (position === limit) break;
+  }
+  if (values.length === 0 || position !== limit) return undefined;
+  return { name, width, values, byName, byValue };
+}
+
+export function enumCodeForValue(type: string, value: unknown): number {
+  const info = enumTypeInfo(enumTypeDefinition(type));
+  if (info === undefined) throw new Error(`Invalid Enum type ${type}`);
+  const code = typeof value === 'string'
+    ? info.byName.get(value)
+    : typeof value === 'bigint' && value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER)
+      ? Number(value)
+      : typeof value === 'number' && Number.isSafeInteger(value)
+        ? value
+        : undefined;
+  if (code === undefined || !info.byValue.has(code)) {
+    throw new Error(`Value ${String(value)} is not defined by ${type}`);
+  }
+  return code;
+}
+
+export function enumLabelForValue(type: string, value: unknown): string {
+  const info = enumTypeInfo(enumTypeDefinition(type));
+  if (info === undefined) throw new Error(`Invalid Enum type ${type}`);
+  const code = enumCodeForValue(type, value);
+  const label = info.byValue.get(code);
+  if (label === undefined) throw new Error(`Value ${code} is not defined by ${type}`);
+  return label;
+}
+
+export function enumDefaultValue(type: string): number {
+  const info = enumTypeInfo(enumTypeDefinition(type));
+  if (info === undefined) throw new Error(`Invalid Enum type ${type}`);
+  return info.values[0]!.value;
+}
+
+function enumTypeDefinition(type: string): string {
+  let definition = type;
+  while (
+    (definition.startsWith('Nullable(') || definition.startsWith('LowCardinality(')) &&
+    definition.endsWith(')')
+  ) definition = definition.slice(definition.indexOf('(') + 1, -1);
+  return definition;
+}
+
+function parseEnumLabel(
+  type: string,
+  start: number,
+  limit: number,
+): { readonly value: string; readonly position: number } | undefined {
+  if (type[start] !== "'") return undefined;
+  let position = start + 1;
+  let value = '';
+  while (position < limit) {
+    const character = type[position];
+    if (character === '\\') {
+      const escaped = type[position + 1];
+      if (escaped === undefined || position + 1 >= limit) return undefined;
+      if (escaped === 'x') {
+        const hex = type.slice(position + 2, position + 4);
+        if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+          value += String.fromCharCode(Number.parseInt(hex, 16));
+          position += 4;
+          continue;
+        }
+      }
+      const escapes: Readonly<Record<string, string>> = {
+        '0': '\0', a: '\x07', b: '\b', e: '\x1b', f: '\f', n: '\n', N: '', r: '\r', t: '\t', v: '\v',
+        '\\': '\\', "'": "'",
+      };
+      value += escapes[escaped] ?? escaped;
+      position += 2;
+      continue;
+    }
+    if (character === "'") {
+      if (type[position + 1] === "'") {
+        value += "'";
+        position += 2;
+        continue;
+      }
+      return { value, position: position + 1 };
+    }
+    value += character;
+    position += 1;
+  }
+  return undefined;
+}
+
+function escapeEnumLabel(value: string): string {
+  return value.replace(/[\\'\0-\x1f\x7f]/g, (character) => {
+    switch (character) {
+      case '\0': return '\\0';
+      case '\x07': return '\\a';
+      case '\b': return '\\b';
+      case '\x1b': return '\\e';
+      case '\f': return '\\f';
+      case '\n': return '\\n';
+      case '\r': return '\\r';
+      case '\t': return '\\t';
+      case '\v': return '\\v';
+      case '\\': return '\\\\';
+      case "'": return "\\'";
+      default: return `\\x${character.charCodeAt(0).toString(16).padStart(2, '0')}`;
+    }
+  });
+}

@@ -1,0 +1,59 @@
+{
+  "name": "clickhouse-typescript",
+  "version": "0.1.0",
+  "description": "A TypeScript implementation of ClickHouse's analytical database architecture.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    "./errors": {
+      "types": "./dist/error-catalog.d.ts",
+      "default": "./dist/error-catalog.js"
+    },
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=22.15"
+  },
+  "files": [
+    "dist/",
+    "assets/jieba/",
+    "assets/mecab/",
+    "assets/unicode/",
+    "README.md",
+    "LICENSE",
+    "LICENSE.miniselect.md",
+    "LICENSE.fastops",
+    "LICENSE.pcre",
+    "LICENSE.public-suffix",
+    "vendor/special-math/licenses/"
+  ],
+  "scripts": {
+    "lint": "npm run lint:errors",
+    "lint:errors": "node scripts/check-error-contracts.mjs",
+    "build": "tsc -p tsconfig.json && node scripts/timezone-data.mjs copy && node scripts/function-catalog.mjs copy && node scripts/url-data.mjs copy && node scripts/special-math.mjs copy",
+    "build:special-math": "node scripts/special-math.mjs build",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "start": "node dist/main.js",
+    "dev": "tsx src/main.ts"
+  },
+  "devDependencies": {
+    "@babel/parser": ">=7.29.21",
+    "@types/node": "^24.0.0",
+    "@types/node-zookeeper-client": "^1.1.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@clickhouse/parser": "0.3.0",
+    "apache-arrow": "21.2.0",
+    "lz4js": "0.2.0",
+    "node-zookeeper-client": "^1.2.1",
+    "parquet-wasm": "0.9.0",
+    "re2-wasm": "^1.0.2"
+  }
+}

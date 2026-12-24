@@ -1560,7 +1560,8 @@ export class ClickHouseEngine {
   private readonly topLevelDomainLists: TopLevelDomainLists;
   private readonly replication: ReplicatedMergeTreeRuntime | undefined;
   private readonly ddlQueue: DistributedDdlQueue | undefined;
-  private readonly localNativeHosts: ReadonlySet<string>;
+  private readonly localNativeHosts: Set<string>;
+  private interfacesLoaded = false;
   private readonly localNativePort: number;
   private readonly userFilesPath: string;
 
@@ -1571,11 +1572,8 @@ export class ClickHouseEngine {
     this.userFilesPath = resolve(options.userFilesPath ?? options.configuration?.userFilesPath ?? join(store.root, 'user_files'));
     this.configuration = options.configuration;
     this.clusters = options.configuration?.clusters ?? options.clusters ?? new RemoteClusterRegistry();
-    const interfaceHosts = Object.values(networkInterfaces()).flatMap((addresses) =>
-      addresses?.map(({ address }) => address) ?? [],
-    );
     this.localNativeHosts = new Set([
-      'localhost', '127.0.0.1', '::1', hostname(), ...interfaceHosts,
+      'localhost', '127.0.0.1', '::1', hostname(),
       ...(options.localNativeHost === undefined ? [] : [options.localNativeHost]),
     ].map(normalizeNetworkHost));
     this.localNativePort = options.localNativePort ?? 9000;
@@ -3711,6 +3709,13 @@ export class ClickHouseEngine {
     const normalizedHost = normalizeNetworkHost(host);
     if (this.localNativeHosts.has(normalizedHost)) return true;
     if (isLoopbackNetworkHost(normalizedHost)) return true;
+    if (!this.interfacesLoaded) {
+      for (const addresses of Object.values(networkInterfaces())) {
+        for (const { address } of addresses ?? []) this.localNativeHosts.add(normalizeNetworkHost(address));
+      }
+      this.interfacesLoaded = true;
+      if (this.localNativeHosts.has(normalizedHost)) return true;
+    }
     try {
       const addresses = await lookup(normalizedHost, { all: true, verbatim: true });
       return addresses.some(({ address }) => this.localNativeHosts.has(normalizeNetworkHost(address)));
@@ -29751,7 +29756,10 @@ function inferExpressionType(
         if (types === undefined) return undefined;
         aggregateFunctionDataType(expression.name, types, parameters);
         const layout = timeSeriesSamplesLayout(expression.name, types)!;
-        return layout.mode === 'pairs' ? types[0] : `Array(Tuple(${layout.timestampType}, ${layout.valueType}))` as DataType;
+        if (layout.mode === 'pairs') return types[0];
+        // Widen before the cast so TypeScript skips the cross product of two DataType unions.
+        const result: string = `Array(Tuple(${layout.timestampType}, ${layout.valueType}))`;
+        return result as DataType;
       }
       if (expression.name === 'simplelinearregression') {
         if (expression.arguments.length !== 2) throw new Error('simpleLinearRegression expects two arguments');

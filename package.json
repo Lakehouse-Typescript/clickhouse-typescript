@@ -39,7 +39,8 @@
     "build:special-math": "node scripts/special-math.mjs build",
     "test": "npm run build && node --test test/*.test.mjs",
     "start": "node dist/main.js",
-    "dev": "tsx src/main.ts"
+    "dev": "tsx src/main.ts",
+    "prepack": "npm run build"
   },
   "devDependencies": {
     "@babel/parser": ">=7.29.21",

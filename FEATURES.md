@@ -8,6 +8,7 @@
 ## Run and inspect SQL
 
 - Execute analytical queries from TypeScript, over HTTP or through the native TCP protocol.
+- Use `FORMAT Arrow` for IPC files and `FORMAT ArrowStream` for streaming results.
 - Inspect parsed SQL and analyzed query trees with `EXPLAIN`.
 
 ## Control result delivery

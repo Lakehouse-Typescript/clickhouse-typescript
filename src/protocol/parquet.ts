@@ -1,4 +1,4 @@
-import * as arrow from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import {
   Compression, Table as WasmTable, readParquet, writeParquet, WriterPropertiesBuilder, WriterVersion,
 } from 'parquet-wasm';

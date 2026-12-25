@@ -5,7 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { tableFromIPC } from 'apache-arrow';
+import { tableFromIPC } from 'arrow-typescript';
 import { readParquet } from 'parquet-wasm';
 import { ClickHouseEngine, MergeTreeStore, closeHttpServer, createHttpServer } from '../dist/index.js';
 
@@ -91,7 +91,7 @@ test('Parquet settings control codecs, logical types and missing columns', async
         "', output_format_parquet_date_as_uint16=1, output_format_parquet_fixed_string_as_fixed_byte_array=0, " +
         'output_format_parquet_enum_as_byte_array=0, output_format_parquet_row_group_size=2 FORMAT Parquet');
       const table = tableFromIPC(readParquet(data).intoIPCStream());
-      assert.deepEqual(table.schema.fields.map((field) => String(field.type)), ['Uint16', 'Utf8', 'Int8']);
+      assert.deepEqual(table.schema.fields.map((field) => String(field.type)), ['uint16', 'utf8', 'int8']);
     }
     await request('CREATE TABLE target (A UInt8, c String DEFAULT \'fallback\') ENGINE=Memory');
     const data = await request('SELECT toUInt8(7) AS a FORMAT Parquet');

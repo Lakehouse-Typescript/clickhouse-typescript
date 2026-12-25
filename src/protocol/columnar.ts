@@ -1,5 +1,5 @@
 import { isUtf8 } from 'node:buffer';
-import * as arrow from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import type { QueryResult } from '../sql/engine.js';
 import { DEFAULT_INSERT_VALUE } from '../sql/ast.js';
 import { queryResultColumnValue } from '../sql/result-columns.js';
@@ -93,11 +93,11 @@ function scalarBytes(type: DataType, value: unknown): Buffer {
   return bytes(value);
 }
 
-interface BuiltColumn { readonly field: arrow.Field; readonly data: arrow.Data }
+interface BuiltColumn { readonly field: arrow.Field; readonly data: arrow.Vector }
 
 function binaryColumn(
   name: string, nullable: boolean, parts: readonly Buffer[], utf8: boolean,
-  valid: ReturnType<typeof validity>, metadata?: Map<string, string>,
+  valid: ReturnType<typeof validity>, metadata?: arrow.Metadata,
 ): BuiltColumn {
   const offsets = new Int32Array(parts.length + 1);
   let size = 0;
@@ -106,16 +106,16 @@ function binaryColumn(
     if (size > 0x7fff_ffff) throw new Error('Columnar binary column exceeds the Arrow offset limit');
     offsets[index + 1] = size;
   });
-  const type = utf8 ? new arrow.Utf8() : new arrow.Binary();
+  const type = utf8 ? 'utf8' : 'binary';
   const props = { length: parts.length, ...valid, valueOffsets: offsets, data: Buffer.concat(parts) };
   return {
-    field: new arrow.Field(name, type, nullable, metadata),
-    data: utf8 ? arrow.makeData({ type: new arrow.Utf8(), ...props }) : arrow.makeData({ type: new arrow.Binary(), ...props }),
+    field: arrow.field(name, type, nullable, metadata),
+    data: arrow.vectorFromBuffers(type, props),
   };
 }
 
-function extensionMetadata(name: string, metadata: string): Map<string, string> {
-  return new Map([['ARROW:extension:name', name], ['ARROW:extension:metadata', metadata]]);
+function extensionMetadata(name: string, metadata: string): arrow.Metadata {
+  return { 'ARROW:extension:name': name, 'ARROW:extension:metadata': metadata };
 }
 
 function buildColumn(name: string, declared: DataType, values: readonly unknown[], settings: ColumnarOutputSettings, format: 'parquet' | 'arrow'): BuiltColumn {
@@ -137,30 +137,27 @@ function buildColumn(name: string, declared: DataType, values: readonly unknown[
     const dictionary = buildColumn(name, element, unique, settings, format);
     const signed = settings.dictionarySignedIndices !== false;
     const wide = settings.dictionary64BitIndices === true;
-    const indexType = wide ? signed ? new arrow.Int64() : new arrow.Uint64() : signed ? new arrow.Int32() : new arrow.Uint32();
+    const indexType = wide ? signed ? 'int64' : 'uint64' : signed ? 'int32' : 'uint32';
     const data = wide ? signed ? BigInt64Array.from(keys, BigInt) : BigUint64Array.from(keys, BigInt) :
       signed ? Int32Array.from(keys) : Uint32Array.from(keys);
-    const type = new arrow.Dictionary(dictionary.field.type, indexType as unknown as arrow.Int32);
+    const indicesVector = arrow.vectorFromBuffers(indexType, { length: values.length, ...validity(values), data });
     return {
-      field: new arrow.Field(name, type, unwrap(declared).nullable, dictionary.field.metadata),
-      data: arrow.makeData({
-        type, length: values.length, ...validity(values), data: data as unknown as Int32Array,
-        dictionary: arrow.makeVector(dictionary.data),
-      }),
+      field: arrow.field(name, dictionary.field.type, unwrap(declared).nullable, dictionary.field.metadata),
+      data: new arrow.DictionaryVector(indicesVector, dictionary.data),
     };
   }
   const { type, nullable } = unwrap(declared);
   const valid = validity(values);
   const length = values.length;
-  const finish = (arrowType: arrow.DataType, props: object): BuiltColumn => ({
-    field: new arrow.Field(name, arrowType, nullable),
-    data: arrow.makeData({ type: arrowType, length, ...valid, ...props }),
+  const finish = (arrowType: arrow.DataType, props: Omit<arrow.VectorBuffers, "length">): BuiltColumn => ({
+    field: arrow.field(name, arrowType, nullable),
+    data: arrow.vectorFromBuffers(arrowType, { length, ...valid, ...props }),
   });
 
   if (type === 'Nothing') {
     return format === 'arrow'
       ? binaryColumn(name, nullable, values.map(() => Buffer.alloc(0)), false, valid)
-      : finish(new arrow.Null(), {});
+      : finish('null', {});
   }
   if (isArrayDataType(type)) {
     const elementType = arrayElementDataType(type);
@@ -174,7 +171,7 @@ function buildColumn(name: string, declared: DataType, values: readonly unknown[
       offsets[index + 1] = elements.length;
     });
     const child = buildColumn('element', elementType, elements, settings, format);
-    return finish(new arrow.List(child.field), { valueOffsets: offsets, child: child.data });
+    return finish({ kind: 'list', child: child.field }, { valueOffsets: offsets, children: [child.data] });
   }
   if (isTupleDataType(type)) {
     const fields = tupleFields(type);
@@ -183,7 +180,7 @@ function buildColumn(name: string, declared: DataType, values: readonly unknown[
       field.name ?? String(index + 1), field.type,
       values.map((value) => Array.isArray(value) ? value[index] : undefined), settings, format,
     ));
-    return finish(new arrow.Struct(children.map((child) => child.field)), { children: children.map((child) => child.data) });
+    return finish(arrow.struct(children.map((child) => child.field)), { children: children.map((child) => child.data) });
   }
   if (isMapDataType(type)) {
     const [keyType, valueType] = mapKeyValueDataTypes(type);
@@ -203,9 +200,9 @@ function buildColumn(name: string, declared: DataType, values: readonly unknown[
     });
     const key = buildColumn('key', keyType, keys, settings, format);
     const item = buildColumn('value', valueType, items, settings, format);
-    const entryType = new arrow.Struct([key.field, item.field]);
-    const entry = arrow.makeData({ type: entryType, length: keys.length, children: [key.data, item.data] });
-    return finish(new arrow.Map_(new arrow.Field('entries', entryType, false)), { valueOffsets: offsets, child: entry });
+    const entryType = arrow.struct([key.field, item.field]);
+    const entry = arrow.vectorFromBuffers(entryType, { length: keys.length, children: [key.data, item.data] });
+    return finish({ kind: 'map', child: arrow.field('entries', entryType, false), keysSorted: false }, { valueOffsets: offsets, children: [entry] });
   }
 
   const base = baseDataType(type);
@@ -228,11 +225,11 @@ function buildColumn(name: string, declared: DataType, values: readonly unknown[
       groups[variant]!.push(value.value);
     });
     const children = variants.map((variant, index) => buildColumn(variant, variant, groups[index]!, settings, format));
-    children.push({ field: new arrow.Field('NULL', new arrow.Null(), false), data: arrow.makeData({ type: new arrow.Null(), length: 1 }) });
-    const union = new arrow.DenseUnion(variants.map((_variant, index) => index).concat(variants.length), children.map((child) => child.field));
+    children.push({ field: arrow.field('NULL', 'null', false), data: arrow.vectorFromArray([null], 'null') });
+    const union = arrow.union('denseUnion', children.map((child) => child.field));
     return {
-      field: new arrow.Field(name, union, false),
-      data: arrow.makeData({ type: union, length, typeIds: ids, valueOffsets: offsets, children: children.map((child) => child.data) }),
+      field: arrow.field(name, union, false),
+      data: arrow.vectorFromBuffers(union, { length, typeIds: ids, valueOffsets: offsets, children: children.map((child) => child.data) }),
     };
   }
   if (format === 'arrow' && (base === 'Time' || base === 'Time64')) {
@@ -244,9 +241,9 @@ function buildColumn(name: string, declared: DataType, values: readonly unknown[
       if (ticks.some((value) => value < -0x8000_0000n || value > 0x7fff_ffffn)) {
         throw new Error('Time value is outside the Arrow time range');
       }
-      return finish(unit === 0 ? new arrow.TimeSecond() : new arrow.TimeMillisecond(), { data: Int32Array.from(ticks, Number) });
+      return finish(unit === 0 ? { kind: 'time', unit: 's' } : { kind: 'time', unit: 'ms' }, { data: Int32Array.from(ticks, Number) });
     }
-    return finish(unit === 6 ? new arrow.TimeMicrosecond() : new arrow.TimeNanosecond(), { data: BigInt64Array.from(ticks) });
+    return finish(unit === 6 ? { kind: 'time', unit: 'us' } : { kind: 'time', unit: 'ns' }, { data: BigInt64Array.from(ticks) });
   }
   if (format === 'arrow' && (isJsonDataType(type) || base === 'Dynamic' || base === 'AggregateFunction')) {
     if (settings.unsupportedTypes === 'throw') throw new Error('Unsupported Arrow output type ' + declared);
@@ -265,37 +262,37 @@ function buildColumn(name: string, declared: DataType, values: readonly unknown[
         scaled >>= 32n;
       }
     });
-    return finish(new arrow.Decimal(decimal.scale, decimal.precision, width * 32), { data });
+    return finish(arrow.decimal(decimal.precision, decimal.scale, width === 4 ? 128 : 256), { data });
   }
 
   const numbers = () => values.map((value) => Number(value ?? 0));
   const bigints = () => values.map((value) => BigInt(value as bigint | number | undefined ?? 0));
   const primitive: Partial<Record<string, readonly [arrow.DataType, (values: number[]) => ArrayBufferView]>> = {
-    UInt8: [new arrow.Uint8(), (v) => Uint8Array.from(v)],
-    UInt16: [new arrow.Uint16(), (v) => Uint16Array.from(v)],
-    UInt32: [new arrow.Uint32(), (v) => Uint32Array.from(v)],
-    Int8: [new arrow.Int8(), (v) => Int8Array.from(v)],
-    Int16: [new arrow.Int16(), (v) => Int16Array.from(v)],
-    Int32: [new arrow.Int32(), (v) => Int32Array.from(v)],
-    Float32: [new arrow.Float32(), (v) => Float32Array.from(v)],
-    BFloat16: [new arrow.Float32(), (v) => Float32Array.from(v)],
-    Float64: [new arrow.Float64(), (v) => Float64Array.from(v)],
+    UInt8: ['uint8', (v) => Uint8Array.from(v)],
+    UInt16: ['uint16', (v) => Uint16Array.from(v)],
+    UInt32: ['uint32', (v) => Uint32Array.from(v)],
+    Int8: ['int8', (v) => Int8Array.from(v)],
+    Int16: ['int16', (v) => Int16Array.from(v)],
+    Int32: ['int32', (v) => Int32Array.from(v)],
+    Float32: ['float32', (v) => Float32Array.from(v)],
+    BFloat16: ['float32', (v) => Float32Array.from(v)],
+    Float64: ['float64', (v) => Float64Array.from(v)],
   };
   const numeric = primitive[base];
   if (numeric !== undefined) return finish(numeric[0], { data: numeric[1](numbers()) });
-  if (base === 'UInt64') return finish(new arrow.Uint64(), { data: BigUint64Array.from(bigints()) });
-  if (base === 'Int64') return finish(new arrow.Int64(), { data: BigInt64Array.from(bigints()) });
+  if (base === 'UInt64') return finish('uint64', { data: BigUint64Array.from(bigints()) });
+  if (base === 'Int64') return finish('int64', { data: BigInt64Array.from(bigints()) });
   if (base === 'Bool') {
     const data = new Uint8Array(Math.ceil(length / 8));
     values.forEach((value, index) => { if (value) data[index >> 3]! |= 1 << (index & 7); });
-    return finish(new arrow.Bool(), { data });
+    return finish('bool', { data });
   }
   if (base === 'Date' || base === 'Date32') {
-    if (base === 'Date' && settings.dateAsUInt16) return finish(new arrow.Uint16(), { data: Uint16Array.from(numbers()) });
-    return finish(new arrow.DateDay(), { data: Int32Array.from(numbers()) });
+    if (base === 'Date' && settings.dateAsUInt16) return finish('uint16', { data: Uint16Array.from(numbers()) });
+    return finish('date32', { data: Int32Array.from(numbers()) });
   }
   if (base === 'DateTime' || base === 'DateTime64') {
-    if (base === 'DateTime' && (format === 'arrow' || settings.dateTimeAsUInt32)) return finish(new arrow.Uint32(), { data: Uint32Array.from(numbers()) });
+    if (base === 'DateTime' && (format === 'arrow' || settings.dateTimeAsUInt32)) return finish('uint32', { data: Uint32Array.from(numbers()) });
     const precision = base === 'DateTime' ? 0 : dateTime64PrecisionOf(type) ?? 3;
     const unit = format === 'arrow' && precision === 0 ? 0 : precision <= 3 ? 3 : precision <= 6 ? 6 : 9;
     const factor = 10n ** BigInt(unit - precision);
@@ -307,19 +304,19 @@ function buildColumn(name: string, declared: DataType, values: readonly unknown[
       return ticks;
     });
     const zone = timeZoneOf(type) ?? 'UTC';
-    const arrowType = unit === 0 ? new arrow.TimestampSecond(zone) : unit === 3 ? new arrow.TimestampMillisecond(zone) :
-      unit === 6 ? new arrow.TimestampMicrosecond(zone) : new arrow.TimestampNanosecond(zone);
+    const arrowType = unit === 0 ? arrow.timestamp('s', zone) : unit === 3 ? arrow.timestamp('ms', zone) :
+      unit === 6 ? arrow.timestamp('us', zone) : arrow.timestamp('ns', zone);
     return finish(arrowType, { data });
   }
   if (base === 'IPv4') {
-    return finish(new arrow.Uint32(), { data: Uint32Array.from(values, (value) =>
+    return finish('uint32', { data: Uint32Array.from(values, (value) =>
       value === null || value === undefined ? 0 : Number(normalizeAddressValue('IPv4', value) & 0xffff_ffffn)) });
   }
   if ((base === 'Enum8' || base === 'Enum16') && (settings.enumAsByteArray === false || (format === 'arrow' && settings.enumAsByteArray !== true))) {
     const codes = values.map((value) => value === null || value === undefined ? 0 : enumCodeForValue(type, value));
     return base === 'Enum8'
-      ? finish(new arrow.Int8(), { data: Int8Array.from(codes) })
-      : finish(new arrow.Int16(), { data: Int16Array.from(codes) });
+      ? finish('int8', { data: Int8Array.from(codes) })
+      : finish('int16', { data: Int16Array.from(codes) });
   }
 
   const wide = /^(U?Int)(128|256|512)$/.exec(base);
@@ -333,9 +330,9 @@ function buildColumn(name: string, declared: DataType, values: readonly unknown[
           fixed !== undefined ? normalizeFixedStringValue(type, value) : scalarBytes(type, value);
       item.copy(data, index * width);
     });
-    const column = finish(new arrow.FixedSizeBinary(width), { data });
+    const column = finish({ kind: 'fixedSizeBinary', byteWidth: width }, { data });
     return format === 'arrow' && base === 'UUID'
-      ? { ...column, field: new arrow.Field(name, column.field.type, nullable, extensionMetadata('arrow.uuid', '')) }
+      ? { ...column, field: arrow.field(name, column.field.type, nullable, extensionMetadata('arrow.uuid', '')) }
       : column;
   }
   if (base === 'String' || base === 'JSON' || base === 'Enum8' || base === 'Enum16' || fixed !== undefined) {
@@ -357,27 +354,15 @@ export function tableForResult(
     return buildColumn(name, type as DataType, result.rows.map((_row, index) =>
       queryResultColumnValue(result, index, column)), settings, format);
   });
-  const schema = new arrow.Schema(columns.map((column) => column.field));
-  const data = arrow.makeData({
-    type: new arrow.Struct(schema.fields), length: result.rows.length, children: columns.map((column) => column.data),
-  });
-  return new arrow.Table(schema, new arrow.RecordBatch(schema, data));
+  const schema = arrow.schema(columns.map((column) => column.field));
+  const batch = new arrow.RecordBatch(schema, columns.map((column) => column.data), result.rows.length);
+  return new arrow.Table(schema, [batch]);
 }
 
 export interface ColumnarInputSettings {
   readonly allowMissingColumns?: boolean;
   readonly caseInsensitiveColumnMatching?: boolean;
   readonly nullAsDefault?: boolean;
-}
-
-function arrowInteger(data: arrow.Data, index: number, signed: boolean): bigint {
-  const words = data.values as Uint32Array;
-  const width = data.stride * 32;
-  let value = 0n;
-  for (let word = data.stride - 1; word >= 0; word--) {
-    value = (value << 32n) | BigInt(words[index * data.stride + word]!);
-  }
-  return signed ? BigInt.asIntN(width, value) : value;
 }
 
 function bytesInteger(value: Uint8Array, littleEndian: boolean, signed: boolean): bigint {
@@ -406,8 +391,8 @@ function coerceScalar(value: unknown, target: DataType | undefined, source: arro
   if (base === undefined || value === null) return value;
   if (base === 'String' || isFixedStringDataType(base)) {
     if (typeof value === 'number') {
-      return arrow.DataType.isFloat(source)
-        ? formatFloatText(value, source.precision === arrow.Precision.SINGLE ? 32 : 64) : String(value);
+      return (source === 'float32' || source === 'float64' || source === 'float16')
+        ? formatFloatText(value, source === 'float32' ? 32 : 64) : String(value);
     }
     if (typeof value === 'bigint' || typeof value === 'boolean') return String(value);
     return value;
@@ -438,29 +423,19 @@ function coerceScalar(value: unknown, target: DataType | undefined, source: arro
   return value;
 }
 
-function readArrowValue(data: arrow.Data, index: number, target?: DataType, field?: arrow.Field): unknown {
-  if (!data.getValid(index)) return null;
+function readArrowValue(data: arrow.Vector, index: number, target?: DataType, field?: arrow.Field): unknown {
+  if (!data.isValid(index)) return null;
   const type = data.type;
   const targetType = target === undefined ? undefined : unwrap(target).type;
-  if (arrow.DataType.isDictionary(type)) {
-    const dictionary = data.dictionary;
-    if (dictionary === undefined) throw new Error('Arrow dictionary is missing');
-    let dictionaryIndex = Number(data.values[index]);
-    for (const valueData of dictionary.data) {
-      if (dictionaryIndex >= 0 && dictionaryIndex < valueData.length) {
-        return readArrowValue(valueData, dictionaryIndex, target, field);
-      }
-      dictionaryIndex -= valueData.length;
-    }
-    throw new Error('Invalid Arrow dictionary index');
+  if (data instanceof arrow.DictionaryVector) {
+    return readArrowValue(data.dictionary, Number(data.indices.get(index)), target, field);
   }
-  if (arrow.DataType.isUnion(type)) {
-    const childIndex = type.typeIdToChildIndex[data.typeIds[index]!];
-    const child = childIndex === undefined ? undefined : data.children[childIndex];
-    const field = childIndex === undefined ? undefined : type.children[childIndex];
+  if (typeof type === 'object' && 'typeIds' in type) {
+    const { child: childIndex, row: offset } = data.unionEntry(index);
+    const child = data.children[childIndex];
+    const field = type.fields[childIndex];
     if (child === undefined || field === undefined) throw new Error('Invalid Arrow union type');
-    const offset = arrow.DataType.isDenseUnion(type) ? Number(data.valueOffsets[index]) : index;
-    if (arrow.DataType.isNull(child.type)) return null;
+    if (child.type === 'null') return null;
     if (targetType !== undefined && (isVariantDataType(targetType) || targetType === 'Dynamic')) {
       const variants = isVariantDataType(targetType) ? variantDataTypes(targetType) : undefined;
       const similar = variants?.filter((variant) => variant.startsWith(field.name + '(')) ?? [];
@@ -473,38 +448,40 @@ function readArrowValue(data: arrow.Data, index: number, target?: DataType, fiel
     }
     return readArrowValue(child, offset, target, field);
   }
-  if (arrow.DataType.isNull(type)) return null;
-  if (arrow.DataType.isList(type) || arrow.DataType.isLargeList(type) || arrow.DataType.isFixedSizeList(type)) {
+  if (type === 'null') return null;
+  if (typeof type === 'object' && 'child' in type && type.kind !== 'map') {
     const child = data.children[0];
     if (child === undefined) throw new Error('Parquet list is missing its element column');
-    const start = arrow.DataType.isFixedSizeList(type) ? index * type.listSize : Number(data.valueOffsets[index]);
-    const end = arrow.DataType.isFixedSizeList(type) ? start + type.listSize : Number(data.valueOffsets[index + 1]);
+    const start = data.valueOffset(index);
+    const end = data.valueOffset(index + 1);
     const elementType = targetType !== undefined && isArrayDataType(targetType) ? arrayElementDataType(targetType) : undefined;
     return Array.from({ length: end - start }, (_unused, offset) =>
-      readArrowValue(child, start + offset, elementType, type.children[0]));
+      readArrowValue(child, start + offset, elementType, type.child));
   }
-  if (arrow.DataType.isMap(type)) {
+  if (typeof type === 'object' && type.kind === 'map') {
+    const item = type.child.type;
+    if (typeof item !== 'object' || item.kind !== 'struct') throw new Error('Invalid map entries');
     const entries = data.children[0];
     const key = entries?.children[0];
     const value = entries?.children[1];
     if (key === undefined || value === undefined) throw new Error('Parquet map is missing its entries');
-    const start = Number(data.valueOffsets[index]);
-    const end = Number(data.valueOffsets[index + 1]);
+    const start = data.valueOffset(index);
+    const end = data.valueOffset(index + 1);
     const types = targetType !== undefined && isMapDataType(targetType) ? mapKeyValueDataTypes(targetType) : undefined;
     const pairs = Array.from({ length: end - start }, (_unused, offset) => [
-      readArrowValue(key, start + offset, types?.[0], type.childType.children[0]),
-      readArrowValue(value, start + offset, types?.[1], type.childType.children[1]),
+      readArrowValue(key, start + offset, types?.[0], item.fields[0]),
+      readArrowValue(value, start + offset, types?.[1], item.fields[1]),
     ]);
     return targetType === 'JSON' ? Object.fromEntries(pairs.map(([k, v]) => [String(k), v])) : pairs;
   }
-  if (arrow.DataType.isStruct(type)) {
+  if (typeof type === 'object' && type.kind === 'struct') {
     const fields = targetType !== undefined && isTupleDataType(targetType) ? tupleFields(targetType) : undefined;
-    const values = data.children.map((child, column) => readArrowValue(child, index, fields?.[column]?.type, type.children[column]));
+    const values = data.children.map((child, column) => readArrowValue(child, index, fields?.[column]?.type, type.fields[column]));
     if (fields !== undefined) return values;
-    return Object.fromEntries(type.children.map((field, column) => [field.name, values[column]]));
+    return Object.fromEntries(type.fields.map((field, column) => [field.name, values[column]]));
   }
-  if (arrow.DataType.isDecimal(type)) {
-    const value = arrowInteger(data, index, true);
+  if (typeof type === 'object' && type.kind === 'decimal') {
+    const value = data.get(index) as bigint;
     const text = formatDecimalText(value, type.scale, true);
     const base = scalarTarget(target);
     if (base === 'String' || base !== undefined && isFixedStringDataType(base)) return formatDecimalText(value, type.scale);
@@ -515,16 +492,16 @@ function readArrowValue(data: arrow.Data, index: number, target?: DataType, fiel
     if (base === 'Float32' || base === 'Float64' || base === 'BFloat16') return Number(text);
     return text;
   }
-  if (arrow.DataType.isDate(type)) {
-    const days = type.unit === arrow.DateUnit.DAY ? Number(data.values[index]) :
-      Math.floor(Number(data.values[index]) / 86_400_000);
+  if (type === 'date32' || type === 'date64') {
+    const days = type === 'date32' ? Number(data.get(index)) :
+      Math.floor(Number(data.get(index)) / 86_400_000);
     if (targetType === 'Date' || targetType === 'Date32') return days;
     if (targetType === 'DateTime') return days * 86_400;
     return dayNumberToDate32(days);
   }
-  if (arrow.DataType.isTimestamp(type)) {
-    const precision = type.unit * 3;
-    const ticks = BigInt(data.values[index]);
+  if (typeof type === 'object' && type.kind === 'timestamp') {
+    const precision = ({ s: 0, ms: 3, us: 6, ns: 9 })[type.unit];
+    const ticks = BigInt(data.get(index) as number | bigint);
     if (targetType === 'DateTime' || targetType?.startsWith("DateTime(")) {
       return Number(ticks / (10n ** BigInt(precision)));
     }
@@ -538,22 +515,22 @@ function readArrowValue(data: arrow.Data, index: number, target?: DataType, fiel
     }
     return formatDateTime64Value(ticks, precision as 0 | 3 | 6 | 9, 'UTC');
   }
-  if (arrow.DataType.isTime(type)) {
-    const precision = type.unit * 3;
-    const ticks = BigInt(data.values[index]);
+  if (typeof type === 'object' && type.kind === 'time') {
+    const precision = ({ s: 0, ms: 3, us: 6, ns: 9 })[type.unit];
+    const ticks = BigInt(data.get(index) as number | bigint);
     if (targetType === 'Time') return Number(ticks / (10n ** BigInt(precision)));
     return formatTimeValue(ticks, precision);
   }
-  if (arrow.DataType.isUtf8(type) || arrow.DataType.isLargeUtf8(type)) {
-    // The library replaces invalid UTF-8 when it decodes text itself.
-    const bytes = (data.values as Uint8Array).subarray(Number(data.valueOffsets[index]), Number(data.valueOffsets[index + 1]));
+  if (type === 'utf8' || type === 'largeUtf8') {
+    // ClickHouse strings may contain arbitrary bytes.
+    const bytes = data.buffers[2]!.subarray(data.valueOffset(index), data.valueOffset(index + 1));
     return coerceScalar(decodeByteString(bytes), target, type);
   }
-  const value: unknown = arrow.makeVector(data).get(index);
+  const value: unknown = data.get(index);
   if (value instanceof Uint8Array) {
-    const opaque = field?.metadata.get('ARROW:extension:name') === 'clickhouse.opaque' &&
-      field.metadata.get('ARROW:extension:metadata') === targetType;
-    if (targetType !== undefined && opaque && arrow.DataType.isBinary(type) &&
+    const opaque = field?.metadata['ARROW:extension:name'] === 'clickhouse.opaque' &&
+      field.metadata['ARROW:extension:metadata'] === targetType;
+    if (targetType !== undefined && opaque && type === 'binary' &&
         (isJsonDataType(targetType) || targetType === 'Dynamic' || isAggregateFunctionDataType(targetType))) {
       const decoded = decodeRowBinaryValue(targetType, Buffer.from(value));
       if (decoded.nextOffset !== value.length) throw new Error('Trailing bytes in Arrow ' + targetType + ' value');
@@ -564,7 +541,7 @@ function readArrowValue(data: arrow.Data, index: number, target?: DataType, fiel
     if (targetType === 'IPv4' && value.length === 4) return bytesInteger(value, false, false);
     if (targetType === 'Dynamic') return new DynamicValue('String', decodeByteString(value));
     const wide = targetType === undefined ? null : /^(U?Int)(128|256|512)$/.exec(targetType);
-    if (wide !== null && arrow.DataType.isFixedSizeBinary(type) && value.length === Number(wide[2]) / 8) {
+    if (wide !== null && typeof type === 'object' && type.kind === 'fixedSizeBinary' && value.length === Number(wide[2]) / 8) {
       return bytesInteger(value, true, wide[1] === 'Int');
     }
     if (targetType !== undefined && isFixedStringDataType(targetType)) return Buffer.from(value);
@@ -617,7 +594,7 @@ export function rowsFromArrowTable(
           result[name] = DEFAULT_INSERT_VALUE;
           continue;
         }
-        const data = batch.data.children[source];
+        const data = batch.columns[source];
         if (data === undefined) throw new Error('Columnar column ' + name + ' is missing');
         const value = readArrowValue(data, row, type, table.schema.fields[source]);
         const unwrapped = unwrap(type);

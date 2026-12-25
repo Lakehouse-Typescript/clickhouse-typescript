@@ -5,7 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { tableFromIPC } from 'apache-arrow';
+import { tableFromIPC } from 'arrow-typescript';
 import { ClickHouseEngine, DynamicValue, MergeTreeStore, closeHttpServer, createHttpServer } from '../dist/index.js';
 import { decodeArrow, encodeArrow } from '../dist/protocol/arrow-ipc.js';
 
@@ -77,7 +77,8 @@ test('Arrow file and stream round trip typed values with every codec', async () 
         const table = tableFromIPC(data);
         assert.equal(table.numRows, 3);
         assert.equal(table.batches.length, 2);
-        assert.equal(String(table.schema.fields.find((field) => field.name === 'lc').type), 'Dictionary<Int32, Utf8>');
+        assert.equal(table.batches[0].getChild('lc').indices.type, 'int32');
+        assert.equal(table.batches[0].getChild('lc').dictionary.type, 'utf8');
         await request('INSERT INTO target FORMAT ' + format, data);
         assert.deepEqual(await request('SELECT * FROM target ORDER BY id FORMAT JSONEachRow'), expected);
         await request('TRUNCATE TABLE target');
@@ -119,6 +120,8 @@ test('Arrow preserves null variants and dictionary values across batches', () =>
           lowCardinalityAsDictionary: true, dictionary64BitIndices: wide,
           dictionarySignedIndices: signed, recordBatchSize: 2,
         } } }, format);
+        const indices = tableFromIPC(data).batches[0].getChild('lc').indices;
+        assert.equal(indices.type, (signed ? 'int' : 'uint') + (wide ? '64' : '32'));
         assert.deepEqual(decodeArrow(data, format, { columns, columnTypes }), rows);
       }
     }

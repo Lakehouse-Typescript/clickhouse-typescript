@@ -1,43 +1,41 @@
-import * as arrow from 'apache-arrow';
+import * as arrow from 'arrow-typescript';
 import { readParquet } from 'parquet-wasm';
 import { parseDataType } from '../sql/parser.js';
 import { isDataType, type ColumnDefinition, type DataType } from '../storage/types.js';
-import './arrow-ipc.js';
 
 function fieldType(field: arrow.Field, nullable = field.nullable): DataType {
   const type = field.type;
-  const extension = field.metadata.get('ARROW:extension:name');
-  const extensionType = field.metadata.get('ARROW:extension:metadata');
+  const extension = field.metadata['ARROW:extension:name'];
+  const extensionType = field.metadata['ARROW:extension:metadata'];
   if (extension === 'clickhouse.opaque' && extensionType === 'Nothing') return 'Nullable(String)';
   if (extension === 'clickhouse.opaque' && extensionType !== undefined && isDataType(extensionType)) return extensionType;
   if (extension === 'arrow.uuid') return nullable ? 'Nullable(UUID)' : 'UUID';
   let name: string;
-  if (arrow.DataType.isInt(type)) name = (type.isSigned ? 'Int' : 'UInt') + type.bitWidth;
-  else if (arrow.DataType.isFloat(type)) name = type.precision === arrow.Precision.DOUBLE ? 'Float64' : 'Float32';
-  else if (arrow.DataType.isBool(type)) name = 'Bool';
-  else if (arrow.DataType.isUtf8(type) || arrow.DataType.isLargeUtf8(type) || arrow.DataType.isBinary(type) ||
-      arrow.DataType.isLargeBinary(type) || arrow.DataType.isBinaryView(type)) name = 'String';
-  else if (arrow.DataType.isFixedSizeBinary(type)) name = 'FixedString(' + type.byteWidth + ')';
-  else if (arrow.DataType.isDecimal(type)) name = 'Decimal(' + type.precision + ', ' + type.scale + ')';
-  else if (arrow.DataType.isDate(type)) name = 'Date32';
-  else if (arrow.DataType.isTimestamp(type)) {
-    const precision = type.unit * 3;
+  if (typeof type === 'string') {
+    if (/^u?int/.test(type)) name = type.replace(/^uint/, 'UInt').replace(/^int/, 'Int');
+    else if (type.startsWith('float')) name = type === 'float64' ? 'Float64' : 'Float32';
+    else if (type === 'bool') name = 'Bool';
+    else if (type === 'null') return 'Nullable(String)';
+    else if (type === 'date32' || type === 'date64') name = 'Date32';
+    else name = 'String';
+  } else if (type.kind === 'fixedSizeBinary') name = 'FixedString(' + type.byteWidth + ')';
+  else if (type.kind === 'decimal') name = 'Decimal(' + type.precision + ', ' + type.scale + ')';
+  else if (type.kind === 'timestamp') {
+    const precision = ({ s: 0, ms: 3, us: 6, ns: 9 })[type.unit];
     const zone = type.timezone ? ", '" + type.timezone.replaceAll("'", "\\'") + "'" : '';
     name = 'DateTime64(' + precision + zone + ')';
-  } else if (arrow.DataType.isTime(type)) name = type.unit === 0 ? 'Time' : 'Time64(' + type.unit * 3 + ')';
-  else if (arrow.DataType.isList(type) || arrow.DataType.isLargeList(type) || arrow.DataType.isFixedSizeList(type)) {
-    return parseDataType('Array(' + fieldType(type.children[0]!) + ')');
-  } else if (arrow.DataType.isMap(type)) {
-    const children = type.childType.children;
-    return parseDataType('Map(' + fieldType(children[0]!, false) + ', ' + fieldType(children[1]!) + ')');
-  } else if (arrow.DataType.isStruct(type)) {
-    const fields = type.children.map((child) => '`' + child.name.replaceAll('`', '\\`') + '` ' + fieldType(child));
+  } else if (type.kind === 'time') {
+    name = type.unit === 's' ? 'Time' : 'Time64(' + ({ ms: 3, us: 6, ns: 9 })[type.unit] + ')';
+  } else if (type.kind === 'map') {
+    const entries = type.child.type;
+    if (typeof entries !== 'object' || entries.kind !== 'struct') throw new Error('Invalid map entries');
+    return parseDataType('Map(' + fieldType(entries.fields[0]!, false) + ', ' + fieldType(entries.fields[1]!) + ')');
+  } else if ('child' in type) {
+    return parseDataType('Array(' + fieldType(type.child) + ')');
+  } else if (type.kind === 'struct') {
+    const fields = type.fields.map((child) => '`' + child.name.replaceAll('`', '\\`') + '` ' + fieldType(child));
     return parseDataType('Tuple(' + fields.join(', ') + ')');
-  } else if (arrow.DataType.isDictionary(type)) {
-    const value = fieldType(new arrow.Field('value', type.dictionary, false), false);
-    return parseDataType('LowCardinality(' + (nullable ? 'Nullable(' + value + ')' : value) + ')');
-  } else if (arrow.DataType.isNull(type)) return 'Nullable(String)';
-  else throw new Error('Unsupported Arrow schema type ' + type);
+  } else throw new Error('Unsupported Arrow schema type ' + type.kind);
   return parseDataType(nullable ? 'Nullable(' + name + ')' : name);
 }
 
@@ -49,5 +47,9 @@ export function columnarFileSchema(data: Buffer, format: string): readonly Colum
   } catch (error) {
     throw new Error('Invalid ' + format + ' input: ' + (error instanceof Error ? error.message : String(error)));
   }
-  return table.schema.fields.map((field) => ({ name: field.name, type: fieldType(field) }));
+  return table.schema.fields.map((field, i) => {
+    const type = table.batches[0]?.columns[i] instanceof arrow.DictionaryVector
+      ? parseDataType('LowCardinality(' + fieldType(field) + ')') : fieldType(field);
+    return { name: field.name, type };
+  });
 }

@@ -41,10 +41,10 @@ function inputTableInsert(text: Buffer): { readonly sql: string; readonly data: 
 
 export async function formatHttpResult(result: QueryResult, format: string, elapsedSeconds: number): Promise<HttpContent> {
   const name = format.toUpperCase();
-  if (result.kind === 'rows' && name === 'PARQUET') {
+  if (result.kind !== 'command' && name === 'PARQUET') {
     return { body: (await import('../protocol/parquet.js')).encodeParquet(result), contentType: 'application/octet-stream' };
   }
-  if (result.kind === 'rows' && (name === 'ARROW' || name === 'ARROWSTREAM')) {
+  if (result.kind !== 'command' && (name === 'ARROW' || name === 'ARROWSTREAM')) {
     return { body: (await import('../protocol/arrow-ipc.js')).encodeArrow(result, name), contentType: 'application/octet-stream' };
   }
   return withSessionTimeZone(result.outputSettings?.timeZone, () => formatResult(result, format, elapsedSeconds));

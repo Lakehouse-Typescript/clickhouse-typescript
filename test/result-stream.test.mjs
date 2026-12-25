@@ -156,3 +156,20 @@ test('large inserts and copies of tables are written block by block', () => with
   await assert.rejects(query('CREATE TABLE broken ENGINE=MergeTree ORDER BY n AS SELECT n, throwIf(n = 1080000) AS t FROM source'), /non-zero/);
   assert.deepEqual(await query('EXISTS TABLE broken').then(([row]) => Number(Object.values(row)[0])), 0);
 }));
+
+test('command, buffered and streamed results identify where to read rows', () => withEngine(async ({ engine }) => {
+  assert.equal((await engine.execute('CREATE TABLE kinds (id UInt32) ENGINE=Memory')).kind, 'command');
+  const parts = [];
+  const resultStream = {
+    rows: 10, bytes: 1e9, allowsEndless: false, accepts: () => true,
+    async write(part) { parts.push(part.rows.length); },
+  };
+  const small = await engine.execute('SELECT number FROM numbers(3)', { resultStream });
+  assert.equal(small.kind, 'rows');
+  assert.equal(small.rows.length, 3);
+  const tail = await engine.execute('SELECT number FROM numbers(35)', { resultStream });
+  assert.equal(tail.kind, 'streamed');
+  assert.deepEqual(parts, [10, 10, 10]);
+  assert.equal(tail.rowsStreamed, 30);
+  assert.equal(tail.rows.length, 5);
+}));

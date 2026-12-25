@@ -138,7 +138,7 @@ export class StreamedOutput<Source extends Row> {
   /** The rows that did not fill another part. */
   async rest(): Promise<QueryResult> {
     const result = await this.query.result(this.rows);
-    return this.streamed === 0 ? result : { ...result, rowsStreamed: this.streamed };
+    return this.streamed === 0 ? result : { ...result, kind: 'streamed', rowsStreamed: this.streamed };
   }
 }
 

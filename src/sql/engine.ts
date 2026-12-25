@@ -1099,7 +1099,7 @@ function applyQueryOutputSettings(result: QueryResult, settings: QuerySettings):
       typeof arrowBinary === 'boolean' ? { unsupportedTypes: arrowBinary ? 'binary' : 'throw' } : {}),
   };
   const hasArrow = Object.keys(arrow).length > 0;
-  if (result.kind !== 'rows') return result;
+  if (result.kind === 'command') return result;
   return {
     ...result,
     outputSettings: {
@@ -1256,7 +1256,13 @@ export interface NativeTableReference {
   readonly table: string;
 }
 
-export interface QueryResult {
+export type QueryResult = QueryResultFields & (
+  | { readonly kind: 'command'; readonly rowsStreamed?: never }
+  | { readonly kind: 'rows'; readonly rowsStreamed?: never }
+  | { readonly kind: 'streamed'; readonly rowsStreamed: number }
+);
+
+interface QueryResultFields {
   readonly columns: readonly string[];
   readonly columnTypes?: readonly (string | undefined)[];
   readonly rows: readonly Readonly<Record<string, unknown>>[];
@@ -1265,12 +1271,9 @@ export interface QueryResult {
   readonly totalValues?: readonly unknown[];
   readonly extremes?: { readonly min: Readonly<Record<string, unknown>>; readonly max: Readonly<Record<string, unknown>> };
   readonly extremeValues?: { readonly min: readonly unknown[]; readonly max: readonly unknown[] };
-  readonly kind: 'command' | 'rows';
   readonly format?: string;
   /** The number of rows that the query would return without its LIMIT, when it has one. */
   readonly rowsBeforeLimit?: number;
-  /** The number of rows that have already gone to a ResultStream. */
-  readonly rowsStreamed?: number;
   readonly outputSettings?: {
     /** All settings of the query, by their ClickHouse names. */
     readonly settings?: ReadonlyMap<string, unknown>;
@@ -2025,7 +2028,7 @@ export class ClickHouseEngine {
     options.onStart?.(control);
     return this.queryStatistics.run(statistics, async () => {
       const result = await executeWithContext();
-      return result.kind === 'rows'
+      return result.kind !== 'command'
         ? { ...result.outputSettings?.settings === undefined ? applyQueryOutputSettings(result, querySettings) : result, statistics: { rowsRead: statistics.rowsRead, bytesRead: statistics.bytesRead } }
         : result;
     });
@@ -26633,7 +26636,7 @@ function limitsResultSize(settings: QuerySettings | undefined): boolean {
 
 /** Applies the limits for the size of a result to the result of a whole query. */
 function limitResult(result: QueryResult): QueryResult {
-  if (result.kind !== 'rows') return result;
+  if (result.kind === 'command') return result;
   const control = currentQuery();
   const keep = limitedResultRows(result.rows.length, () => estimateBytes(
     result.columns.map((_name, index) => result.columnTypes?.[index]), result.rows.length,

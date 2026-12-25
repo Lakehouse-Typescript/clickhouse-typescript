@@ -247,7 +247,7 @@ async function handleConnection(
           write: (part) => writeNativeData(socket, part, query.compression, clientProtocolRevision, true),
         },
       }));
-      if (result?.kind === 'rows') {
+      if (result && result.kind !== 'command') {
         await writeNativeProgress(socket, result, clientProtocolRevision);
         await writeNativeData(socket, result, query.compression, clientProtocolRevision, true);
         await writeSocket(socket, encodeProfileInfo(result));
@@ -508,7 +508,7 @@ async function handleNativeInsert(
     inputRows: rows, defaultDatabase, currentUser, nativeOutput: true, queryId: query.queryId, origin,
     querySettings: query.settings, queryParameters: query.parameters, sessionSettings,
   });
-  if (result.kind === 'rows') {
+  if (result.kind !== 'command') {
     await writeNativeProgress(socket, result, clientProtocolRevision);
     await writeNativeData(socket, result, query.compression, clientProtocolRevision, true);
   }

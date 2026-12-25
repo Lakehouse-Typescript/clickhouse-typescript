@@ -166,7 +166,7 @@ export class HttpReply {
 
   private setResultHeaders(result: QueryResult, contentType: string, format: string): void {
     this.setQueryHeaders();
-    if (result.kind !== 'rows') return;
+    if (result.kind === 'command') return;
     this.response.setHeader('X-ClickHouse-Format', format);
     if (contentType === 'application/octet-stream') {
       this.response.setHeader('Content-Disposition', `attachment; filename="result.${format}"`);
@@ -213,7 +213,7 @@ export class HttpReply {
       read_rows: query?.readRows ?? 0, read_bytes: query?.readBytes ?? 0,
       written_rows: written, written_bytes: query?.writtenBytes ?? 0,
       total_rows_to_read: Math.max(query?.totalRows ?? 0, query?.readRows ?? 0),
-      result_rows: result?.kind === 'rows' ? result.rows.length + (result.rowsStreamed ?? 0) : written, result_bytes: query?.resultBytes ?? 0,
+      result_rows: result && result.kind !== 'command' ? result.rows.length + (result.rowsStreamed ?? 0) : written, result_bytes: query?.resultBytes ?? 0,
       elapsed_ns: Math.round((performance.now() - this.startedAt) * 1e6), memory_usage: 0,
     }).map(([name, value]) => [name, String(value)])));
   }

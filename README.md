@@ -103,6 +103,10 @@ EXPLAIN SYNTAX run_query_tree_passes=1 SELECT number + 1 FROM numbers(3);
   the result can include the remainder of the last block. Use `LIMIT` for an
   exact upper bound on rows.
 
+## Handle an execution result
+
+Switch on `result.kind`. A `command` reports write or update counts when available. A `rows` result holds all rows, including a small query that fits in one buffer. A `streamed` result reports `rowsStreamed` rows already delivered to your `resultStream` and keeps the final batch in `rows`. Process that final batch once. Its size can be zero.
+
 ## Development
 
 Requires Node.js 22.15 or later.

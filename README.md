@@ -6,7 +6,7 @@ Node.js 22.15+ · [`npm install clickhouse-typescript`][lh-pkg] ·
 A TypeScript implementation of ClickHouse's analytical database architecture,
 with SQL, storage, and protocol behavior implemented directly in TypeScript.
 
-[Quick start](#quick-start) · [Development](#development) · [License](LICENSE)
+[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/FEATURES.md) · [Development](#development) · [License](LICENSE)
 
 ## Quick start
 

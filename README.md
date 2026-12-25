@@ -92,6 +92,17 @@ EXPLAIN AST optimize=1 SELECT 1 AS x, x + 1 AS y;
 EXPLAIN SYNTAX run_query_tree_passes=1 SELECT number + 1 FROM numbers(3);
 ```
 
+## Choose a budget for each operation
+
+- `await keeper.connect(2000)` gives the ZooKeeper connection two seconds.
+  A call with the default argument uses `connectTimeoutMs` (30,000 ms by default).
+- `SELECT number FROM numbers(10000) LIMIT 100 SETTINGS max_execution_time = 5`
+  requests 100 rows and sets a five-second SQL execution budget.
+- `max_result_rows` and `max_result_bytes` guard the result. The default
+  overflow mode raises `TOO_MANY_ROWS_OR_BYTES`. With `result_overflow_mode = 'break'`
+  the result can include the remainder of the last block. Use `LIMIT` for an
+  exact upper bound on rows.
+
 ## Development
 
 Requires Node.js 22.15 or later.

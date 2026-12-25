@@ -1,4 +1,5 @@
 import { decimalTypeInfo } from './decimal.js';
+import { isIntervalDataType } from './interval.js';
 import {
   baseDataType, isArrayDataType, isLowCardinalityDataType, isNullableDataType, lowCardinalityElementDataType,
   simpleAggregateFunctionInfo, type DataType,
@@ -24,6 +25,7 @@ export function aggregateIntegerLayout(type: DataType | undefined): AggregateInt
   if (decimal !== undefined) return { bits: Math.max(128, decimal.width), signed: true };
   const base = baseDataType(scalar);
   if (base === 'Bool') return { bits: 64, signed: false };
+  if (isIntervalDataType(base)) return { bits: 64, signed: true };
   const integer = /^(U?)Int(8|16|32|64|128|256|512)$/.exec(base);
   return integer === null ? undefined : {
     bits: Math.max(64, Number(integer[2])),

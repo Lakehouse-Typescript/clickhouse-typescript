@@ -1,0 +1,91 @@
+# english
+group aeo aeo
+group v aeiouy
+group v_WXY Yaeiouwxy
+group valid_LI cdeghkmnrt
+among 0 -1: arsen commun emerg gener later organ past univers
+among 1 1: ' 's' 's
+among 2 2: ied ies
+among 2 3: s
+among 2 1: sses
+among 2 -1: ss us
+among 3 1: succ proc exc
+among 4 2: even cann inn earr herr out
+among 4 1: y
+among 5 -1: ""
+among 5 2: ed edly ingly
+among 5 1: eed eedly
+among 5 3: ing
+among 6 3: ""
+among 6 2: bb dd ff gg mm nn pp rr tt
+among 6 1: bl at iz
+among 7 3: anci
+among 7 2: enci
+among 7 14: ogi
+among 7 16: li
+among 7 12: bli biliti
+among 7 4: abli
+among 7 8: alli aliti alism
+among 7 9: fulli fulness
+among 7 15: lessli
+among 7 10: ousli ousness
+among 7 5: entli
+among 7 11: iviti iveness
+among 7 1: tional
+among 7 7: ational ation ator
+among 7 6: ization izer
+among 7 13: ogist
+among 8 4: icate iciti ical
+among 8 6: ative
+among 8 3: alize
+among 8 1: tional
+among 8 2: ational
+among 8 5: ful ness
+among 9 1: ic ance ence able ible ate ive ize iti al ism er ous ant ent ment ement
+among 9 2: ion
+among 10 1: e
+among 10 2: l
+among 11 -1: andes atlas bias cosmos howe news sky
+among 11 6: early
+among 11 4: gently
+among 11 3: idly
+among 11 7: only
+among 11 8: singly
+among 11 2: skies
+among 11 5: ugly
+strings 11 ski|sky|idl|gentl|ugli|earli|onli|singl
+prelude: B_Y_found=0 v1=c @0{bra=c if !eq("'") @0 ket=c del()} c=v1 v2=c @0{bra=c if !eq("y") @0 ket=c set("Y") B_Y_found=1}
+  c=v2 v3=c @0{loop{v4=c @1{loop{v5=c @2{if !in(v) @2 bra=c if !eq("y") @2 ket=c c=v5 break} c=v5 if c>=end @1 c=c+1} set("Y")
+  B_Y_found=1 next} c=v4 break}} c=v3 done
+mark_regions: I_p1=end I_p2=end v1=c @0{loop{v2=c @1{if find(0)==0 @1 break} c=v2 if !goout(v) @0 c=c+1 if !goin(v) @0 c=c+1
+  break} I_p1=c if !goout(v) @0 c=c+1 if !goin(v) @0 c=c+1 I_p2=c} c=v1 done
+shortv: loop{v1=end-c @0{if !outb(v_WXY) @0 if !inb(v) @0 if !outb(v) @0 break} c=end-v1 @0{if !outb(v) @0 if !inb(v) @0 if
+  c>begin @0 break} c=end-v1 if !eqb("past") fail break} done
+R1: is I_p1<=c
+R2: is I_p2<=c
+Step_1a: v1=end-c @0{ket=c if findb(1)==0 {c=end-v1 @0} bra=c del()} ket=c x=findb(2) if x==0 fail bra=c if x==1 set("ss") else
+  if x==2 loop{v2=end-c @0{if c-2<begin @0 c=c-2 set("i") break} c=end-v2 set("ie") break} else if x==3 {if c<=begin fail c=c-1
+  if !gooutb(v) fail c=c-1 del()} done
+Step_1b: ket=c x=findb(5) bra=c loop{v1=end-c @0{if x==1 {v2=end-c @1{if !R1() @1 loop{v3=end-c @2{if findb(3)==0 @2 if c>begin
+  @2 break} c=end-v3 set("ee") break}} c=end-v2} else if x==2 @0 else if x==3 {x=findb(4) if x==0 @0 if x==1 {v4=end-c if
+  !outb(v) @0 if c>begin @0 c=end-v4 bra=c set("ie")} else if c>begin @0} break} c=end-v1 v5=end-c if !gooutb(v) fail c=c-1
+  c=end-v5 del() ket=c bra=c v6=end-c x=findb(6) if x==1 {set("e") fail} else if x==2 {v7=end-c @0{if !inb(aeo) @0 if c>begin @0
+  fail} c=end-v7} else {if c!=I_p1 fail v8=end-c if !shortv() fail c=end-v8 set("e") fail} c=end-v6 ket=c if c<=begin fail c=c-1
+  bra=c del() break} done
+Step_1c: ket=c loop{@0{if !eqb("y") @0 break} if !eqb("Y") fail break} bra=c if !outb(v) fail if c<=begin fail set("i") done
+Step_2: ket=c x=findb(7) if x==0 fail bra=c if !R1() fail if x==1 set("tion") else if x==2 set("ence") else if x==3 set("ance")
+  else if x==4 set("able") else if x==5 set("ent") else if x==6 set("ize") else if x==7 set("ate") else if x==8 set("al") else
+  if x==9 set("ful") else if x==10 set("ous") else if x==11 set("ive") else if x==12 set("ble") else if x==13 set("og") else if
+  x==14 {if !eqb("l") fail set("og")} else if x==15 set("less") else {if !inb(valid_LI) fail del()} done
+Step_3: ket=c x=findb(8) if x==0 fail bra=c if !R1() fail if x==1 set("tion") else if x==2 set("ate") else if x==3 set("al")
+  else if x==4 set("ic") else if x==5 del() else {if !R2() fail del()} done
+Step_4: ket=c x=findb(9) if x==0 fail bra=c if !R2() fail if x==1 del() else {loop{@0{if !eqb("s") @0 break} if !eqb("t") fail
+  break} del()} done
+Step_5: ket=c x=findb(10) if x==0 fail bra=c if x==1 {loop{@0{if !R2() @0 break} if !R1() fail v1=end-c @0{if !shortv() @0 fail}
+  c=end-v1 break} del()} else {if !R2() fail if !eqb("l") fail del()} done
+exception1: bra=c x=find(11) if x==0 fail ket=c if c<end fail if x>0 pick(11) done
+postlude: if !B_Y_found fail loop{v1=c @0{loop{v2=c @1{bra=c if !eq("Y") @1 ket=c c=v2 break} c=v2 if c>=end @0 c=c+1} set("y")
+  next} c=v1 break} done
+stem: loop{v1=c @0{if !exception1() @0 break} c=v1 @0{@1{if c+3>end @1 c=c+3 @0} break} c=v1 prelude() mark_regions() begin=c
+  c=end v2=end-c Step_1a() c=end-v2 v3=end-c Step_1b() c=end-v3 v4=end-c Step_1c() c=end-v4 v5=end-c Step_2() c=end-v5 v6=end-c
+  Step_3() c=end-v6 v7=end-c Step_4() c=end-v7 v8=end-c Step_5() c=end-v8 c=begin v9=c postlude() c=v9 break} done

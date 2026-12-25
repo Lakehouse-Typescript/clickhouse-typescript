@@ -38,13 +38,13 @@ test('JSONEachRow reads object streams, raw string fields, and defaults', async 
       '[42, "{ \\"a\\" : 1 }", null]\n[1, "[ 1, 2 ]", 3]\n');
     await assert.rejects(engine.execute('INSERT INTO t FORMAT JSONEachRow', {
       inputData: '{"n":1,"n":2}',
-    }), /Duplicate column n/);
+    }), /Duplicate field found while parsing JSONEachRow format: n/);
     await assert.rejects(engine.execute('INSERT INTO t SETTINGS input_format_skip_unknown_fields=0 FORMAT JSONEachRow', {
       inputData: '{"extra":1}',
-    }), /Unknown column extra/);
+    }), /Unknown field found while parsing JSONEachRow format: extra/);
     await assert.rejects(engine.execute('INSERT INTO t FORMAT JSONEachRow', {
       inputData: '[] trailing',
-    }), /Unexpected trailing/);
+    }), /Cannot parse input: expected/);
   });
 });
 

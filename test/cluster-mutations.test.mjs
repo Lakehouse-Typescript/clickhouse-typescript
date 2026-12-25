@@ -167,7 +167,10 @@ test('Native query parameters preserve values and names across connections', asy
       n: '42', s: "a'b\\nline", a: '[1,2]', unused: 'private',
     });
     assert.deepEqual(result.rows, [{ n: 42n, s: "a'b\nline", a: [1, 2] }]);
-    await assert.rejects(queryNativeRemote(remote, 'SELECT {x:UInt8}', [], { x: '999' }), /cannot be parsed/);
+    // ClickHouse reads integers without an overflow check.
+    const wrapped = await queryNativeRemote(remote, 'SELECT {x:UInt8} AS x', [], { x: '999' });
+    assert.deepEqual(wrapped.rows, [{ x: 231 }]);
+    await assert.rejects(queryNativeRemote(remote, 'SELECT {x:UInt8}', [], { x: '9x' }), /cannot be parsed/);
   } finally {
     await closeNativeTcpServer(server);
     await engine.closeReplication();

@@ -26,7 +26,7 @@ test('arrayReduce applies aggregate functions and parameters', async () => {
     assert.deepEqual(result.rows[0], { s: 6n, m: 3, u: 3n, p: [1,9,2,9], state: 6n });
     await assert.rejects(engine.execute("SELECT arrayReduce('sumIf',[1],[1,0])"), /equal sizes/);
     await assert.rejects(engine.execute("SELECT arrayReduce('missing',[1])"), /Unsupported/);
-    await assert.rejects(engine.execute("SELECT arrayReduce('sum',1)"), /Array/);
+    await assert.rejects(engine.execute("SELECT arrayReduce('sum',1)"), /must be an array/);
     await assert.rejects(engine.execute("SELECT arrayReduce('sum',[])"), /Unsupported/);
   });
 });

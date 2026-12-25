@@ -49,7 +49,7 @@ test('random functions validate argument counts and report their types', async (
     );
     assert.deepEqual(rows, [{ a: 'UInt32', b: 'UInt32', c: 'UInt64', d: 'Float64', e: 'UInt32', f: 'UInt32' }]);
     for (const name of ['rand', 'rand32', 'rand64', 'randCanonical', 'randConstant']) {
-      await assert.rejects(engine.execute('SELECT ' + name + '(1,2)'), /expects/);
+      await assert.rejects(engine.execute('SELECT ' + name + '(1,2)'), /passed 2, should be 0 or 1/);
     }
   });
 });
@@ -71,7 +71,7 @@ test('UUID generators reuse identical expressions within each row', async () => 
     }
     assert.equal(new Set(rows.map((row) => row.a)).size, rows.length);
     assert.equal(new Set(rows.map((row) => row.c)).size, rows.length);
-    await assert.rejects(engine.execute('SELECT generateUUIDv4(1,2)'), /expects/);
+    await assert.rejects(engine.execute('SELECT generateUUIDv4(1,2)'), /passed 2, should be 0 or 1/);
   });
 });
 

@@ -1,5 +1,6 @@
+import { ClickHouseError } from '../error-definitions.js';
 import { constants } from 'node:fs';
-import { mkdir, open, readdir, realpath, stat, type FileHandle } from 'node:fs/promises';
+import { mkdir, open, readdir, realpath, type FileHandle } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import {
   brotliCompressSync, brotliDecompressSync, deflateSync, inflateSync, gzipSync, gunzipSync,
@@ -70,7 +71,7 @@ export function compressFile(data: Buffer, compression: string): Buffer {
 function validatePath(path: string): void {
   if (path.length === 0 || isAbsolute(path) || path.includes('\\') || path.includes('\0') ||
       path.split('/').includes('..')) {
-    throw new Error('File paths must be relative to user_files_path');
+    throw new ClickHouseError('DATABASE_ACCESS_DENIED', 'File paths must be relative to user_files_path');
   }
 }
 

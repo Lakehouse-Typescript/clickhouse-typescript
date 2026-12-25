@@ -1,0 +1,109 @@
+# yiddish
+group niked ְֱֲֳִֵֶַָֹֻּֿׁׂ
+group vowel אויעױײ
+group consonant בגדהזחטךכלםמןנסףפץצקרשתװ
+among 0 1: וו
+among 0 2: וי
+among 0 3: יי
+among 0 4: ך
+among 0 5: ם
+among 0 6: ן
+among 0 7: ף
+among 0 8: ץ
+among 1 1: אדורכ אהינ אהער אהײמ אומ אונטער איבער אנ אנט אנטקעגנ אנידער אפ אפיר אקעגנ אראפ ארומ ארונטער אריבער ארױס ארױפ ארײנ
+among 1 1: אװעק אױס אױפ אײנ בא בײ דורכ דער מיט נאכ פאר פארבײ פארױס פונאנדער צו צוזאמענ צונױפ צוריק צע
+among 2 -1: דזש שטר שטש שפר
+among 3 9: קליב
+among 3 10: ריב
+among 3 7: טריב
+among 3 15: שריב
+among 3 23: הױב
+among 3 12: שװיג
+among 3 1: גאנג
+among 3 18: זונג
+among 3 21: שלונג
+among 3 20: צװונג
+among 3 22: בױג
+among 3 16: בונד
+among 3 6: װיז
+among 3 4: ביט
+among 3 8: ליט
+among 3 3: מיט
+among 3 14: שניט
+among 3 2: נומ
+among 3 25: שטאנ
+among 3 5: ביס
+among 3 13: שמיס
+among 3 11: ריס
+among 3 19: טרונק
+among 3 24: פארלױר
+among 3 26: שװױר
+among 3 17: װוטש
+strings 3 גײ|נעמ|מײד|בײט|בײס|װײז|טרײב|לײט|קלײב|רײב|רײס|שװײג|שמײס|שנײד|שרײב|בינד|װיטש|זינג|טרינק|צװינג|שלינג|בײג|הײב|פארליר|שטײ|שװער
+among 4 1: ונג סטו ט סט עט שאפט הײט קײט יקײט לעכ עלעכ יזמ ימ עמ נ סטנ יסטנ עטנ ענ עלענ יזמענ ס עטס נס עס עלעס ערס ענערס ע סטע
+among 4 1: עטע עלע ער סטער עטער
+among 4 31: בראכט
+among 4 33: יסט
+among 4 3: ענעמ ענס ענע ענער
+among 4 4: טענעמ טנ טס טנס טע טענע טער טענער
+among 4 14: קליבנ
+among 4 15: ריבנ
+among 4 12: טריבנ
+among 4 7: שריבנ
+among 4 27: הױבנ
+among 4 17: שװיגנ
+among 4 22: זונגנ
+among 4 25: שלונגנ
+among 4 24: צװונגנ
+among 4 26: בױגנ
+among 4 20: בונדנ
+among 4 11: װיזנ
+among 4 9: GEביטנ
+among 4 13: GEליטנ
+among 4 8: GEמיטנ
+among 4 19: שניטנ
+among 4 10: GEביסנ
+among 4 18: שמיסנ
+among 4 16: GEריסנ
+among 4 5: גאנגענ גײנ
+among 4 6: נומענ
+among 4 29: שטאנענ
+among 4 23: טרונקנ
+among 4 28: פארלױרנ
+among 4 30: שװױרנ
+among 4 21: װוטשנ
+among 4 2: יעס
+among 4 -1: יע
+among 4 32: ות
+among 5 1: ונג שאפט הײט קײט יקײט
+among 5 2: ל
+among 6 1: יג יק דיק נדיק ענדיק ניק יש
+among 6 -1: בליק גליק
+prelude: v1=c @0{loop{v2=c @1{loop{v3=c @2{bra=c x=find(0) if x==0 @2 ket=c if x==1 {@3{if !eq("ּ") @3 @2} set("װ")} else if
+  x==2 {@3{if !eq("ִ") @3 @2} set("ױ")} else if x==3 {@3{if !eq("ִ") @3 @2} set("ײ")} else if x==4 set("כ") else if x==5
+  set("מ") else if x==6 set("נ") else if x==7 set("פ") else set("צ") c=v3 break} c=v3 if c>=end @1 c=c+1} next} c=v2 break}}
+  c=v1 v4=c @0{loop{v5=c @1{loop{v6=c @2{bra=c if !in(niked) @2 ket=c del() c=v6 break} c=v6 if c>=end @1 c=c+1} next} c=v5
+  break}} c=v4 done
+mark_regions: I_p1=end v1=c @0{bra=c if !eq("גע") {c=v1 @0} ket=c v2=c @1{loop{@2{if !eq("לט") @2 break} @2{if !eq("בנ") @2
+  break} if c<end @1 break} c=v1 @0} c=v2 set("GE")} v3=c @0{if find(1)==0 {c=v3 @0} loop{v4=c @1{v5=c loop{@2{if !eq("צוגנ") @2
+  break} @2{if !eq("צוקט") @2 break} if !eq("צוקנ") @1 break} if c<end @1 c=v5 break} c=v4 @1{v6=c if !eq("געבנ") @1 c=v6 break}
+  c=v4 @1{bra=c if !eq("גע") @1 ket=c set("GE") break} c=v4 bra=c if !eq("צו") {c=v3 @0} ket=c set("TSU") break}} v7=c if
+  c+3>end fail c=c+3 vI_x=c c=v7 v8=c @0{if find(2)==0 {c=v8 @0}} v9=c @0{if !in(consonant) @0 if !in(consonant) @0 if
+  !in(consonant) @0 I_p1=c fail} c=v9 if !goout(vowel) fail c=c+1 if !goin(vowel) fail I_p1=c @0{if I_p1>=vI_x @0 I_p1=vI_x}
+  done
+R1: is I_p1<=c
+standard_suffix: v1=end-c @0{ket=c x=findb(4) if x==0 @0 bra=c if x==1 {if !R1() @0 del()} else if x==2 {if !R1() @0 set("יע")}
+  else if x==3 {if !R1() @0 del() ket=c x=findb(3) if x==0 @0 bra=c pick(3)} else if x==4 {loop{v2=end-c @1{if !R1() @1 del()
+  break} c=end-v2 set("ט") break} ket=c if !eqb("בראכ") @0 v3=end-c @1{if !eqb("גע") {c=end-v3 @1}} bra=c set("ברענג")} else if
+  x==5 set("גײ") else if x==6 set("נעמ") else if x==7 set("שרײב") else if x==8 set("מײד") else if x==9 set("בײט") else if x==10
+  set("בײס") else if x==11 set("װײז") else if x==12 set("טרײב") else if x==13 set("לײט") else if x==14 set("קלײב") else if x==15
+  set("רײב") else if x==16 set("רײס") else if x==17 set("שװײג") else if x==18 set("שמײס") else if x==19 set("שנײד") else if
+  x==20 set("בינד") else if x==21 set("װיטש") else if x==22 set("זינג") else if x==23 set("טרינק") else if x==24 set("צװינג")
+  else if x==25 set("שלינג") else if x==26 set("בײג") else if x==27 set("הײב") else if x==28 set("פארליר") else if x==29
+  set("שטײ") else if x==30 set("שװער") else if x==31 set("ברענג") else if x==32 {if !R1() @0 set("ה")} else if x==33
+  loop{v4=end-c @1{loop{@2{if !eqb("ג") @2 break} if !eqb("ש") @1 break} v5=end-c @2{if I_p1>c+3 {c=end-v5 @2} set("יס")} break}
+  c=end-v4 if !R1() @0 del() break}} c=end-v1 v6=end-c @0{ket=c x=findb(5) if x==0 @0 bra=c if x==1 {if !R1() @0 del()} else {if
+  !R1() @0 if !inb(consonant) @0 del()}} c=end-v6 v7=end-c @0{ket=c x=findb(6) if x==0 @0 bra=c if x==1 {if !R1() @0 del()}}
+  c=end-v7 v8=end-c @0{loop{v9=end-c @1{loop{v10=end-c @2{ket=c loop{@3{if !eqb("GE") @3 break} if !eqb("TSU") @2 break} bra=c
+  del() c=end-v10 break} c=end-v10 if c<=begin @1 c=c-1} next} c=end-v9 break}} c=end-v8 done
+stem: prelude() v1=c mark_regions() c=v1 begin=c c=end standard_suffix() c=begin done

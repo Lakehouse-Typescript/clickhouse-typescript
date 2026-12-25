@@ -1,0 +1,16 @@
+# nepali
+among 0 1: लाइ लाई सँग संग मार्फत रत मा द्वारा पछि ले सँगै मै
+among 0 2: का कि की कै को
+among 1 1: ँ ं
+among 1 2: ै
+among 2 1: थिए छ इछ एछ िछ ेछ नेछ हुनेछ इन्छ िन्छ हुन्छ एका इएका िएका ेका नेका दा इदा िदा देखि माथि एकी इएकी िएकी ेकी देखी थी दी
+among 2 1: छु एछु ेछु नेछु नु हरु हरू छे थे ने एकै ेकै नेकै दै इदै िदै एको इएको िएको ेको नेको दो इदो िदो यो इयो भयो ियो थियो
+among 2 1: दियो थ्यो छौ इछौ एछौ िछौ ेछौ नेछौ यौ थियौ छ्यौ थ्यौ छन् इछन् एछन् िछन् ेछन् नेछन् लान् छिन् थिन् पर् इस् थिइस् छस्
+among 2 1: इछस् एछस् िछस् ेछस् नेछस् िस् थिस् छेस् होस्
+remove_category_1: ket=c x=findb(0) if x==0 fail bra=c if x==1 del() else loop{@0{if !eqb("ए") @0 break} @0{if !eqb("े") @0
+  break} del() break} done
+remove_category_2: ket=c x=findb(1) if x==0 fail bra=c if x==1 {loop{@0{if !eqb("यौ") @0 break} @0{if !eqb("छौ") @0 break} @0{if
+  !eqb("नौ") @0 break} if !eqb("थे") fail break} del()} else {if !eqb("त्र") fail del()} done
+remove_category_3: ket=c if findb(2)==0 fail bra=c del() done
+stem: begin=c c=end v1=end-c remove_category_1() c=end-v1 loop{v2=end-c @0{v3=end-c remove_category_2() c=end-v3 if
+  !remove_category_3() @0 next} c=end-v2 break} c=begin done

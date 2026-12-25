@@ -46,7 +46,7 @@ test('char converts numeric values to bytes and preserves nullable types', async
     for (const argument of ["'65'", "toDecimal32('65.9',1)", 'toUInt128(65)', 'toBFloat16(65)']) {
       await assert.rejects(engine.execute('SELECT char(' + argument + ') AS x'));
     }
-    await assert.rejects(engine.execute('SELECT char() AS x'), /at least one argument/);
+    await assert.rejects(engine.execute('SELECT char() AS x'), /should be at least 1/);
   });
 });
 

@@ -201,19 +201,17 @@ function countMatches(input: Buffer, pattern: Buffer, insensitive: boolean, stop
       // An invalid byte can itself produce an empty match before the next UTF-8 segment.
       const previous = segment.start < 2 ? '' : String.fromCharCode(input[segment.start - 2]!);
       const context = previous === '' ? '' : /[A-Za-z0-9_]/.test(previous) ? 'a' : previous === '\n' ? '\n' : '!';
-      regex.lastIndex = context.length;
-      const gap = regex.exec(source.includes('$') || source.includes('\\z') ? context + '!' : context);
-      if (gap?.index === context.length && gap[0] === '') return count;
+      const gap = regex.exec(source.includes('$') || source.includes('\\z') ? context + '!' : context, context.length);
+      if (gap?.index === context.length && gap.groups[0] === '') return count;
     }
     // A nonword prefix preserves boundary and start-anchor context after an invalid byte.
     const prefix = segment.startsAtBeginning ? '' : '!';
     const text = prefix + segment.text;
     const length = Array.from(text).length;
     for (let position = prefix.length; position < length;) {
-      regex.lastIndex = position;
-      const match = regex.exec(text);
+      const match = regex.exec(text, position);
       if (match === null || match.index >= length) break;
-      const size = Array.from(match[0] ?? '').length;
+      const size = Array.from(match.groups[0] ?? '').length;
       if (size === 0) {
         if (stopAtEmpty) return count;
         position = match.index + 1;

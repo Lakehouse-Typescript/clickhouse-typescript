@@ -56,7 +56,7 @@ test('stored counts preserve Memory and FINAL semantics', async () => {
     const engine = new ClickHouseEngine(store);
     await engine.execute('CREATE TABLE memory (id UInt8) ENGINE=Memory');
     await engine.execute('INSERT INTO memory VALUES (1),(2),(3)');
-    await engine.execute('DELETE FROM memory WHERE id=2');
+    await engine.execute('ALTER TABLE memory DELETE WHERE id=2');
     assert.deepEqual((await engine.execute('SELECT count() AS n FROM memory')).rows, [{ n: 2n }]);
     await engine.execute('CREATE TABLE versions (id UInt8, v UInt8) ENGINE=ReplacingMergeTree(v) ORDER BY id');
     await engine.execute('INSERT INTO versions VALUES (1,1),(2,1)');

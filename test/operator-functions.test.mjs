@@ -59,7 +59,7 @@ test('operator functions use arithmetic and comparison types', async () => {
       "equals('a','a') AS e,less(3,2) AS l");
     assert.deepEqual(result.rows, [{ p: 260, t: 'UInt16', n: -7, e: 1, l: 0 }]);
     for (const query of ['SELECT plus(1)', 'SELECT equals(1,2,3)', 'SELECT negate()']) {
-      await assert.rejects(engine.execute(query), /expects/);
+      await assert.rejects(engine.execute(query), /Number of arguments for function/);
     }
     for (const query of ["SELECT toTypeName(plus('a','b'))", 'SELECT toTypeName(multiply([1],[2]))',
       'SELECT plus([1],[2,3])', "SELECT toTypeName(negate(toDate('2024-01-01')))"]) {

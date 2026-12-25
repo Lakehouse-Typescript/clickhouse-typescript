@@ -52,7 +52,7 @@ test('format tables parse explicit and inferred data', async () => {
     assert.deepEqual((await execute("DESCRIBE format($$(1,'a'),(2,'b')$$)")).rows.map(({ name, type }) => [name, type]),
       [['c1', 'Nullable(Int64)'], ['c2', 'Nullable(String)']]);
     assert.equal(await output(execute, "SELECT * FROM format('CSV', 'id UInt8', {data:String})", {
-      queryParameters: { data: '1\n2\n' },
+      queryParameters: { data: '1\\n2\\n' },
     }), '{"id":1}\n{"id":2}\n');
     assert.equal((await execute("SELECT * FROM format('CSV', 'id UInt8', '')")).rows.length, 0);
     await assert.rejects(() => execute("SELECT * FROM format('CSV', 'id UInt8', toString(number))"));

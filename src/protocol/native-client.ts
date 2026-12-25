@@ -460,6 +460,8 @@ class NativeSocketReader implements NativeBlockReader {
     this.iterator = socket[Symbol.asyncIterator]();
   }
 
+  peekBytes(): Buffer { return this.buffered; }
+
   async readBytes(length: number): Promise<Buffer> {
     if (this.closed) throw new Error('Remote Native connection reader is closed');
     if (!Number.isSafeInteger(length) || length < 0 || length > MAX_NATIVE_MESSAGE_BYTES) {

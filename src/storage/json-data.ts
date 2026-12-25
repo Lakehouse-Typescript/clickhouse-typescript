@@ -1,5 +1,10 @@
+import { ClickHouseError } from '../error-definitions.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { DateTimeInputMode } from './date-time-conversion.js';
+import { memoizeByText } from './memoize.js';
+
+// Results of functions that queries call for every row with the same few types and names.
+const parseJsonDataTypeOptionsCache = memoizeByText((type: string) => computeParseJsonDataTypeOptions(type));
 
 export type JsonValue =
   | string
@@ -262,6 +267,10 @@ export const DEFAULT_JSON_DATA_TYPE_OPTIONS: JsonDataTypeOptions = {
 };
 
 export function parseJsonDataTypeOptions(type: string): JsonDataTypeOptions | undefined {
+  return parseJsonDataTypeOptionsCache(type);
+}
+
+function computeParseJsonDataTypeOptions(type: string): JsonDataTypeOptions | undefined {
   if (type === 'JSON') return DEFAULT_JSON_DATA_TYPE_OPTIONS;
   const match = /^JSON\(([\s\S]*)\)$/.exec(type);
   if (match === null) return undefined;
@@ -648,7 +657,10 @@ export function parseNativeJsonDocument(source: string): JsonObject {
 
 function normalizeJsonObject(value: unknown, path: string): JsonObject {
   const normalized = normalizeJsonValueAt(value, path);
-  if (!isJsonObject(normalized)) throw new Error(`JSON value at ${path} must be an object`);
+  if (!isJsonObject(normalized)) {
+    throw new ClickHouseError('INCORRECT_DATA', 'Cannot insert data into JSON column: Cannot read JSON object from JSON element: ' +
+      serializeJsonValue(normalized));
+  }
   return normalized;
 }
 
@@ -897,7 +909,7 @@ class LosslessJsonValueParser {
     if (this.consume('}')) return result;
     while (true) {
       this.skipSpace();
-      if (this.source[this.position] !== '"') throw new Error(`Expected a JSON object key at position ${this.position}`);
+      if (this.source[this.position] !== '"') throw new ClickHouseError('INCORRECT_DATA', `Cannot parse JSON object here: ${this.source}`);
       const key = this.parseString();
       this.skipSpace();
       this.expect(':');

@@ -1,0 +1,22 @@
+# danish
+group c bcdfghjklmnpqrstvwxz
+group v aeiouyåæø
+group s_ending abcdfghjklmnoprtvyzå
+among 0 1: hed ethed ered e erede ende erende ene erne ere en heden eren er heder erer heds es endes erendes enes ernes eres ens
+among 0 1: hedens erens ers ets erets et eret
+among 0 2: s
+among 1 -1: gd dt gt kt
+among 2 1: ig lig elig els
+among 2 2: løst
+mark_regions: I_p1=end v1=c @0{loop{if !goout(v) @0 c=c+1 if !goin(v) @0 c=c+1 break} I_p1=c} c=v1 v3=c if c+3>end fail c=c+3
+  @0{if I_p1>=c @0 I_p1=c} c=v3 done
+main_suffix: if c<I_p1 fail v2=begin begin=I_p1 ket=c x=findb(0) if x==0 {begin=v2 fail} bra=c begin=v2 if x==1 del() else {if
+  !inb(s_ending) fail del()} done
+consonant_pair: v1=end-c if c<I_p1 fail v3=begin begin=I_p1 ket=c if findb(1)==0 {begin=v3 fail} bra=c begin=v3 c=end-v1 if
+  c<=begin fail c=c-1 bra=c del() done
+other_suffix: v1=end-c @0{ket=c if !eqb("st") @0 bra=c if !eqb("ig") @0 del()} c=end-v1 if c<I_p1 fail v3=begin begin=I_p1 ket=c
+  x=findb(2) if x==0 {begin=v3 fail} bra=c begin=v3 if x==1 {del() v4=end-c consonant_pair() c=end-v4} else set("løs") done
+undouble: if c<I_p1 fail v2=begin begin=I_p1 ket=c if !inb(c) {begin=v2 fail} bra=c vS_ch=slice() begin=v2 if !eqb(vS_ch) fail
+  del() done
+stem: if !mark_regions() fail begin=c c=end v1=end-c main_suffix() c=end-v1 v2=end-c consonant_pair() c=end-v2 v3=end-c
+  other_suffix() c=end-v3 v4=end-c undouble() c=end-v4 c=begin done

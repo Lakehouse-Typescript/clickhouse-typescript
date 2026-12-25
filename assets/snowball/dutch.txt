@@ -1,0 +1,145 @@
+# dutch
+group E eèéêë
+group AIOU aiouàáâäìíîïòóôöùúûü
+group AEIOU aeiouàáâäèéêëìíîïòóôöùúûü
+group v aeiouyàáâäèéêëìíîïòóôöùúûü
+group v_WX aeiouwxyàáâäèéêëìíîïòóôöùúûü
+among 0 1: a o u à á â ä ò ó ô ö ù ú û ü
+among 0 2: e è é ê
+among 0 3: eë
+among 0 4: ië
+among 1 8: nde
+among 1 7: en
+among 1 2: s
+among 1 1: 's
+among 1 4: es
+among 1 3: ies
+among 1 6: aus
+among 1 5: és
+among 2 5: de
+among 2 2: ge
+among 2 4: ische
+among 2 1: je
+among 2 3: lijke
+among 2 9: le
+among 2 10: ene
+among 2 8: re
+among 2 7: se
+among 2 6: te
+among 2 11: ieve
+among 3 3: heid sel ster
+among 3 7: fie
+among 3 8: gie
+among 3 1: atie
+among 3 5: isme ing erij
+among 3 6: arij
+among 3 4: rder
+among 3 2: iteit
+among 3 10: dst
+among 3 9: tst
+among 4 9: end erig eriger erigst
+among 4 2: atief
+among 4 3: achtig baar achtiger achtigst
+among 4 1: ioneel
+among 4 5: laar
+among 4 4: naar
+among 4 6: raar
+among 4 8: lijker lijkst
+among 4 7: tant
+among 5 1: ig iger igst
+among 6 2: ft
+among 6 1: kt
+among 6 3: pt
+strings 6 k|f|p
+among 7 1: bb
+among 7 2: cc
+among 7 3: dd
+among 7 4: ff v
+among 7 5: gg
+among 7 6: hh
+among 7 7: jj
+among 7 8: kk
+among 7 9: ll
+among 7 10: mm
+among 7 11: nn
+among 7 12: pp
+among 7 13: qq
+among 7 14: rr
+among 7 15: ss z
+among 7 16: tt
+among 7 17: vv
+among 7 18: ww
+among 7 19: xx
+among 7 20: zz
+among 8 1: d
+among 8 2: t
+among 9 -1: "" vali
+among 9 1: eft vaa val vare
+among 10 1: ë
+among 10 2: ï
+strings 10 e|i
+among 11 1: ë
+among 11 2: ï
+strings 11 e|i
+R1: is I_p1<=c
+R2: is I_p2<=c
+V: v1=end-c loop{@0{if !inb(v) @0 break} if !eqb("ij") fail break} c=end-v1 done
+VX: v1=end-c if c<=begin fail c=c-1 loop{@0{if !inb(v) @0 break} if !eqb("ij") fail break} c=end-v1 done
+C: v1=end-c @0{if !eqb("ij") @0 fail} if !outb(v) fail c=end-v1 done
+lengthen_V: v1=end-c @0{if !outb(v_WX) @0 ket=c x=findb(0) if x==0 @0 bra=c if x==1 {v2=end-c loop{@1{if !outb(AEIOU) @1 break}
+  if c>begin @0 break} c=end-v2 vS_ch=slice() vc=c insert(c c vS_ch) c=vc} else if x==2 {v3=end-c loop{@1{if !outb(AEIOU) @1
+  break} if c>begin @0 break} v4=end-c @1{loop{@2{if !inb(AIOU) @2 break} if !inb(E) @1 if c>begin @1 break} @0} c=end-v4
+  v5=end-c @1{if c<=begin @1 c=c-1 if !inb(AIOU) @1 if !outb(AEIOU) @1 @0} c=end-v5 c=end-v3 vS_ch=slice() vc=c insert(c c
+  vS_ch) c=vc} else if x==3 set("eëe") else set("iee")} c=end-v1 done
+Step_1: ket=c x=findb(1) if x==0 fail bra=c if x==1 del() else if x==2 {if !R1() fail v1=end-c @0{if !eqb("t") @0 if !R1() @0
+  fail} c=end-v1 if !C() fail del()} else if x==3 {if !R1() fail set("ie")} else if x==4 loop{v2=end-c @0{v3=end-c if !eqb("ar")
+  @0 if !R1() @0 if !C() @0 c=end-v3 del() lengthen_V() break} c=end-v2 @0{v4=end-c if !eqb("er") @0 if !R1() @0 if !C() @0
+  c=end-v4 del() break} c=end-v2 if !R1() fail if !C() fail set("e") break} else if x==5 {if !R1() fail set("é")} else if x==6
+  {if !R1() fail if !V() fail set("au")} else if x==7 loop{v5=end-c @0{if !eqb("hed") @0 if !R1() @0 bra=c set("heid") break}
+  c=end-v5 @0{if !eqb("nd") @0 del() break} c=end-v5 @0{if !eqb("d") @0 if !R1() @0 if !C() @0 bra=c del() break} c=end-v5
+  @0{loop{@1{if !eqb("i") @1 break} if !eqb("j") @0 break} if !V() @0 del() break} c=end-v5 if !R1() fail if !C() fail del()
+  lengthen_V() break} else set("nd") done
+Step_2: ket=c x=findb(2) if x==0 fail bra=c if x==1 loop{v1=end-c @0{if !eqb("'t") @0 bra=c del() break} c=end-v1 @0{if
+  !eqb("et") @0 bra=c if !R1() @0 if !C() @0 del() break} c=end-v1 @0{if !eqb("rnt") @0 bra=c set("rn") break} c=end-v1 @0{if
+  !eqb("t") @0 bra=c if !R1() @0 if !VX() @0 del() break} c=end-v1 @0{if !eqb("ink") @0 bra=c set("ing") break} c=end-v1 @0{if
+  !eqb("mp") @0 bra=c set("m") break} c=end-v1 @0{if !eqb("'") @0 bra=c if !R1() @0 del() break} c=end-v1 bra=c if !R1() fail if
+  !C() fail del() break} else if x==2 {if !R1() fail set("g")} else if x==3 {if !R1() fail set("lijk")} else if x==4 {if !R1()
+  fail set("isch")} else if x==5 {if !R1() fail if !C() fail del()} else if x==6 {if !R1() fail set("t")} else if x==7 {if !R1()
+  fail set("s")} else if x==8 {if !R1() fail set("r")} else if x==9 {if !R1() fail del() insert(c c "l") lengthen_V()} else if
+  x==10 {if !R1() fail if !C() fail del() insert(c c "en") lengthen_V()} else {if !R1() fail if !C() fail set("ief")} done
+Step_3: ket=c x=findb(3) if x==0 fail bra=c if x==1 {if !R1() fail set("eer")} else if x==2 {if !R1() fail del() lengthen_V()}
+  else if x==3 {if !R1() fail del()} else if x==4 set("r") else if x==5 loop{v1=end-c @0{if !eqb("ild") @0 set("er") break}
+  c=end-v1 if !R1() fail del() lengthen_V() break} else if x==6 {if !R1() fail if !C() fail set("aar")} else if x==7 {if !R2()
+  fail del() insert(c c "f") lengthen_V()} else if x==8 {if !R2() fail del() insert(c c "g") lengthen_V()} else if x==9 {if
+  !R1() fail if !C() fail set("t")} else {if !R1() fail if !C() fail set("d")} done
+Step_4: loop{v1=end-c @0{ket=c x=findb(4) if x==0 @0 bra=c if x==1 {if !R1() @0 set("ie")} else if x==2 {if !R1() @0 set("eer")}
+  else if x==3 {if !R1() @0 del()} else if x==4 {if !R1() @0 if !V() @0 set("n")} else if x==5 {if !R1() @0 if !V() @0 set("l")}
+  else if x==6 {if !R1() @0 if !V() @0 set("r")} else if x==7 {if !R1() @0 set("teer")} else if x==8 {if !R1() @0 set("lijk")}
+  else {if !R1() @0 if !C() @0 del() lengthen_V()} break} c=end-v1 ket=c if findb(5)==0 fail bra=c if !R1() fail v2=end-c @0{if
+  !eqb("inn") @0 if c>begin @0 fail} c=end-v2 if !C() fail del() lengthen_V() break} done
+Step_7: ket=c x=findb(6) if x==0 fail bra=c pick(6) done
+Step_6: ket=c x=findb(7) if x==0 fail bra=c if x==1 set("b") else if x==2 set("c") else if x==3 set("d") else if x==4 set("f")
+  else if x==5 set("g") else if x==6 set("h") else if x==7 set("j") else if x==8 set("k") else if x==9 set("l") else if x==10
+  set("m") else if x==11 {v1=end-c @0{if !eqb("i") @0 if c>begin @0 fail} c=end-v1 set("n")} else if x==12 set("p") else if
+  x==13 set("q") else if x==14 set("r") else if x==15 set("s") else if x==16 set("t") else if x==17 set("v") else if x==18
+  set("w") else if x==19 set("x") else set("z") done
+Step_1c: ket=c x=findb(8) if x==0 fail bra=c if !R1() fail if !C() fail if x==1 {v1=end-c @0{if !eqb("n") @0 if !R1() @0 fail}
+  c=end-v1 loop{v2=end-c @0{if !eqb("in") @0 if c>begin @0 set("n") break} c=end-v2 del() break}} else {v3=end-c @0{if !eqb("h")
+  @0 if !R1() @0 fail} c=end-v3 v4=end-c @0{if !eqb("en") @0 if c>begin @0 fail} c=end-v4 del()} done
+Lose_prefix: bra=c if !eq("ge") fail ket=c v1=c if c+3>end fail c=c+3 c=v1 v2=c loop{v3=c @0{loop{@1{if !eq("ij") @1 break} if
+  !in(v) @0 break} break} c=v3 if c>=end fail c=c+1} loop{v4=c @0{loop{@1{if !eq("ij") @1 break} if !in(v) @0 break} next} c=v4
+  break} if c>=end fail c=v2 x=find(9) if x==1 fail B_GE_removed=1 del() v5=c @0{bra=c x=find(10) if x==0 @0 ket=c pick(10)}
+  c=v5 done
+Lose_infix: if c>=end fail c=c+1 loop{@0{bra=c if !eq("ge") @0 ket=c break} if c>=end fail c=c+1} v1=c if c+3>end fail c=c+3
+  c=v1 v2=c loop{v3=c @0{loop{@1{if !eq("ij") @1 break} if !in(v) @0 break} break} c=v3 if c>=end fail c=c+1} loop{v4=c
+  @0{loop{@1{if !eq("ij") @1 break} if !in(v) @0 break} next} c=v4 break} if c>=end fail c=v2 B_GE_removed=1 del() v5=c @0{bra=c
+  x=find(11) if x==0 @0 ket=c pick(11)} c=v5 done
+measure: I_p1=end I_p2=end v1=c @0{loop{@1{if !out(v) @1 next} break} v2=1 loop{v3=c @1{loop{@2{if !eq("ij") @2 break} if !in(v)
+  @1 break} v2=v2-1 next} c=v3 break} if v2>0 @0 if !out(v) @0 I_p1=c loop{@1{if !out(v) @1 next} break} v4=1 loop{v5=c
+  @1{loop{@2{if !eq("ij") @2 break} if !in(v) @1 break} v4=v4-1 next} c=v5 break} if v4>0 @0 if !out(v) @0 I_p2=c} c=v1 done
+stem: stemmed=0 measure() begin=c c=end v1=end-c @0{if !Step_1() @0 stemmed=1} c=end-v1 v2=end-c @0{if !Step_2() @0 stemmed=1}
+  c=end-v2 v3=end-c @0{if !Step_3() @0 stemmed=1} c=end-v3 v4=end-c @0{if !Step_4() @0 stemmed=1} c=end-v4 c=begin
+  B_GE_removed=0 v5=c @0{v6=c if !Lose_prefix() @0 c=v6 measure()} c=v5 begin=c c=end v7=end-c @0{if !B_GE_removed @0 stemmed=1
+  if !Step_1c() @0} c=end-v7 c=begin B_GE_removed=0 v8=c @0{v9=c if !Lose_infix() @0 c=v9 measure()} c=v8 begin=c c=end
+  v10=end-c @0{if !B_GE_removed @0 stemmed=1 if !Step_1c() @0} c=end-v10 c=begin begin=c c=end v11=end-c @0{if !Step_7() @0
+  stemmed=1} c=end-v11 v12=end-c @0{if !stemmed @0 if !Step_6() @0} c=end-v12 c=begin done

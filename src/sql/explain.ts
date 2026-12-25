@@ -312,7 +312,6 @@ export async function buildExplainPlan(
       }
       const relation = await context.resolve(reference, currentDatabase, statement);
       if (relation.query !== undefined) {
-        if (reference.final) throw new Error('FINAL is not supported for views');
         const result = await buildBlock(relation.query, relation.queryDatabase ?? relation.database, new Map(), nextAncestors, new Map());
         return { root: result.root, relation: { ...relation, columns: result.columns } };
       }

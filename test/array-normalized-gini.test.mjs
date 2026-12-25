@@ -65,7 +65,7 @@ test('arrayNormalizedGini calculates predicted and ideal Gini coefficients', asy
     await assert.rejects(engine.execute('SELECT arrayNormalizedGini([1],[0,1])'), /equal sizes/);
     await assert.rejects(engine.execute('SELECT arrayNormalizedGini([1,NULL],[0,1])'), /numeric elements/);
     await assert.rejects(engine.execute('SELECT arrayNormalizedGini([toDecimal32(1,2)],[0])'), /numeric elements/);
-    await assert.rejects(engine.execute('SELECT arrayNormalizedGini([1],[0],true)'), /two Array arguments/);
+    await assert.rejects(engine.execute('SELECT arrayNormalizedGini([1],[0],true)'), /passed 3, should be 2/);
   });
 });
 

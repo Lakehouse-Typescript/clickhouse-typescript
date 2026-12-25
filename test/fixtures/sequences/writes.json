@@ -1,0 +1,502 @@
+[
+ [
+  "CREATE TABLE u (k UInt8, a UInt8, b Decimal(9,2), c String, d Date, e DateTime64(3), f Array(UInt8), g Nullable(UInt8), h Enum8('a'=1,'b'=2), i Map(String,UInt8), j LowCardinality(String), l Tuple(x UInt8, y String), m Bool, n FixedString(4)) ENGINE = MergeTree ORDER BY k",
+  ""
+ ],
+ [
+  "INSERT INTO u VALUES (1,1,1.5,'x','2026-01-02','2026-01-02 03:04:05.678',[1,2],NULL,'a',{'q':1},'lc',(1,'z'),true,'abcd')",
+  ""
+ ],
+ [
+  "ALTER TABLE u UPDATE a = 300 WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT a FROM u",
+  "a\nUInt8\n44\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE a = 1.7 WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT a FROM u",
+  "a\nUInt8\n1\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE a = a + 255 WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT a FROM u",
+  "a\nUInt8\n0\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE b = 0.29 WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT b FROM u",
+  "b\nDecimal(9, 2)\n0.28\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE b = b * 1.5 WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT b FROM u",
+  "b\nDecimal(9, 2)\n0.42\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE b = b + 1, c = b WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT b, c FROM u",
+  "b\tc\nDecimal(9, 2)\tString\n1.42\t0.42\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE c = 5 WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT c FROM u",
+  "c\nString\n5\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE c = f WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT c FROM u",
+  "c\nString\n[1,2]\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE d = '2026-02-03' WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT d FROM u",
+  "d\nDate\n2026-02-03\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE d = e WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT d FROM u",
+  "d\nDate\n2026-01-02\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE e = d WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "ALTER TABLE u UPDATE e = '2026-05-06 07:08:09.123' WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT e FROM u",
+  "e\nDateTime64(3)\n2026-05-06 07:08:09.123\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE e = e + 1 WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT e FROM u",
+  "e\nDateTime64(3)\n2026-05-06 07:08:10.123\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE f = [300,1.5] WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT f FROM u",
+  "f\nArray(UInt8)\n[44,1]\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE f = arrayMap(x -> x*200, f) WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT f FROM u",
+  "f\nArray(UInt8)\n[96,200]\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE g = 7 WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT g FROM u",
+  "g\nNullable(UInt8)\n7\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE g = NULL WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT g FROM u",
+  "g\nNullable(UInt8)\n\\N\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE h = 'b' WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT h FROM u",
+  "h\nEnum8(\\'a\\' = 1, \\'b\\' = 2)\nb\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE h = 1 WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT h FROM u",
+  "h\nEnum8(\\'a\\' = 1, \\'b\\' = 2)\na\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE i = map('z', 300) WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT i FROM u",
+  "i\nMap(String, UInt8)\n{'z':44}\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE j = 'other' WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT j FROM u",
+  "j\nLowCardinality(String)\nother\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE l = (300, 5) WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT l FROM u",
+  "l\nTuple(x UInt8, y String)\n(44,'5')\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE m = 5 WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT m FROM u",
+  "m\nBool\ntrue\n"
+ ],
+ [
+  "ALTER TABLE u UPDATE n = 'ab' WHERE 1 SETTINGS mutations_sync=2",
+  ""
+ ],
+ [
+  "SELECT n FROM u",
+  "n\nFixedString(4)\nab\\0\\0\n"
+ ],
+ [
+  "CREATE TABLE d1 (k UInt8, a UInt8 DEFAULT 300, b Decimal(9,2) DEFAULT 0.29, c String DEFAULT k, d Date DEFAULT '2026-01-02', e DateTime64(3) DEFAULT d, f Array(UInt8) DEFAULT [1.5], g Decimal(9,2) DEFAULT b, h UInt8 MATERIALIZED k * 200, i String ALIAS b, j Decimal(9,2) MATERIALIZED b / 3) ENGINE = MergeTree ORDER BY k",
+  ""
+ ],
+ [
+  "INSERT INTO d1 (k) VALUES (3)",
+  ""
+ ],
+ [
+  "SELECT *, h, i, j FROM d1",
+  "k\ta\tb\tc\td\te\tf\tg\th\ti\tj\nUInt8\tUInt8\tDecimal(9, 2)\tString\tDate\tDateTime64(3)\tArray(UInt8)\tDecimal(9, 2)\tUInt8\tString\tDecimal(9, 2)\n3\t44\t0.28\t3\t2026-01-02\t2026-01-02 00:00:00.000\t[1]\t0.28\t88\t0.28\t0.09\n"
+ ],
+ [
+  "INSERT INTO d1 (k, b) SELECT 4, 1.005",
+  ""
+ ],
+ [
+  "SELECT *, h, i, j FROM d1 ORDER BY k",
+  "k\ta\tb\tc\td\te\tf\tg\th\ti\tj\nUInt8\tUInt8\tDecimal(9, 2)\tString\tDate\tDateTime64(3)\tArray(UInt8)\tDecimal(9, 2)\tUInt8\tString\tDecimal(9, 2)\n3\t44\t0.28\t3\t2026-01-02\t2026-01-02 00:00:00.000\t[1]\t0.28\t88\t0.28\t0.09\n4\t44\t1\t4\t2026-01-02\t2026-01-02 00:00:00.000\t[1]\t1\t32\t1\t0.33\n"
+ ],
+ [
+  "CREATE TABLE m0 (a Float64, b Decimal(18,4), c String) ENGINE = MergeTree ORDER BY tuple()",
+  ""
+ ],
+ [
+  "CREATE TABLE m1 (a Decimal(9,2), b Decimal(9,2), c UInt8) ENGINE = MergeTree ORDER BY tuple()",
+  ""
+ ],
+ [
+  "CREATE MATERIALIZED VIEW mv TO m1 AS SELECT a, b, c FROM m0",
+  ""
+ ],
+ [
+  "INSERT INTO m0 VALUES (0.29, 1.2345, '7')",
+  ""
+ ],
+ [
+  "SELECT * FROM m1",
+  "a\tb\tc\nDecimal(9, 2)\tDecimal(9, 2)\tUInt8\n0.28\t1.23\t7\n"
+ ],
+ [
+  "CREATE TABLE t1 (a UInt16, b Decimal(18,4), c String, d String, e DateTime64(6), f Array(UInt16), g Nullable(UInt8), h Enum8('a'=1)) ENGINE = MergeTree ORDER BY tuple()",
+  ""
+ ],
+ [
+  "INSERT INTO t1 VALUES (300, 1.2345, '5', '1.25', '2026-01-02 03:04:05.123456', [300], NULL, 'a')",
+  ""
+ ],
+ [
+  "ALTER TABLE t1 MODIFY COLUMN a UInt8",
+  ""
+ ],
+ [
+  "ALTER TABLE t1 MODIFY COLUMN b Decimal(18,2)",
+  ""
+ ],
+ [
+  "ALTER TABLE t1 MODIFY COLUMN c UInt8",
+  ""
+ ],
+ [
+  "ALTER TABLE t1 MODIFY COLUMN d Decimal(9,1)",
+  ""
+ ],
+ [
+  "ALTER TABLE t1 MODIFY COLUMN e DateTime64(3)",
+  ""
+ ],
+ [
+  "ALTER TABLE t1 MODIFY COLUMN f Array(UInt8)",
+  ""
+ ],
+ [
+  "ALTER TABLE t1 MODIFY COLUMN h Enum8('a'=1,'b'=2)",
+  ""
+ ],
+ [
+  "SELECT * FROM t1",
+  "a\tb\tc\td\te\tf\tg\th\nUInt8\tDecimal(18, 2)\tUInt8\tDecimal(9, 1)\tDateTime64(3)\tArray(UInt8)\tNullable(UInt8)\tEnum8(\\'a\\' = 1, \\'b\\' = 2)\n44\t1.23\t5\t1.2\t2026-01-02 03:04:05.123\t[44]\t\\N\ta\n"
+ ],
+ [
+  "SELECT *, toTypeName(e) FROM c1",
+  60
+ ],
+ [
+  "CREATE TABLE c2 (a Decimal(9,2), b String) ENGINE = MergeTree ORDER BY tuple() AS SELECT 0.29 AS a, toDecimal32(1.50,2) AS b",
+  ""
+ ],
+ [
+  "SELECT * FROM c2",
+  "a\tb\nDecimal(9, 2)\tString\n0.28\t1.5\n"
+ ],
+ [
+  "INSERT INTO c2 (b, a) SELECT 1, 2 UNION ALL SELECT 'x', 3",
+  ""
+ ],
+ [
+  "INSERT INTO c2 (b, a) SELECT '1', 2 UNION ALL SELECT 'x', 3",
+  ""
+ ],
+ [
+  "SELECT * FROM c2 ORDER BY a",
+  "a\tb\nDecimal(9, 2)\tString\n0.28\t1.5\n2\t1\n2\t1\n3\tx\n3\tx\n"
+ ],
+ [
+  "INSERT INTO c2 VALUES (1, 'a'), (2, concat('b','c')), (toDecimal32(3.5,1), 5)",
+  ""
+ ],
+ [
+  "SELECT * FROM c2 ORDER BY a, b",
+  "a\tb\nDecimal(9, 2)\tString\n0.28\t1.5\n1\ta\n2\t1\n2\t1\n2\tbc\n3\tx\n3\tx\n3.5\t5\n"
+ ],
+ [
+  "INSERT INTO c2 (*) VALUES (9, 'star')",
+  ""
+ ],
+ [
+  "INSERT INTO c2 (* EXCEPT(a)) VALUES ('exc')",
+  ""
+ ],
+ [
+  "SELECT * FROM c2 ORDER BY a, b",
+  "a\tb\nDecimal(9, 2)\tString\n0\texc\n0.28\t1.5\n1\ta\n2\t1\n2\t1\n2\tbc\n3\tx\n3\tx\n3.5\t5\n9\tstar\n"
+ ],
+ [
+  "INSERT INTO c2 VALUES (1, 'a') (2, 'nocomma')",
+  ""
+ ],
+ [
+  "INSERT INTO c2 VALUES (1)",
+  62
+ ],
+ [
+  "INSERT INTO c2 VALUES (1,2,3)",
+  62
+ ],
+ [
+  "INSERT INTO c2 VALUES (abc, 1)",
+  47
+ ],
+ [
+  "INSERT INTO c2 VALUES (1 +, 1)",
+  62
+ ],
+ [
+  "INSERT INTO c2 VALUES",
+  ""
+ ],
+ [
+  "INSERT INTO c2 VALUES (1, 'x'\nINSERT INTO c2 VALUES (DEFAULT, DEFAULT)",
+  62
+ ],
+ [
+  "INSERT INTO c2 VALUES (1, 'semi')",
+  ""
+ ],
+ [
+  "INSERT INTO c2 VALUES (1, 'cmt') -- comment",
+  ""
+ ],
+ [
+  "INSERT INTO c2 VALUES (now() - now(), toString(number))",
+  47
+ ],
+ [
+  "SELECT count() FROM c2",
+  "count()\nUInt64\n14\n"
+ ],
+ [
+  "INSERT INTO c2 VALUES (1, (SELECT 'sub'))",
+  ""
+ ],
+ [
+  "SELECT count() FROM c2",
+  "count()\nUInt64\n15\n"
+ ],
+ [
+  "INSERT INTO c2 SETTINGS async_insert=0 VALUES (1, 'set')",
+  ""
+ ],
+ [
+  "INSERT INTO TABLE c2 VALUES (1, 'tab')",
+  ""
+ ],
+ [
+  "INSERT INTO TABLE FUNCTION null('x UInt8') VALUES (1)",
+  ""
+ ],
+ [
+  "INSERT INTO c2 (a) VALUES (5), (6), (7)",
+  ""
+ ],
+ [
+  "SELECT count(), sum(a) FROM c2",
+  "count()\tsum(a)\nUInt64\tDecimal(38, 2)\n20\t51.78\n"
+ ],
+ [
+  "CREATE TABLE `values` (`values` UInt8) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO `values` VALUES (1)",
+  ""
+ ],
+ [
+  "INSERT INTO values (`values`) VALUES (2)",
+  ""
+ ],
+ [
+  "INSERT INTO values VALUES (3)",
+  ""
+ ],
+ [
+  "SELECT * FROM values ORDER BY ALL",
+  "values\nUInt8\n1\n2\n3\n"
+ ],
+ [
+  "CREATE TABLE z (a UInt8, b String, m UInt8 MATERIALIZED 7) ENGINE=Memory",
+  ""
+ ],
+ [
+  "INSERT INTO z (* EXCEPT a) VALUES ('x')",
+  ""
+ ],
+ [
+  "INSERT INTO z (* EXCEPT(a, b)) VALUES ('x')",
+  90
+ ],
+ [
+  "INSERT INTO z (COLUMNS('^a')) VALUES (1)",
+  ""
+ ],
+ [
+  "INSERT INTO z (COLUMNS(b, a)) VALUES ('q', 1)",
+  ""
+ ],
+ [
+  "INSERT INTO z (a, * EXCEPT(a)) VALUES (1,'x')",
+  ""
+ ],
+ [
+  "INSERT INTO z (*, a) VALUES (1,'x',2)",
+  15
+ ],
+ [
+  "INSERT INTO z (a, a) VALUES (1,2)",
+  15
+ ],
+ [
+  "INSERT INTO z (nope) VALUES (1)",
+  16
+ ],
+ [
+  "INSERT INTO z (m) VALUES (1)",
+  44
+ ],
+ [
+  "INSERT INTO z (a,) VALUES (1)",
+  ""
+ ],
+ [
+  "INSERT INTO z (z.a) VALUES (1)",
+  ""
+ ],
+ [
+  "INSERT INTO z (z.*) VALUES (1,'x')",
+  ""
+ ],
+ [
+  "INSERT INTO z (* EXCEPT a) SELECT 'sel'",
+  ""
+ ],
+ [
+  "INSERT INTO z (*) SELECT 1",
+  20
+ ],
+ [
+  "INSERT INTO z VALUES # c\n(7,'x')",
+  ""
+ ],
+ [
+  "INSERT INTO z FORMAT Values (8,'x') -- foo",
+  ""
+ ],
+ [
+  "INSERT INTO z VALUES (9,'x'), -- foo\n (10, 'y')",
+  ""
+ ],
+ [
+  "INSERT INTO z VALUES (1 /* a */,'x' -- q\n)",
+  ""
+ ],
+ [
+  "INSERT INTO z VALUES ((SELECT 11), (SELECT 'q'))",
+  ""
+ ],
+ [
+  "INSERT INTO z VALUES ((SELECT count() FROM z), 'cnt')",
+  ""
+ ],
+ [
+  "INSERT INTO z VALUES ((SELECT number FROM numbers(3)), 'many')",
+  125
+ ]
+]

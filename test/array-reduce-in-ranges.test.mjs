@@ -59,7 +59,7 @@ test('arrayReduceInRanges aggregates clipped slices and aligned arrays', async (
     );
     await assert.rejects(
       engine.execute("SELECT arrayReduceInRanges('sum', [(1,2)])"),
-      /aggregate name, ranges, and one or more Arrays/,
+      /passed 2, should be at least 3/,
     );
   });
 });

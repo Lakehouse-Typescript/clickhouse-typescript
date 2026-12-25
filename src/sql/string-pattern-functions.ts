@@ -1,15 +1,16 @@
 import { isUtf8 } from 'node:buffer';
-import { RE2, type RE2ExecArray } from 're2-wasm';
+import { matchesOf, RegularExpression } from '../regular-expression.js';
 import { decodeByteString } from '../storage/byte-string.js';
 import { isFixedStringDataType } from '../storage/fixed-string.js';
 import {
   arrayElementDataType, isArrayDataType, isLowCardinalityDataType, isNullableDataType,
   lowCardinalityElementDataType, type DataType,
 } from '../storage/types.js';
+import { isAsciiText, plainRegExp } from './plain-regexp.js';
 
 const patternNames = new Set(['match', 'extract', 'extractall', 'replaceregexpone', 'replaceregexpall', 'splitbyregexp']);
 const multiPattern = /^multisearch(any|firstindex|firstposition|allpositions)(caseinsensitive)?(utf8)?$/;
-const cache = new Map<string, RE2>();
+const cache = new Map<string, RegularExpression>();
 
 export function isStringPatternFunction(name: string): boolean {
   return patternNames.has(name) || multiPattern.test(name);
@@ -65,15 +66,14 @@ function bytes(value: unknown): Buffer {
   throw new Error('Expected a String value');
 }
 
-export function regexFor(pattern: string, caseInsensitive = false): RE2 {
+export function regexFor(pattern: string, caseInsensitive = false): RegularExpression {
   const key = (caseInsensitive ? 'i:' : 's:') + pattern;
   let regex = cache.get(key);
   if (regex === undefined) {
-    regex = new RE2(pattern, caseInsensitive ? 'gsiu' : 'gsu');
+    regex = new RegularExpression(pattern, { dotAll: true, ignoreCase: caseInsensitive });
     if (cache.size >= 64) cache.delete(cache.keys().next().value!);
     cache.set(key, regex);
   }
-  regex.lastIndex = 0;
   return regex;
 }
 
@@ -85,24 +85,6 @@ function inputText(input: Buffer): { text: string; encoding: 'utf8' | 'latin1' }
 function patternText(input: Buffer): string {
   if (!isUtf8(input)) throw new Error('Invalid UTF-8 regular expression');
   return input.toString('utf8');
-}
-
-// The RE2 wrapper reports code-point offsets, while JavaScript slices use UTF-16 offsets.
-function* matches(regex: RE2, input: string): Generator<{ match: RE2ExecArray; start: number; end: number }> {
-  const offsets = [0];
-  let offset = 0;
-  for (const character of input) { offset += character.length; offsets.push(offset); }
-  let position = 0;
-  while (position < offsets.length) {
-    regex.lastIndex = position;
-    const match = regex.exec(input);
-    if (match === null) break;
-    const start = offsets[match.index];
-    if (start === undefined) break;
-    const end = start + (match[0]?.length ?? 0);
-    yield { match, start, end };
-    position = match.index + Math.max(1, Array.from(match[0] ?? '').length);
-  }
 }
 
 function captureCount(pattern: string): number {
@@ -151,7 +133,7 @@ function splitRegexp(input: Buffer, pattern: string, maximum: number | undefined
   const { text, encoding } = inputText(input);
   const result: unknown[] = [];
   let start = 0;
-  for (const part of matches(regexFor(pattern), text)) {
+  for (const part of matchesOf(regexFor(pattern), text)) {
     if (part.start === part.end) break;
     result.push(decodeByteString(Buffer.from(text.slice(start, part.start), encoding)));
     start = part.end;
@@ -197,6 +179,44 @@ function multiSearch(name: string, haystack: Buffer, needles: readonly unknown[]
   return positions.reduce((minimum, position) => position === 0 ? minimum : Math.min(minimum || Infinity, position), 0);
 }
 
+/** The result for ASCII text and a pattern that JavaScript can match. Every offset is then the same in bytes and in characters. */
+function evaluatePlainPattern(name: string, [input, pattern, replacement]: readonly unknown[]): unknown {
+  if (typeof input !== 'string' || typeof pattern !== 'string' || !isAsciiText(input)) return undefined;
+  const regex = plainRegExp(pattern, input);
+  if (regex === undefined) return undefined;
+  if (name === 'match') return Number(regex.test(input));
+  if (name === 'extract' || name === 'extractall') {
+    const result: string[] = [];
+    for (let match = regex.exec(input); match !== null && match[0] !== ''; match = regex.exec(input)) {
+      const token = match.length > 1 ? match[1] ?? '' : match[0];
+      if (name === 'extract') return token;
+      result.push(token);
+    }
+    return name === 'extract' ? '' : result;
+  }
+  if (typeof replacement !== 'string') return undefined;
+  const parts = knownReplacement(replacement, pattern);
+  let result = '';
+  let previous = 0;
+  for (let match = regex.exec(input); match !== null; match = regex.exec(input)) {
+    result += input.slice(previous, match.index);
+    for (const part of parts) result += typeof part === 'number' ? match[part] ?? '' : part;
+    previous = match.index + match[0].length;
+    if (name === 'replaceregexpone') break;
+    if (match[0] === '') regex.lastIndex = match.index + 1;
+  }
+  return result + input.slice(previous);
+}
+
+let lastReplacement: { readonly text: string; readonly pattern: string; readonly parts: readonly (string | number)[] } | undefined;
+
+function knownReplacement(text: string, pattern: string): readonly (string | number)[] {
+  if (lastReplacement === undefined || lastReplacement.text !== text || lastReplacement.pattern !== pattern) {
+    lastReplacement = { text, pattern, parts: replacementParts(text, captureCount(pattern)) };
+  }
+  return lastReplacement.parts;
+}
+
 export function evaluateStringPatternFunction(name: string, values: readonly unknown[], includeRemainder: boolean): unknown {
   const multi = multiPattern.test(name);
   if (multi) {
@@ -211,14 +231,16 @@ export function evaluateStringPatternFunction(name: string, values: readonly unk
     return splitRegexp(values[1] === null ? Buffer.alloc(0) : bytes(values[1]), patternText(bytes(values[0])), maximum, includeRemainder);
   }
   if (values.some((value) => value === null)) return name === 'extractall' ? [] : null;
+  const plain = evaluatePlainPattern(name, values);
+  if (plain !== undefined) return plain;
   const { text, encoding } = inputText(bytes(values[0]));
   const pattern = patternText(bytes(values[1]));
   const regex = regexFor(pattern);
-  if (name === 'match') return Number(regex.exec(text) !== null);
+  if (name === 'match') return Number(regex.test(text));
   if (name === 'extract' || name === 'extractall') {
     if (pattern === '') return name === 'extract' ? '' : [];
     const result: unknown[] = [];
-    for (const { match } of matches(regex, text)) {
+    for (const { match } of matchesOf(regex, text)) {
       if (match[0] === '') break;
       const token = match.length > 1 ? match[1] ?? '' : match[0] ?? '';
       result.push(decodeByteString(Buffer.from(token, encoding)));
@@ -230,12 +252,11 @@ export function evaluateStringPatternFunction(name: string, values: readonly unk
   const replacement = patternText(bytes(values[2]));
   const parts = replacementParts(replacement, captureCount(pattern));
   // ClickHouse advances one byte after an empty replacement match.
-  regex.lastIndex = 2;
-  const interior = regex.exec('\ufffd\ufffd\ufffd');
-  const emptyInsideUtf8 = interior?.index === 2 && interior[0] === '';
+  const interior = regex.exec('\ufffd\ufffd\ufffd', 2);
+  const emptyInsideUtf8 = interior?.index === 2 && interior.groups[0] === '';
   const result: Buffer[] = [];
   let previous = 0;
-  for (const { match, start, end } of matches(regex, text)) {
+  for (const { match, start, end } of matchesOf(regex, text)) {
     result.push(Buffer.from(text.slice(previous, start), encoding));
     let replacementText = '';
     for (const part of parts) replacementText += typeof part === 'number' ? match[part] ?? '' : part;

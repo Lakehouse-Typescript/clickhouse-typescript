@@ -99,7 +99,7 @@ test('Time averages round ties to even', async () => {
       '(SELECT avgState(toTime64(number/1000,3)) AS s FROM numbers(4) GROUP BY number%2)',
     );
     assert.deepEqual(merged.rows, [{ t: '00:00:00.002' }]);
-    await assert.rejects(engine.execute("SELECT toDecimal64(toTime(1),2)"), /convert/);
+    await assert.rejects(engine.execute("SELECT toDecimal64(toTime(1),2)"), /Illegal column Time/);
   });
 });
 

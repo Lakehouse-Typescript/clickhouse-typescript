@@ -1,7 +1,9 @@
+import { ClickHouseError } from '../error-definitions.js';
 import {
   arrayElementDataType, isArrayDataType, isNullableDataType, isTupleDataType, tupleDataType, tupleFields,
   type DataType,
 } from '../storage/types.js';
+import { plainType } from './comparison-types.js';
 
 const arithmetic = new Map<string, { readonly scalar: string; readonly byNumber?: true; readonly unary?: true }>([
   ['tupleplus', { scalar: 'plus' }],
@@ -89,6 +91,15 @@ export function tupleFunctionType(
   const types = input as readonly DataType[];
   const spec = arithmetic.get(name);
   const arity = spec?.unary || ['tuplenames', 'tupletonamevaluepairs', 'flattentuple'].includes(name) ? 1 : 2;
+  if (spec !== undefined && types.length !== arity) {
+    if (types.length < arity) {
+      throw new ClickHouseError('TOO_FEW_ARGUMENTS_FOR_FUNCTION', `Function ${name} requires at least ${arity} arguments`);
+    }
+    const other = types.findIndex((type) => !isTupleDataType(plainType(type)));
+    if (other >= 0) {
+      throw new ClickHouseError('ILLEGAL_TYPE_OF_ARGUMENT', `Argument ${other} of function ${name} should be tuple, got ${types[other]}`);
+    }
+  }
   if (name === 'tupleconcat' ? types.length < 1 : types.length !== arity) {
     throw new Error(name + ' received an invalid number of arguments');
   }

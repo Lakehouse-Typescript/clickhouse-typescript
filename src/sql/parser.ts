@@ -22,30 +22,27 @@ import {
   tupleDataType,
   variantDataType,
   type CompressionCodec,
-  type ColumnDefinition,
   type AggregateFunctionParameter,
   type ColumnDefaultKind,
   type DataType,
   type DictionaryDefinition,
   type DictionaryLayout,
-  type ExactNumericLiteral,
-  type JoinTableDefinition,
-  type MinMaxIndexDefinition,
-  type PartitionExpression,
   type PartitionValue,
-  type TableTtlRule,
-  type TableEngine,
 } from '../storage/types.js';
+import { nullsModifierTarget, registeredAggregate } from '../storage/aggregates/registry.js';
 import type { AccessPrivilege } from '../storage/access-control.js';
 import { BACKGROUND_ACTIONS, type BackgroundAction } from '../storage/background-actions.js';
-import { parseTextTokenizer, type TextTokenizer } from '../storage/text-tokenizer.js';
 import { decimalTypeForPrecision } from '../storage/decimal.js';
-import { DEFAULT_JSON_DATA_TYPE_OPTIONS, parseJsonDataTypeOptions } from '../storage/json-data.js';
+import { DEFAULT_JSON_DATA_TYPE_OPTIONS, parseJsonDataTypeOptions, type JsonDataTypeOptions } from '../storage/json-data.js';
 import { quoteClickHouseString } from '../storage/text-escaping.js';
 import { parseAggregateParameterList } from '../storage/aggregate-parameters.js';
 import { parseExplainAstHeader } from './explain-ast.js';
 import { parseExplainSyntaxHeader } from './explain-syntax.js';
-import { settingDefinition } from './settings-catalog.js';
+import { ClickHouseError } from '../error-definitions.js';
+import { multiStatementError, syntaxError } from './syntax-error.js';
+import { isInsertTableFunction, isMissingTableFunction } from './table-function-names.js';
+import { isMisspelledFunctionName } from './function-catalog.js';
+import { functionAliasTarget } from './functions/aliases.js';
 import { enumDataType } from '../storage/enums.js';
 import type { EnumTypeName, EnumValueDefinition } from '../storage/enums.js';
 import type {
@@ -55,7 +52,6 @@ import type {
   JoinClause,
   JoinStrictness,
   JoinType,
-  MergeTableFunction,
   InsertExpression,
   InsertValue,
   InterpolateClause,
@@ -63,7 +59,6 @@ import type {
   LimitByClause,
   MutationAssignment,
   NumbersTableFunction,
-  RemoteTableFunction,
   InsertTableFunction,
   SelectTableFunction,
   OrderItem,
@@ -80,16 +75,38 @@ import type {
   WindowDefinition,
   WindowFrame,
   WindowFrameBound,
-  WindowIntervalUnit,
   WindowSpecification,
+  ReplicaActionStatement,
 } from './ast.js';
 import { DEFAULT_INSERT_VALUE } from './ast.js';
 import { tokenize, type Token } from './lexer.js';
+import { parseAlterTable, parseInPartition } from './alter-commands.js';
+import { parseCreateTable, parseIndexDeclaration, type IndexDeclaration } from './create-table.js';
+import { parseCreateView } from './create-view.js';
+import { parseViewAction } from './view-actions.js';
+import { parseAlterDatabase, parseCreateDatabase } from './database-statements.js';
+import {
+  parseAttach, parseCheck, parseCreateIndex, parseDetach, parseDropIndex, parseDropObject, parseExchange, parseOptimize, parseRename, parseTruncate,
+  parseUndrop,
+} from './object-statements.js';
+import { parseInsertColumns } from './insert-columns.js';
+import { viewArguments } from './parameterized-views.js';
+import { parseShowStatement } from './show-statements.js';
+import type { StatementCursor } from './statement-cursor.js';
+import { expressionColumnName, isGrouped, markGrouped, numberSubqueries, stringLiteralName, withColumnName } from './column-names.js';
+import { compoundInterval, datePart, intervalText, windowIntervalUnit, type DatePart } from './syntax-units.js';
+import { typeText } from './type-text.js';
+import { ignoresLength, LONGEST_TYPE_NAME, typeFamily, unsignedFamily } from './type-names.js';
 
 const SELECT_ALIAS_KEYWORDS = new Set([
   'FROM', 'PREWHERE', 'WHERE', 'GROUP', 'HAVING', 'WINDOW', 'QUALIFY', 'ORDER', 'LIMIT', 'OFFSET',
   'SETTINGS', 'FORMAT', 'UNION', 'INTERSECT', 'EXCEPT', 'INTO', 'WITH', 'FETCH', 'JOIN', 'ON', 'USING',
   'AND', 'OR', 'NOT', 'IS', 'IN', 'LIKE', 'ILIKE', 'BETWEEN',
+]);
+
+/** Statements whose own parser reads the FORMAT and SETTINGS clauses. */
+const STATEMENTS_WITH_OWN_CLAUSES: ReadonlySet<Statement['kind']> = new Set([
+  'select', 'insert', 'insertSelect', 'explain', 'explainAst', 'explainSyntax', 'setSettings', 'killQuery', 'killMutation', 'mutateTable',
 ]);
 
 export function parseStatement(sql: string): Statement {
@@ -98,7 +115,16 @@ export function parseStatement(sql: string): Statement {
   const parser = new Parser(tokenize(sql), sql);
   const statement = parser.parse();
   parser.finish();
+  numberSubqueries(statement);
+  if (parser.misspelledFunctions.size > 0) misspelledFunctions.set(statement, parser.misspelledFunctions);
   return statement;
+}
+
+const misspelledFunctions = new WeakMap<Statement, ReadonlySet<string>>();
+
+/** Names in a statement that match a function only if the letter case is ignored. */
+export function misspelledFunctionNames(statement: Statement): ReadonlySet<string> {
+  return misspelledFunctions.get(statement) ?? new Set();
 }
 
 interface DivisionRewrite {
@@ -151,31 +177,16 @@ export function qualifySelectTables(sql: string, database: string): string {
   return parser.qualifyTables(database);
 }
 
-function textTokenizerSpec(expression: Expression): TextTokenizer {
-  const argument = (node: Expression): unknown => {
-    if (node.kind === 'literal') return node.value;
-    if (node.kind === 'identifier' && (expression.kind === 'function' &&
-        ['chinese', 'icu'].includes(expression.originalName ?? expression.name))) return node.name;
-    if (node.kind === 'function' && node.name === 'array' && node.arrayLiteral) return node.arguments.map(argument);
-    if (node.kind === 'unary' && node.operator === '-') {
-      const value = argument(node.operand);
-      if (typeof value === 'number' || typeof value === 'bigint') return -Number(value);
-    }
-    throw new Error('Tokenizer arguments must be literals');
-  };
-  if (expression.kind === 'literal' && typeof expression.value === 'string') return parseTextTokenizer(expression.value);
-  if (expression.kind === 'identifier') return parseTextTokenizer(expression.name);
-  if (expression.kind === 'function') {
-    return parseTextTokenizer(expression.originalName ?? expression.name, expression.arguments.map(argument));
-  }
-  throw new Error('Invalid text tokenizer');
-}
-
 export function parseExpression(sql: string): Expression {
   const parser = new Parser(tokenize(sql), sql);
   const expression = parser.parseExpressionOnly();
   parser.finish();
   return expression;
+}
+
+/** Reads the definition of a skipping index as SHOW CREATE TABLE prints it. */
+export function parseIndexDefinition(sql: string): IndexDeclaration {
+  return new Parser(tokenize(sql), sql).indexDefinition();
 }
 
 export function parseDataType(sql: string): DataType {
@@ -188,6 +199,11 @@ export function parseDataType(sql: string): DataType {
 function canonicalJsonType(type: string): DataType {
   const options = parseJsonDataTypeOptions(type);
   if (options === undefined) throw new Error(`Invalid JSON data type ${type}`);
+  return jsonTypeWith(options);
+}
+
+/** The name of the JSON type with these options, in the order in which ClickHouse writes them. */
+export function jsonTypeWith(options: JsonDataTypeOptions): DataType {
   const compare = (a: string, b: string): number => Buffer.compare(Buffer.from(a), Buffer.from(b));
   const pathName = (path: string, typed = false): string => {
     if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(path) && (!typed || path.toUpperCase() !== 'SKIP')) return path;
@@ -224,9 +240,16 @@ export function parseColumnStructure(sql: string): readonly {
 }
 
 class Parser {
+  readonly misspelledFunctions = new Set<string>();
   private position = 0;
+  /** Whether IN PARTITION after an expression belongs to the command around it. */
+  private partitionEndsExpression = false;
+  /** The tokens of a FROM clause that stands before SELECT. */
+  private leadingFrom: { readonly start: number; readonly end: number } | undefined;
   private readonly inlineAliasScopes: WithExpressionDefinition[][] = [];
   private readonly groupedAliases = new WeakMap<Expression, WithExpressionDefinition>();
+  /** Results of the || operator, whose operands merge into one call. */
+  private readonly concatenations = new WeakSet<Expression>();
   private readonly tableScopes: Set<string>[] = [];
   private readonly tableReferences: { position: number; name: string; scopes: readonly Set<string>[] }[] = [];
 
@@ -260,22 +283,14 @@ class Parser {
     return columns;
   }
 
-  private parseViewColumns(): readonly Pick<ColumnDefinition, 'name' | 'type'>[] | undefined {
-    if (!this.consumeSymbol('(')) return undefined;
-    const columns = this.parseColumnListOnly();
-    this.expectSymbol(')');
-    if (columns.some((column) => column.codec !== undefined || column.defaultKind !== undefined)) {
-      throw this.error('View column declarations support names and types');
-    }
-    return columns.map(({ name, type }) => ({ name, type }));
-  }
-
   parse(): Statement {
     const statement = this.parseCore();
-    if (['createDatabase', 'dropDatabase', 'createTable', 'createView', 'createMaterializedView', 'dropTable', 'dropView', 'truncateTable', 'renameTable'].includes(statement.kind)) {
+    if (!STATEMENTS_WITH_OWN_CLAUSES.has(statement.kind)) {
       let result = statement;
-      for (let clause = 0; clause < 2; clause++) {
-        if (result.outputFormat === undefined && this.consumeWord('FORMAT')) {
+      for (let clause = 0; clause < 3; clause++) {
+        if (result.intoOutfile !== true && result.outputFormat === undefined && this.consumeOutfile()) {
+          result = { ...result, intoOutfile: true };
+        } else if (result.outputFormat === undefined && this.consumeWord('FORMAT')) {
           result = { ...result, outputFormat: this.identifier() };
         } else if (result.querySettings === undefined && this.consumeWord('SETTINGS')) {
           result = { ...result, querySettings: this.parseQuerySettings() };
@@ -283,12 +298,37 @@ class Parser {
       }
       return result;
     }
-    return statement;
+    if (statement.kind !== 'select' || statement.format !== undefined || !this.consumeOutfile()) return statement;
+    const format = this.consumeWord('FORMAT') ? this.identifier() : undefined;
+    const settings = this.consumeWord('SETTINGS') ? this.parseQuerySettings() : [];
+    return {
+      ...statement, intoOutfile: true, ...(format === undefined ? {} : { format }),
+      ...(settings.length === 0 ? {} : { outerSettings: [...statement.outerSettings ?? [], ...settings] }),
+    };
+  }
+
+  /** The file is written by the client. */
+  private consumeOutfile(): boolean {
+    if (!this.matchWord('INTO') || this.wordAt(1) !== 'OUTFILE') return false;
+    this.position += 2;
+    this.stringLiteral();
+    if (!this.consumeWord('APPEND')) this.consumeWord('TRUNCATE');
+    if (this.consumeWord('AND')) this.expectWord('STDOUT');
+    if (this.consumeWord('COMPRESSION')) {
+      this.stringLiteral();
+      if (this.consumeWord('LEVEL')) this.numberLiteral();
+    }
+    return true;
   }
 
   private parseCore(): Statement {
     if (this.consumeWord('EXPLAIN')) return this.parseExplain();
     if (this.consumeWord('CREATE')) return this.parseCreate();
+    if (this.consumeWord('REPLACE')) {
+      const temporary = this.consumeWord('TEMPORARY');
+      this.expectWord('TABLE');
+      return parseCreateTable(this.cursor(), { ifNotExists: false, orReplace: true, mustExist: true, ...(temporary ? { temporary } : {}) });
+    }
     if (this.consumeWord('ALTER')) return this.parseAlter();
     if (this.consumeWord('DROP')) return this.parseDrop();
     if (this.consumeWord('GRANT')) return this.parseGrant();
@@ -296,18 +336,88 @@ class Parser {
     if (this.consumeWord('UPDATE')) return this.parseUpdate();
     if (this.consumeWord('DELETE')) return this.parseDelete();
     if (this.consumeWord('SET')) return this.parseSet();
-    if (this.consumeWord('TRUNCATE')) return this.parseTruncate();
-    if (this.consumeWord('RENAME')) return this.parseRename();
+    if (this.consumeWord('TRUNCATE')) return parseTruncate(this.cursor());
+    if (this.consumeWord('RENAME')) return parseRename(this.cursor());
+    if (this.consumeWord('EXCHANGE')) return parseExchange(this.cursor());
+    if (this.consumeWord('DETACH')) return parseDetach(this.cursor());
+    if (this.consumeWord('ATTACH')) return parseAttach(this.cursor());
+    if (this.consumeWord('UNDROP')) return parseUndrop(this.cursor());
+    if (this.consumeWord('CHECK')) return parseCheck(this.cursor());
     if (this.consumeWord('SHOW')) return this.parseShow();
     if (this.consumeWord('DESCRIBE') || this.consumeWord('DESC')) return this.parseDescribe();
     if (this.consumeWord('INSERT')) return this.parseInsert();
     if (this.consumeWord('WITH')) return this.parseWithSelect();
-    if (this.consumeWord('SELECT')) return this.parseSelect();
+    if (this.consumeSelect()) return this.parseSelect();
     if (this.consumeSymbol('(')) return this.parseGroupedSelect();
-    if (this.consumeWord('OPTIMIZE')) return this.parseOptimize();
+    if (this.consumeWord('OPTIMIZE')) return parseOptimize(this.cursor());
     if (this.consumeWord('SYSTEM')) return this.parseSystem();
-    if (this.consumeWord('KILL')) return this.parseKillMutation();
-    throw this.error('Expected CREATE, ALTER, DROP, RENAME, GRANT, REVOKE, UPDATE, DELETE, SET, TRUNCATE, SHOW, DESCRIBE, INSERT, EXPLAIN, SYSTEM, KILL, WITH, or SELECT');
+    if (this.consumeWord('KILL')) return this.consumeWord('QUERY') ? this.parseKillQuery() : this.parseKillMutation();
+    if (this.consumeWord('USE')) return { kind: 'use', database: this.identifier() };
+    if (this.consumeWord('EXISTS')) return this.parseExists();
+    throw this.error('Expected CREATE, ALTER, DROP, RENAME, GRANT, REVOKE, UPDATE, DELETE, SET, TRUNCATE, SHOW, DESCRIBE, INSERT, EXPLAIN, SYSTEM, KILL, USE, EXISTS, WITH, or SELECT');
+  }
+
+  /** The parser as the parsers of data definition statements see it. */
+  indexDefinition(): IndexDeclaration {
+    this.expectWord('INDEX');
+    return parseIndexDeclaration(this.cursor());
+  }
+
+  private cursor(): StatementCursor {
+    return {
+      peek: (offset = 0) => this.tokens[this.position + offset] ?? this.tokens.at(-1)!,
+      word: (text) => this.consumeWord(text),
+      words: (...texts) => {
+        if (!texts.every((text, offset) => this.wordAt(offset) === text)) return false;
+        this.position += texts.length;
+        return true;
+      },
+      expectWord: (text) => this.expectWord(text),
+      symbol: (text) => this.consumeSymbol(text),
+      expectSymbol: (text) => this.expectSymbol(text),
+      operator: (text) => this.consumeOperator(text),
+      identifier: () => this.identifier(),
+      string: () => this.stringLiteral(),
+      number: () => this.numberLiteral(),
+      qualifiedName: () => this.qualifiedName(),
+      expression: () => this.expression(),
+      dataType: () => this.dataType(true),
+      settings: () => this.parseQuerySettings(),
+      partition: () => this.partitionLiteral(),
+      mutation: (update) => {
+        const statement = update ? this.parseMutationUpdate({ name: '' }, false, 0) : this.parseMutationDelete({ name: '' }, false, 0);
+        return statement.partition;
+      },
+      select: () => this.parseSelectQuery(),
+      source: () => this.tableSource(),
+      text: (start) => this.sourceSql.slice(start, this.tokens[this.position - 1]?.end ?? start),
+      mark: () => this.position,
+      reset: (mark) => { this.position = mark; },
+      error: (message) => this.error(message),
+    };
+  }
+
+  private parseKillQuery(): Statement {
+    this.expectWord('WHERE');
+    const where = this.expression();
+    const test = this.consumeWord('TEST');
+    const sync = !test && this.consumeWord('SYNC');
+    if (!test && !sync) this.consumeWord('ASYNC');
+    const settings = this.consumeWord('SETTINGS') ? this.parseQuerySettings() : undefined;
+    const format = this.consumeWord('FORMAT') ? this.identifier() : undefined;
+    return { kind: 'killQuery', where, test, sync,
+      ...(format === undefined ? {} : { format }), ...(settings === undefined ? {} : { settings }) };
+  }
+
+  private parseExists(): Statement {
+    const temporary = this.consumeWord('TEMPORARY');
+    const object = this.consumeWord('DATABASE') ? 'database' : this.consumeWord('VIEW') ? 'view'
+      : this.consumeWord('DICTIONARY') ? 'dictionary' : 'table';
+    if (object === 'table') this.consumeWord('TABLE');
+    const target = object === 'database' ? { name: this.identifier() } : this.qualifiedName();
+    const format = this.consumeWord('FORMAT') ? this.identifier() : undefined;
+    return { kind: 'existsObject', object, ...target,
+      ...(temporary ? { temporary } : {}), ...(format === undefined ? {} : { format }) };
   }
 
   private parseKillMutation(): Statement {
@@ -391,776 +501,21 @@ class Parser {
       const ifNotExists = this.consumeIfNotExists();
       return { kind: 'createRole', name: this.identifier(), ifNotExists };
     }
-    if (this.consumeWord('DATABASE')) {
-      if (orReplace) throw this.error('OR REPLACE is only supported for views');
-      const ifNotExists = this.consumeIfNotExists();
-      const name = this.identifier();
-      let clusterName: string | undefined;
-      if (this.consumeWord('ON')) {
-        this.expectWord('CLUSTER');
-        clusterName = this.identifier();
-      }
-      return {
-        kind: 'createDatabase',
-        name,
-        ifNotExists,
-        ...(clusterName === undefined ? {} : { clusterName }),
-      };
-    }
+    if (!orReplace && this.consumeWord('DATABASE')) return parseCreateDatabase(this.cursor());
+    if (!orReplace && this.consumeWord('INDEX')) return parseCreateIndex(this.cursor(), false);
+    if (!orReplace && this.cursor().words('UNIQUE', 'INDEX')) return parseCreateIndex(this.cursor(), true);
     if (this.consumeWord('DICTIONARY')) return this.parseCreateDictionary(orReplace);
-    if (this.consumeWord('MATERIALIZED')) {
-      if (orReplace) throw this.error('OR REPLACE is not supported for materialized views');
-      this.expectWord('VIEW');
-      const ifNotExists = this.consumeIfNotExists();
-      const targetName = this.qualifiedName();
-      let clusterName: string | undefined;
-      if (this.consumeWord('ON')) {
-        this.expectWord('CLUSTER');
-        clusterName = this.engineStringOrIdentifier();
-      }
-      let target: { database?: string; name: string } | undefined;
-      let engine: TableEngine | undefined;
-      let versionColumn: string | undefined;
-      let deletedColumn: string | undefined;
-      let summingColumns: string[] | undefined;
-      let signColumn: string | undefined;
-      let coalescingColumns: string[] | undefined;
-      let minRowsToKeep: number | undefined;
-      let maxRowsToKeep: number | undefined;
-      let partitionBy: PartitionExpression | undefined;
-      let primaryKey: string[] | undefined;
-      let orderBy: string[] | undefined;
-      let sampleBy: string | undefined;
-      let indexGranularity = 8192;
-      if (this.consumeWord('TO')) {
-        const parsedTarget = this.qualifiedName();
-        target = {
-          ...(parsedTarget.database === undefined ? {} : { database: parsedTarget.database }),
-          name: parsedTarget.name,
-        };
-      }
-      const columns = this.parseViewColumns();
-      const definitionStart = this.peek().position;
-      if (target === undefined && (this.matchWord('AS') || this.matchWord('POPULATE'))) {
-        engine = 'MergeTree';
-        orderBy = [];
-      } else if (target === undefined) {
-        this.expectWord('ENGINE');
-        this.consumeOperator('=');
-        const engineName = this.identifier().toUpperCase();
-        if (
-          engineName !== 'MERGETREE' && engineName !== 'REPLACINGMERGETREE' &&
-          engineName !== 'SUMMINGMERGETREE' && engineName !== 'COLLAPSINGMERGETREE' &&
-          engineName !== 'VERSIONEDCOLLAPSINGMERGETREE' && engineName !== 'COALESCINGMERGETREE' &&
-          engineName !== 'AGGREGATINGMERGETREE' &&
-          engineName !== 'MEMORY'
-        ) {
-          throw this.error(`Unsupported table engine ${engineName}`);
-        }
-        engine = engineName === 'MERGETREE'
-          ? 'MergeTree'
-          : engineName === 'SUMMINGMERGETREE'
-            ? 'SummingMergeTree'
-            : engineName === 'COLLAPSINGMERGETREE'
-              ? 'CollapsingMergeTree'
-              : engineName === 'VERSIONEDCOLLAPSINGMERGETREE'
-                ? 'VersionedCollapsingMergeTree'
-                : engineName === 'COALESCINGMERGETREE'
-                  ? 'CoalescingMergeTree'
-                  : engineName === 'AGGREGATINGMERGETREE'
-                    ? 'AggregatingMergeTree'
-                    : engineName === 'MEMORY'
-                      ? 'Memory'
-                      : 'ReplacingMergeTree';
-        if (this.consumeSymbol('(')) {
-          if (engine === 'Memory') {
-            throw this.error('Memory does not accept engine arguments');
-          } else if (engine === 'MergeTree') {
-            this.expectSymbol(')');
-          } else if (engine === 'SummingMergeTree') {
-            summingColumns = this.parseEngineColumnNames();
-          } else if (engine === 'CollapsingMergeTree') {
-            signColumn = this.identifier();
-            this.expectSymbol(')');
-          } else if (engine === 'VersionedCollapsingMergeTree') {
-            signColumn = this.identifier();
-            this.expectSymbol(',');
-            versionColumn = this.identifier();
-            this.expectSymbol(')');
-          } else if (engine === 'CoalescingMergeTree') {
-            coalescingColumns = this.parseEngineColumnNames();
-          } else if (engine === 'AggregatingMergeTree') {
-            this.expectSymbol(')');
-          } else if (!this.consumeSymbol(')')) {
-            versionColumn = this.identifier();
-            if (this.consumeSymbol(',')) deletedColumn = this.identifier();
-            this.expectSymbol(')');
-          }
-        }
-        if (engine === 'Memory') {
-          if (this.consumeWord('SETTINGS')) {
-            ({ minRowsToKeep, maxRowsToKeep } = this.parseMemorySettings());
-          }
-          orderBy = [];
-        } else {
-          if (this.consumeWord('PARTITION')) {
-            this.expectWord('BY');
-            partitionBy = this.parsePartitionExpression();
-          }
-          if (this.consumeWord('PRIMARY')) {
-            this.expectWord('KEY');
-            primaryKey = this.parseOrderKey();
-          }
-          if (this.consumeWord('ORDER')) {
-            this.expectWord('BY');
-            orderBy = this.parseOrderKey();
-          } else orderBy = [];
-          if (this.consumeWord('PRIMARY')) {
-            if (primaryKey !== undefined) throw this.error('PRIMARY KEY can only be specified once');
-            this.expectWord('KEY');
-            primaryKey = this.parseOrderKey();
-          }
-          if (this.consumeWord('SAMPLE')) {
-            this.expectWord('BY');
-            sampleBy = this.parseKeyExpression();
-          }
-          if (this.consumeWord('SETTINGS')) {
-            this.expectWord('index_granularity');
-            this.consumeOperator('=');
-            indexGranularity = this.numberLiteral();
-            if (!Number.isSafeInteger(indexGranularity) || indexGranularity < 1) {
-              throw this.error('index_granularity must be a positive integer');
-            }
-          }
-        }
-      }
-      const definitionEnd = this.peek().position;
-      const populate = this.consumeWord('POPULATE');
-      this.expectWord('AS');
-      const queryStart = this.peek().position;
-      let query: SelectStatement;
-      if (this.consumeWord('WITH')) query = this.parseWithSelect();
-      else {
-        this.expectWord('SELECT');
-        query = this.parseSelect();
-      }
-      const querySql = this.sourceSql.slice(queryStart).trim().replace(/;\s*$/, '');
-      return {
-        kind: 'createMaterializedView',
-        ...(targetName.database === undefined ? {} : { database: targetName.database }),
-        name: targetName.name,
-        ifNotExists,
-        ...(clusterName === undefined ? {} : { clusterName }),
-        ...(columns === undefined ? {} : { columns }),
-        ...(populate ? { populate: true as const } : {}),
-        ...(clusterName === undefined || engine === undefined ? {} :
-          { clusterEngineSql: this.sourceSql.slice(definitionStart, definitionEnd).trim() || 'ENGINE=MergeTree ORDER BY tuple()' }),
-        ...(target === undefined ? {} : { target }),
-        ...(engine === undefined ? {} : { engine }),
-        ...(versionColumn === undefined ? {} : { versionColumn }),
-        ...(deletedColumn === undefined ? {} : { deletedColumn }),
-        ...(summingColumns === undefined ? {} : { summingColumns }),
-        ...(signColumn === undefined ? {} : { signColumn }),
-        ...(coalescingColumns === undefined ? {} : { coalescingColumns }),
-        ...(minRowsToKeep === undefined ? {} : { minRowsToKeep }),
-        ...(maxRowsToKeep === undefined ? {} : { maxRowsToKeep }),
-        ...(orderBy === undefined ? {} : { orderBy }),
-        ...(primaryKey === undefined ? {} : { primaryKey }),
-        ...(sampleBy === undefined ? {} : { sampleBy }),
-        ...(partitionBy === undefined ? {} : { partitionBy }),
-        indexGranularity,
-        query,
-        querySql,
-      };
-    }
-    if (this.consumeWord('VIEW')) {
-      const ifNotExists = this.consumeIfNotExists();
-      if (orReplace && ifNotExists) {
-        throw this.error('OR REPLACE cannot be combined with IF NOT EXISTS');
-      }
-      const target = this.qualifiedName();
-      let clusterName: string | undefined;
-      if (this.consumeWord('ON')) {
-        this.expectWord('CLUSTER');
-        clusterName = this.engineStringOrIdentifier();
-      }
-      const columns = this.parseViewColumns();
-      this.expectWord('AS');
-      const queryStart = this.peek().position;
-      let query: SelectStatement;
-      if (this.consumeWord('WITH')) query = this.parseWithSelect();
-      else {
-        this.expectWord('SELECT');
-        query = this.parseSelect();
-      }
-      const querySql = this.sourceSql.slice(queryStart).trim().replace(/;\s*$/, '');
-      return {
-        kind: 'createView',
-        ...(target.database === undefined ? {} : { database: target.database }),
-        name: target.name,
-        ifNotExists,
-        orReplace,
-        ...(clusterName === undefined ? {} : { clusterName }),
-        ...(columns === undefined ? {} : { columns }),
-        query,
-        querySql,
-      };
-    }
+    const materialized = this.consumeWord('MATERIALIZED');
+    if (materialized) this.expectWord('VIEW');
+    if (materialized || this.consumeWord('VIEW')) return parseCreateView(this.cursor(), materialized, orReplace);
     const temporary = this.consumeWord('TEMPORARY');
+    if (temporary && this.matchWord('VIEW')) throw new ClickHouseError('NOT_IMPLEMENTED', 'Temporary views are not supported');
     if (!this.consumeWord('TABLE')) throw this.error('Expected DATABASE, TABLE, VIEW, or TEMPORARY TABLE after CREATE');
-    if (orReplace && !temporary) throw this.error('OR REPLACE is only supported for views and temporary tables');
-
     const ifNotExists = this.consumeIfNotExists();
     if (orReplace && ifNotExists) throw this.error('OR REPLACE cannot be combined with IF NOT EXISTS');
-    const target = this.qualifiedName();
-    if (temporary && target.database !== undefined) {
-      throw this.error('Temporary tables cannot specify a database');
-    }
-    let onClusterName: string | undefined;
-    let clusterDefinitionSql: string | undefined;
-    let clusterDefinitionStart: number | undefined;
-    if (this.consumeWord('ON')) {
-      this.expectWord('CLUSTER');
-      onClusterName = this.identifier();
-      clusterDefinitionStart = this.peek().position;
-    }
-    if (temporary && onClusterName !== undefined) {
-      throw this.error('Temporary tables cannot use ON CLUSTER');
-    }
-    const hasColumnList = this.consumeSymbol('(');
-    const columns: {
-      name: string;
-      type: DataType;
-      codec?: CompressionCodec;
-      defaultKind?: ColumnDefaultKind;
-      defaultExpression?: string;
-    }[] = [];
-    const skipIndexes: MinMaxIndexDefinition[] = [];
-    if (hasColumnList && !this.consumeSymbol(')')) {
-      do {
-        if (this.consumeWord('INDEX')) skipIndexes.push(this.parseMinMaxIndexDefinition());
-        else columns.push(this.parseColumnDefinition());
-      } while (this.consumeSymbol(','));
-      this.expectSymbol(')');
-    }
-
-    let asTable: { database?: string; name: string } | undefined;
-    if (!hasColumnList && this.consumeWord('AS')) asTable = this.qualifiedName();
-    const hasEngine = this.consumeWord('ENGINE');
-    if (!hasEngine && !temporary && asTable === undefined) this.expectWord('ENGINE');
-    if (hasEngine) this.consumeOperator('=');
-    const engineName = hasEngine ? this.identifier().toUpperCase() : 'MEMORY';
-    if (
-      engineName !== 'MERGETREE' && engineName !== 'REPLACINGMERGETREE' &&
-      engineName !== 'SUMMINGMERGETREE' && engineName !== 'COLLAPSINGMERGETREE' &&
-      engineName !== 'VERSIONEDCOLLAPSINGMERGETREE' && engineName !== 'COALESCINGMERGETREE' &&
-      engineName !== 'AGGREGATINGMERGETREE' &&
-      engineName !== 'REPLICATEDMERGETREE' &&
-      engineName !== 'DISTRIBUTED' &&
-      engineName !== 'MERGE' &&
-      engineName !== 'NULL' &&
-      engineName !== 'ALIAS' &&
-      engineName !== 'GENERATERANDOM' &&
-      engineName !== 'JOIN' &&
-      engineName !== 'SET' &&
-      engineName !== 'MEMORY'
-    ) {
-      throw this.error(`Unsupported table engine ${engineName}`);
-    }
-    const engine: TableEngine = engineName === 'MERGETREE'
-      ? 'MergeTree'
-      : engineName === 'SUMMINGMERGETREE'
-        ? 'SummingMergeTree'
-        : engineName === 'COLLAPSINGMERGETREE'
-          ? 'CollapsingMergeTree'
-          : engineName === 'VERSIONEDCOLLAPSINGMERGETREE'
-            ? 'VersionedCollapsingMergeTree'
-            : engineName === 'COALESCINGMERGETREE'
-              ? 'CoalescingMergeTree'
-              : engineName === 'AGGREGATINGMERGETREE'
-                ? 'AggregatingMergeTree'
-                : engineName === 'REPLICATEDMERGETREE'
-                  ? 'ReplicatedMergeTree'
-                  : engineName === 'MEMORY'
-                    ? 'Memory'
-                    : engineName === 'JOIN'
-                      ? 'Join'
-                      : engineName === 'SET'
-                        ? 'Set'
-                        : engineName === 'MERGE'
-                          ? 'Merge'
-                          : engineName === 'NULL'
-                            ? 'Null'
-                            : engineName === 'ALIAS'
-                              ? 'Alias'
-                            : engineName === 'GENERATERANDOM'
-                              ? 'GenerateRandom'
-                        : engineName === 'DISTRIBUTED'
-                          ? 'Distributed'
-                          : 'ReplacingMergeTree';
-    let clusterName: string | undefined;
-    let remoteDatabase: string | undefined;
-    let remoteTable: string | undefined;
-    let shardingKey: string | undefined;
-    let replicationPath: string | undefined;
-    let replicaName: string | undefined;
-    let versionColumn: string | undefined;
-    let deletedColumn: string | undefined;
-    let summingColumns: string[] | undefined;
-    let signColumn: string | undefined;
-    let coalescingColumns: string[] | undefined;
-    let minRowsToKeep: number | undefined;
-    let maxRowsToKeep: number | undefined;
-    let joinTable: JoinTableDefinition | undefined;
-    let mergeTable: MergeTableFunction | undefined;
-    let aliasTable: Expression[] | undefined;
-    let randomTableFunction: import('./ast.js').GenerateRandomTableFunction | undefined;
-    let setPersistent: boolean | undefined;
-    if (engine === 'Distributed' && !this.matchSymbol('(')) {
-      throw this.error('Distributed requires cluster, database, and table arguments');
-    }
-    if (engine === 'Join' && !this.matchSymbol('(')) throw this.error('Join requires strictness, type, and keys');
-    if (engine === 'Merge' && !this.matchSymbol('(')) throw this.error('Merge requires a database and table pattern');
-    if (engine === 'Alias' && (hasColumnList || asTable !== undefined)) {
-      throw this.error('Alias does not support explicit column definitions');
-    }
-    if (engine === 'Alias' && !this.matchSymbol('(')) throw this.error('Alias requires a target table');
-    if (this.consumeSymbol('(')) {
-      if (engine === 'Set') {
-        this.expectSymbol(')');
-      } else if (engine === 'Join') {
-        joinTable = this.parseJoinTableDefinition();
-      } else if (engine === 'Merge') {
-        const database = this.expression();
-        this.expectSymbol(',');
-        const pattern = this.expression();
-        this.expectSymbol(')');
-        mergeTable = { kind: 'merge', arguments: [database, pattern] };
-      } else if (engine === 'Null') {
-        this.expectSymbol(')');
-      } else if (engine === 'Alias') {
-        aliasTable = [this.expression()];
-        if (this.consumeSymbol(',')) aliasTable.push(this.expression());
-        this.expectSymbol(')');
-      } else if (engine === 'GenerateRandom') {
-        const arguments_: Expression[] = [];
-        if (!this.consumeSymbol(')')) {
-          arguments_.push(this.expression());
-          while (this.consumeSymbol(',')) arguments_.push(this.expression());
-          this.expectSymbol(')');
-        }
-        randomTableFunction = { kind: 'generateRandom', arguments: arguments_ };
-      } else if (engine === 'Distributed') {
-        clusterName = this.engineStringOrIdentifier();
-        this.expectSymbol(',');
-        remoteDatabase = this.engineStringOrIdentifier();
-        this.expectSymbol(',');
-        remoteTable = this.engineStringOrIdentifier();
-        if (this.consumeSymbol(',')) {
-          const expressionStart = this.peek().position;
-          this.expression();
-          const expressionEnd = this.peek().position;
-          shardingKey = this.sourceSql.slice(expressionStart, expressionEnd).trim();
-        }
-        this.expectSymbol(')');
-      } else if (engine === 'ReplicatedMergeTree') {
-        if (!this.consumeSymbol(')')) {
-          replicationPath = this.engineStringOrIdentifier();
-          this.expectSymbol(',');
-          replicaName = this.engineStringOrIdentifier();
-          this.expectSymbol(')');
-        }
-      } else if (engine === 'Memory') {
-        throw this.error('Memory does not accept engine arguments');
-      } else if (engine === 'MergeTree') {
-        this.expectSymbol(')');
-      } else if (engine === 'SummingMergeTree') {
-        summingColumns = this.parseEngineColumnNames();
-      } else if (engine === 'CollapsingMergeTree') {
-        signColumn = this.identifier();
-        this.expectSymbol(')');
-      } else if (engine === 'VersionedCollapsingMergeTree') {
-        signColumn = this.identifier();
-        this.expectSymbol(',');
-        versionColumn = this.identifier();
-        this.expectSymbol(')');
-      } else if (engine === 'CoalescingMergeTree') {
-        coalescingColumns = this.parseEngineColumnNames();
-      } else if (engine === 'AggregatingMergeTree') {
-        this.expectSymbol(')');
-      } else if (!this.consumeSymbol(')')) {
-        versionColumn = this.identifier();
-        if (this.consumeSymbol(',')) deletedColumn = this.identifier();
-        this.expectSymbol(')');
-      }
-    }
-
-    let partitionBy: PartitionExpression | undefined;
-    let primaryKey: string[] | undefined;
-    let orderBy: string[] = [];
-    let sampleBy: string | undefined;
-    let indexGranularity = 8192;
-    let nonReplicatedDeduplicationWindow: number | undefined;
-    let mergeWithTtlTimeout: number | undefined;
-    let materializeTtlRecalculateOnly: boolean | undefined;
-    let ttlOnlyDropParts: boolean | undefined;
-    let ttlRules: TableTtlRule[] | undefined;
-    const querySettings: QuerySetting[] = [];
-    if (engine === 'Set') {
-      if (skipIndexes.length > 0) throw this.error('Set tables do not define skipping indexes');
-      if (this.consumeWord('SETTINGS')) {
-        const setting = this.parseJoinTableSettings();
-        if (setting.persistent === undefined || setting.useNulls !== undefined || setting.takeLastRow !== undefined) {
-          throw this.error('Set supports the persistent setting');
-        }
-        setPersistent = setting.persistent;
-      }
-    } else if (engine === 'Join') {
-      if (skipIndexes.length > 0) throw this.error('Join tables do not define skipping indexes');
-      if (this.consumeWord('SETTINGS')) joinTable = { ...joinTable!, ...this.parseJoinTableSettings() };
-    } else if (engine === 'Distributed' || engine === 'Merge' || engine === 'Null' || engine === 'Alias') {
-      if (skipIndexes.length > 0) throw this.error('Distributed tables do not define skipping indexes');
-    } else if (engine === 'GenerateRandom') {
-      if (skipIndexes.length > 0) throw this.error('GenerateRandom tables do not define skipping indexes');
-      const settings = this.consumeWord('SETTINGS') ? this.parseQuerySettings() : undefined;
-      randomTableFunction = { ...(randomTableFunction ?? { kind: 'generateRandom', arguments: [] }),
-        ...(settings === undefined ? {} : { settings }) };
-    } else if (engine === 'Memory') {
-      if (this.consumeWord('SETTINGS')) {
-        ({ minRowsToKeep, maxRowsToKeep } = this.parseMemorySettings(querySettings));
-      }
-    } else {
-      if (this.consumeWord('PARTITION')) {
-        this.expectWord('BY');
-        partitionBy = this.parsePartitionExpression();
-      }
-      if (this.consumeWord('PRIMARY')) {
-        this.expectWord('KEY');
-        primaryKey = this.parseOrderKey();
-      }
-      this.expectWord('ORDER');
-      this.expectWord('BY');
-      orderBy = this.parseOrderKey();
-      if (this.consumeWord('PRIMARY')) {
-        if (primaryKey !== undefined) throw this.error('PRIMARY KEY can only be specified once');
-        this.expectWord('KEY');
-        primaryKey = this.parseOrderKey();
-      }
-      let settingsSeen = false;
-      while (true) {
-        if (this.consumeWord('SAMPLE')) {
-          if (sampleBy !== undefined) throw this.error('SAMPLE BY can only be specified once');
-          this.expectWord('BY');
-          sampleBy = this.parseKeyExpression();
-        } else if (this.consumeWord('TTL')) {
-          if (ttlRules !== undefined) throw this.error('TTL can only be specified once');
-          ttlRules = this.parseTtlRules();
-        } else if (this.consumeWord('SETTINGS')) {
-          if (settingsSeen) throw this.error('SETTINGS can only be specified once');
-          settingsSeen = true;
-          const settingNames = new Set<string>();
-          do {
-            const settingName = this.identifier().toLowerCase();
-            if (settingNames.has(settingName)) {
-              throw this.error('MergeTree setting ' + settingName + ' can only be specified once');
-            }
-            settingNames.add(settingName);
-            if (settingDefinition(settingName) !== undefined || settingName === 'insert_deduplication_token') {
-              const value = this.consumeOperator('=') ? this.expression() : undefined;
-              querySettings.push({ name: settingName, ...(value === undefined ? {} : { value }) });
-              continue;
-            }
-            this.consumeOperator('=');
-            const sign = this.consumeOperator('-') ? -1 : 1;
-            const value = sign * this.numberLiteral();
-            if (!Number.isSafeInteger(value) || value < 0 && settingName !== 'merge_with_ttl_timeout') {
-              throw this.error('MergeTree setting ' + settingName + ' must be a supported integer');
-            }
-            if (settingName === 'index_granularity') {
-              if (value < 1) throw this.error('index_granularity must be a positive integer');
-              indexGranularity = value;
-            } else if (settingName === 'non_replicated_deduplication_window') {
-              nonReplicatedDeduplicationWindow = value;
-            } else if (settingName === 'merge_with_ttl_timeout') {
-              mergeWithTtlTimeout = value;
-            } else if (settingName === 'materialize_ttl_recalculate_only') {
-              if (value !== 0 && value !== 1) throw this.error('materialize_ttl_recalculate_only must be 0 or 1');
-              materializeTtlRecalculateOnly = value === 1;
-            } else if (settingName === 'ttl_only_drop_parts') {
-              if (value !== 0 && value !== 1) throw this.error('ttl_only_drop_parts must be 0 or 1');
-              ttlOnlyDropParts = value === 1;
-            } else {
-              throw this.error('Unsupported MergeTree setting ' + settingName);
-            }
-          } while (this.consumeSymbol(','));
-        } else {
-          break;
-        }
-      }
-    }
-
-    let asSelect: SelectStatement | undefined;
-    if (this.consumeWord('AS')) {
-      if (engine === 'Alias') throw this.error('Alias does not support explicit column definitions');
-      if (this.consumeWord('WITH')) asSelect = this.parseWithSelect();
-      else if (this.consumeWord('SELECT')) asSelect = this.parseSelect();
-      else if (asTable === undefined) asTable = this.qualifiedName();
-      else throw this.error('CREATE TABLE accepts one source table');
-    }
-
-    if (clusterDefinitionStart !== undefined) {
-      clusterDefinitionSql = this.sourceSql.slice(clusterDefinitionStart, this.peek().position).trim();
-    }
-    return {
-      kind: 'createTable',
-      ...(target.database === undefined ? {} : { database: target.database }),
-      name: target.name,
-      ifNotExists,
-      ...(temporary ? { temporary: true } : {}),
-      ...(orReplace ? { orReplace: true } : {}),
-      ...(asSelect === undefined ? {} : { asSelect }),
-      ...(asTable === undefined ? {} : { asTable }),
-      ...(!hasEngine && asTable !== undefined ? { inheritTableEngine: true } : {}),
-      ...(onClusterName === undefined ? {} : { onClusterName }),
-      ...(clusterDefinitionSql === undefined ? {} : { clusterDefinitionSql }),
-      columns,
-      engine,
-      ...(joinTable === undefined ? {} : { joinTable }),
-      ...(mergeTable === undefined ? {} : { mergeTable }),
-      ...(aliasTable === undefined ? {} : { aliasTable }),
-      ...(randomTableFunction === undefined ? {} : { randomTableFunction }),
-      ...(setPersistent === undefined ? {} : { setPersistent }),
-      ...(clusterName === undefined ? {} : { clusterName }),
-      ...(remoteDatabase === undefined ? {} : { remoteDatabase }),
-      ...(remoteTable === undefined ? {} : { remoteTable }),
-      ...(shardingKey === undefined ? {} : { shardingKey }),
-      ...(replicationPath === undefined ? {} : { replicationPath }),
-      ...(replicaName === undefined ? {} : { replicaName }),
-      ...(versionColumn === undefined ? {} : { versionColumn }),
-      ...(deletedColumn === undefined ? {} : { deletedColumn }),
-      ...(summingColumns === undefined ? {} : { summingColumns }),
-      ...(signColumn === undefined ? {} : { signColumn }),
-      ...(coalescingColumns === undefined ? {} : { coalescingColumns }),
-      ...(minRowsToKeep === undefined ? {} : { minRowsToKeep }),
-      ...(maxRowsToKeep === undefined ? {} : { maxRowsToKeep }),
-      orderBy,
-      ...(primaryKey === undefined ? {} : { primaryKey }),
-      ...(sampleBy === undefined ? {} : { sampleBy }),
-      ...(partitionBy === undefined ? {} : { partitionBy }),
-      indexGranularity,
-      ...(nonReplicatedDeduplicationWindow === undefined ? {} : { nonReplicatedDeduplicationWindow }),
-      ...(mergeWithTtlTimeout === undefined ? {} : { mergeWithTtlTimeout }),
-      ...(materializeTtlRecalculateOnly === undefined ? {} : { materializeTtlRecalculateOnly }),
-      ...(ttlOnlyDropParts === undefined ? {} : { ttlOnlyDropParts }),
-      ...(skipIndexes.length === 0 ? {} : { skipIndexes }),
-      ...(ttlRules === undefined ? {} : { ttlRules }),
-      ...(querySettings.length === 0 ? {} : { querySettings }),
-    };
-  }
-
-  private parseJoinTableDefinition(): JoinTableDefinition {
-    const strictness = this.identifier().toUpperCase();
-    const validStrictness = strictness === 'ANY' || strictness === 'ALL' || strictness === 'SEMI' || strictness === 'ANTI';
-    this.expectSymbol(',');
-    const type = this.identifier().toUpperCase();
-    const validType = type === 'INNER' || type === 'LEFT' || type === 'RIGHT' || type === 'FULL';
-    if (!validStrictness || !validType) throw this.error('Invalid Join strictness or type');
-    this.expectSymbol(',');
-    const keys = [this.identifier()];
-    while (this.consumeSymbol(',')) keys.push(this.identifier());
-    this.expectSymbol(')');
-    return { strictness, type, keys };
-  }
-
-  private parseJoinTableSettings(): Pick<JoinTableDefinition, 'useNulls' | 'takeLastRow' | 'persistent'> {
-    const settings: { useNulls?: boolean; takeLastRow?: boolean; persistent?: boolean } = {};
-    const names = new Set<string>();
-    do {
-      const name = this.identifier().toLowerCase();
-      if (names.has(name)) throw this.error('Join setting ' + name + ' can only be specified once');
-      names.add(name);
-      this.consumeOperator('=');
-      const value = this.numberLiteral();
-      if (value !== 0 && value !== 1) throw this.error('Join setting ' + name + ' must be 0 or 1');
-      if (name === 'join_use_nulls') settings.useNulls = value === 1;
-      else if (name === 'join_any_take_last_row') settings.takeLastRow = value === 1;
-      else if (name === 'persistent') settings.persistent = value === 1;
-      else throw this.error('Unsupported Join setting ' + name);
-    } while (this.consumeSymbol(','));
-    return settings;
-  }
-
-  private parseMemorySettings(querySettings?: QuerySetting[]): { minRowsToKeep?: number; maxRowsToKeep?: number } {
-    let minRowsToKeep: number | undefined;
-    let maxRowsToKeep: number | undefined;
-    const seen = new Set<string>();
-    do {
-      const name = this.identifier().toLowerCase();
-      if (querySettings !== undefined && (settingDefinition(name) !== undefined || name === 'insert_deduplication_token')) {
-        if (seen.has(name)) throw this.error(`Setting ${name} can only be specified once`);
-        seen.add(name);
-        const value = this.consumeOperator('=') ? this.expression() : undefined;
-        querySettings.push({ name, ...(value === undefined ? {} : { value }) });
-        continue;
-      }
-      if (name !== 'min_rows_to_keep' && name !== 'max_rows_to_keep') {
-        throw this.error(`Unsupported Memory setting ${name}`);
-      }
-      if (seen.has(name)) throw this.error(`Memory setting ${name} can only be specified once`);
-      seen.add(name);
-      this.consumeOperator('=');
-      const value = this.numberLiteral();
-      if (!Number.isSafeInteger(value) || value < 0) {
-        throw this.error(`${name} must be a non-negative safe integer`);
-      }
-      if (name === 'min_rows_to_keep') minRowsToKeep = value;
-      else maxRowsToKeep = value;
-    } while (this.consumeSymbol(','));
-    return {
-      ...(minRowsToKeep === undefined ? {} : { minRowsToKeep }),
-      ...(maxRowsToKeep === undefined ? {} : { maxRowsToKeep }),
-    };
-  }
-
-  private parseTtlRules(): TableTtlRule[] {
-    const rules: TableTtlRule[] = [];
-    do {
-      const expressionStart = this.peek().position;
-      this.expression();
-      const expressionEnd = this.peek().position;
-      const expression = this.sourceSql.slice(expressionStart, expressionEnd).trim();
-      if (expression.length === 0) throw this.error('TTL requires an expression');
-      let condition: string | undefined;
-      if (this.consumeWord('DELETE') && this.consumeWord('WHERE')) {
-        const conditionStart = this.peek().position;
-        this.expression();
-        const conditionEnd = this.peek().position;
-        condition = this.sourceSql.slice(conditionStart, conditionEnd).trim();
-        if (condition.length === 0) throw this.error('TTL DELETE WHERE requires a condition');
-      }
-      rules.push({ expression, ...(condition === undefined ? {} : { condition }) });
-    } while (this.consumeSymbol(','));
-    return rules;
-  }
-
-  private parsePartitionExpression(): PartitionExpression | undefined {
-    const start = this.peek().position;
-    const expression = this.expression();
-    const sql = this.sourceSql.slice(start, this.peek().position).trim();
-    if (expression.kind === 'identifier') return { kind: 'column', column: expression.name };
-    if (expression.kind === 'function') {
-      if (expression.name === 'tuple' && expression.arguments.length === 0) {
-        return { kind: 'expression', column: '', expression: sql, tuple: true };
-      }
-    }
-    return { kind: 'expression', column: '', expression: sql };
-  }
-
-  private parseMinMaxIndexDefinition(): MinMaxIndexDefinition {
-    const name = this.identifier();
-    const start = this.peek().position;
-    const key = this.expression();
-    const expression = this.sourceSql.slice(start, this.peek().position).trim();
-    this.expectWord('TYPE');
-    const type = this.identifier().toLowerCase();
-    if (type === 'text') return this.parseTextIndexDefinition(name, key, expression);
-    if (type === 'tokenbf_v1' || type === 'ngrambf_v1' || type === 'sparse_grams') {
-      this.expectSymbol('(');
-      const args: number[] = [this.numberLiteral()];
-      while (this.consumeSymbol(',')) args.push(this.numberLiteral());
-      this.expectSymbol(')');
-      const tokenizerArgs = args.slice(0, -3);
-      const [sizeBytes, hashFunctions, seed] = args.slice(-3);
-      const validCount = type === 'tokenbf_v1' ? args.length === 3 :
-        type === 'ngrambf_v1' ? args.length === 4 : args.length === 5 || args.length === 6;
-      if (!validCount || args.some((value) => !Number.isSafeInteger(value) || value < 0) ||
-          type === 'ngrambf_v1' && tokenizerArgs[0]! < 1 ||
-          sizeBytes === undefined || sizeBytes < 1 || sizeBytes > 2 ** 30 ||
-          hashFunctions === undefined || hashFunctions < 1 || seed === undefined) {
-        throw this.error('Invalid text Bloom filter arguments');
-      }
-      const granularity = this.consumeWord('GRANULARITY') ? this.numberLiteral() : 1;
-      if (!Number.isSafeInteger(granularity) || granularity < 1) throw this.error('Invalid index GRANULARITY');
-      return {
-        name, column: key.kind === 'identifier' ? key.name : '', granularity, type,
-        ...(key.kind === 'identifier' ? {} : { expression }),
-        textBloom: {
-          tokenizer: type === 'ngrambf_v1' ? parseTextTokenizer('ngrams', tokenizerArgs) :
-            type === 'sparse_grams' ? parseTextTokenizer('sparseGrams', tokenizerArgs) : parseTextTokenizer(),
-          sizeBytes, hashFunctions, seed,
-        },
-      };
-    }
-    if (type !== 'minmax' && type !== 'set' && type !== 'bloom_filter') {
-      throw this.error(`Unsupported skipping index type ${type}`);
-    }
-    let parameter: number | undefined;
-    if (this.consumeSymbol('(')) {
-      if (!this.consumeSymbol(')')) {
-        parameter = this.numberLiteral();
-        this.expectSymbol(')');
-      }
-    }
-    if (type === 'minmax' && parameter !== undefined) throw this.error('minmax does not accept arguments');
-    if (type === 'set' && (parameter === undefined || !Number.isSafeInteger(parameter) || parameter < 0)) {
-      throw this.error('set requires a nonnegative integer argument');
-    }
-    if (type === 'bloom_filter' && parameter !== undefined && (parameter <= 0 || parameter >= 1)) {
-      throw this.error('bloom_filter requires a false positive rate between 0 and 1');
-    }
-    const granularity = this.consumeWord('GRANULARITY') ? this.numberLiteral() : 1;
-    if (!Number.isSafeInteger(granularity) || granularity < 1) {
-      throw this.error('Index GRANULARITY must be a positive safe integer');
-    }
-    return {
-      name, column: key.kind === 'identifier' ? key.name : '', granularity,
-      ...(key.kind === 'identifier' ? {} : { expression }),
-      ...(type === 'minmax' ? {} : { type }),
-      ...(parameter === undefined ? {} : { parameter }),
-    };
-  }
-
-  private parseTextIndexDefinition(name: string, key: Expression, expression: string): MinMaxIndexDefinition {
-    if (!this.consumeSymbol('(')) throw this.error('Text index requires a tokenizer');
-    const options = new Map<string, { readonly expression: Expression; readonly sql: string }>();
-    if (!this.consumeSymbol(')')) {
-      do {
-        const option = this.identifier().toLowerCase();
-        if (!['tokenizer', 'preprocessor', 'postprocessor', 'dictionary_block_size', 'posting_list_block_size'].includes(option) ||
-            options.has(option)) throw this.error('Invalid text index option ' + option);
-        if (!this.consumeOperator('=')) throw this.error('Expected = after text index option');
-        const start = this.peek().position;
-        const value = this.expression();
-        options.set(option, { expression: value, sql: this.sourceSql.slice(start, this.peek().position).trim() });
-      } while (this.consumeSymbol(','));
-      this.expectSymbol(')');
-    }
-    const tokenizer = options.get('tokenizer');
-    if (tokenizer === undefined) throw this.error('Text index requires a tokenizer');
-    const size = (option: string): number | undefined => {
-      const value = options.get(option)?.expression;
-      if (value === undefined) return undefined;
-      if (value.kind !== 'literal' || typeof value.value !== 'number' ||
-          !Number.isSafeInteger(value.value) || value.value < 1) throw this.error('Invalid text index block size');
-      return value.value;
-    };
-    if (this.consumeWord('GRANULARITY')) {
-      const granularity = this.numberLiteral();
-      if (!Number.isSafeInteger(granularity) || granularity < 1) throw this.error('Invalid index GRANULARITY');
-    }
-    const dictionarySize = size('dictionary_block_size');
-    const postingSize = size('posting_list_block_size');
-    const preprocessor = options.get('preprocessor')?.sql;
-    const postprocessor = options.get('postprocessor')?.sql;
-    return {
-      name, column: key.kind === 'identifier' ? key.name : '', granularity: 100_000_000, type: 'text',
-      ...(key.kind === 'identifier' ? {} : { expression }),
-      textTokenizer: textTokenizerSpec(tokenizer.expression), textTokenizerSql: tokenizer.sql,
-      ...(preprocessor === undefined ? {} : { textPreprocessor: preprocessor }),
-      ...(postprocessor === undefined ? {} : { textPostprocessor: postprocessor }),
-      ...(dictionarySize === undefined ? {} : { textDictionaryBlockSize: dictionarySize }),
-      ...(postingSize === undefined ? {} : { textPostingListBlockSize: postingSize }),
-    };
+    return parseCreateTable(this.cursor(), {
+      ifNotExists, ...(temporary ? { temporary: true } : {}), ...(orReplace ? { orReplace: true } : {}),
+    });
   }
 
   private parseCreateDictionary(orReplace: boolean): Statement {
@@ -1198,6 +553,7 @@ class Parser {
     let layoutParameters: Record<string, number | string> | undefined;
     let range: DictionaryDefinition['range'];
     let lifetime: DictionaryDefinition['lifetime'] | undefined;
+    let comment: string | undefined;
     while (true) {
       if (this.consumeWord('PRIMARY')) {
         if (keys !== undefined) throw this.error('PRIMARY KEY can only be specified once');
@@ -1286,6 +642,8 @@ class Parser {
           throw this.error('Invalid dictionary lifetime');
         }
         lifetime = { min, max };
+      } else if (comment === undefined && this.consumeWord('COMMENT')) {
+        comment = this.stringLiteral();
       } else break;
     }
     if (keys === undefined || source === undefined || layout === undefined || lifetime === undefined) {
@@ -1297,10 +655,13 @@ class Parser {
         ...(range === undefined ? {} : { range }),
         ...(hierarchical === undefined ? {} : { hierarchical }), ...(injective.length === 0 ? {} : { injective }) },
       ...(sourceCurrentDatabase === undefined ? {} : { sourceCurrentDatabase }),
+      ...(comment === undefined || comment === '' ? {} : { comment }),
     };
   }
 
   private parseSystem(): Statement {
+    const viewAction = parseViewAction(this.cursor());
+    if (viewAction !== undefined) return viewAction;
     const start = this.consumeWord('START') ? true : this.consumeWord('STOP') ? false : undefined;
     if (start !== undefined) {
       const action = this.backgroundAction();
@@ -1351,10 +712,32 @@ class Parser {
         ...(clusterName === undefined ? {} : { clusterName }),
         ...(sourceReplicas === undefined ? {} : { sourceReplicas }) };
     }
+    if (this.consumeWord('RESTART')) {
+      if (this.consumeWord('REPLICAS')) return { kind: 'replicaAction', action: 'RESTART', target: { kind: 'all' } };
+      this.expectWord('REPLICA');
+      return { kind: 'replicaAction', action: 'RESTART', target: { kind: 'table', ...this.qualifiedName() } };
+    }
+    if (this.consumeWord('RESTORE')) {
+      this.expectWord('REPLICA');
+      return { kind: 'replicaAction', action: 'RESTORE', target: { kind: 'table', ...this.qualifiedName() } };
+    }
+    if (this.consumeWord('DROP')) {
+      this.expectWord('REPLICA');
+      const replica = this.stringLiteral();
+      return { kind: 'replicaAction', action: 'DROP', replica, target: this.replicaTarget() };
+    }
     this.expectWord('RELOAD');
     if (this.consumeWord('DICTIONARIES')) return { kind: 'reloadDictionary' };
     this.expectWord('DICTIONARY');
     return { kind: 'reloadDictionary', ...this.qualifiedName() };
+  }
+
+  private replicaTarget(): ReplicaActionStatement['target'] {
+    if (!this.consumeWord('FROM')) return { kind: 'all' };
+    if (this.consumeWord('DATABASE')) return { kind: 'database', database: this.identifier() };
+    if (this.consumeWord('ZKPATH')) return { kind: 'path', path: this.stringLiteral() };
+    this.expectWord('TABLE');
+    return { kind: 'table', ...this.qualifiedName() };
   }
 
   private backgroundAction(): BackgroundAction {
@@ -1422,32 +805,6 @@ class Parser {
     };
   }
 
-  private parseOrderKey(): string[] {
-    if (this.consumeSymbol('(')) {
-      if (this.consumeSymbol(')')) return [];
-      const keys = [this.parseKeyExpression()];
-      while (this.consumeSymbol(',')) keys.push(this.parseKeyExpression());
-      this.expectSymbol(')');
-      return keys;
-    }
-    if (this.consumeWordBeforeOpenParenthesis('TUPLE')) {
-      this.expectSymbol('(');
-      if (this.consumeSymbol(')')) return [];
-      const keys = [this.parseKeyExpression()];
-      while (this.consumeSymbol(',')) keys.push(this.parseKeyExpression());
-      this.expectSymbol(')');
-      return keys;
-    }
-    return [this.parseKeyExpression()];
-  }
-
-  private parseKeyExpression(): string {
-    const start = this.peek().position;
-    const expression = this.expression();
-    if (expression.kind === 'identifier') return expression.name;
-    return this.sourceSql.slice(start, this.peek().position).trim();
-  }
-
   private parseSampleClause(): SampleClause | undefined {
     if (!this.consumeWord('SAMPLE')) return undefined;
     const ratio = (): string => {
@@ -1467,28 +824,16 @@ class Parser {
     return { size, ...(offset === undefined ? {} : { offset }) };
   }
 
-  private parseEngineColumnNames(): string[] | undefined {
-    if (this.consumeSymbol(')')) return undefined;
-    const nestedTuple = this.consumeSymbol('(');
-    const columns = [this.identifier()];
-    while (this.consumeSymbol(',')) columns.push(this.identifier());
-    if (nestedTuple) {
-      this.expectSymbol(')');
-    }
-    this.expectSymbol(')');
-    return columns;
-  }
-
   private parseDrop(): Statement {
     if (this.consumeWord('FUNCTION')) {
       const ifExists = this.consumeIfExists();
       return { kind: 'dropFunction', name: this.identifier(), ifExists };
     }
-    if (this.consumeWord('DICTIONARY')) {
-      const ifExists = this.consumeIfExists();
-      return { kind: 'dropDictionary', ...this.qualifiedName(), ifExists };
-    }
+    if (this.consumeWord('INDEX')) return parseDropIndex(this.cursor());
     if (this.consumeWord('DATABASE')) {
+      if (this.matchWord('IF') && this.wordAt(1) === 'EMPTY') {
+        throw new ClickHouseError('NOT_IMPLEMENTED', 'DROP IF EMPTY is not implemented for databases.');
+      }
       const ifExists = this.consumeIfExists();
       const name = this.identifier();
       let clusterName: string | undefined;
@@ -1496,7 +841,7 @@ class Parser {
         this.expectWord('CLUSTER');
         clusterName = this.identifier();
       }
-      const sync = this.consumeWord('SYNC');
+      const sync = this.consumeWord('SYNC') || this.cursor().words('NO', 'DELAY');
       return {
         kind: 'dropDatabase',
         name,
@@ -1513,322 +858,29 @@ class Parser {
       const ifExists = this.consumeIfExists();
       return { kind: 'dropRole', name: this.identifier(), ifExists };
     }
-    if (this.consumeWord('MATERIALIZED')) {
-      this.expectWord('VIEW');
-      const ifExists = this.consumeIfExists();
-      const target = this.qualifiedName();
-      return {
-        kind: 'dropMaterializedView',
-        ...(target.database === undefined ? {} : { database: target.database }),
-        name: target.name,
-        ifExists,
-      };
-    }
-    const view = this.consumeWord('VIEW');
-    const temporary = !view && this.consumeWord('TEMPORARY');
-    if (!view) this.expectWord('TABLE');
-    let ifExists = false;
-    let ifEmpty = false;
-    if (this.consumeWord('IF')) {
-      if (this.consumeWord('EXISTS')) ifExists = true;
-      else if (!view && this.consumeWord('EMPTY')) ifEmpty = true;
-      else throw this.error('Expected EXISTS after IF');
-    }
-    if (!view && !ifEmpty && this.consumeWord('IF')) {
-      this.expectWord('EMPTY');
-      ifEmpty = true;
-    }
-    if (view) {
-      const target = this.qualifiedName();
-      let clusterName: string | undefined;
-      if (this.consumeWord('ON')) {
-        this.expectWord('CLUSTER');
-        clusterName = this.engineStringOrIdentifier();
-      }
-      const sync = this.consumeWord('SYNC');
-      return {
-        kind: 'dropView',
-        ...(target.database === undefined ? {} : { database: target.database }),
-        name: target.name,
-        ifExists,
-        ...(clusterName === undefined ? {} : { clusterName }),
-        ...(sync ? { sync: true } : {}),
-      };
-    }
-    const targets = [this.qualifiedName()];
-    while (this.consumeSymbol(',')) targets.push(this.qualifiedName());
-    if (temporary && targets.some((target) => target.database !== undefined)) {
-      throw this.error('Temporary tables cannot specify a database');
-    }
-    let clusterName: string | undefined;
-    if (this.consumeWord('ON')) {
-      this.expectWord('CLUSTER');
-      clusterName = this.identifier();
-    }
-    if (temporary && clusterName !== undefined) {
-      throw this.error('Temporary tables cannot use ON CLUSTER');
-    }
-    const sync = this.consumeWord('SYNC');
-    return {
-      kind: 'dropTable',
-      targets,
-      ifExists,
-      ifEmpty,
-      ...(temporary ? { temporary: true } : {}),
-      ...(clusterName === undefined ? {} : { clusterName }),
-      sync,
-    };
-  }
-
-  private parseTruncate(): Statement {
-    const temporary = this.consumeWord('TEMPORARY');
-    this.consumeWord('TABLE');
-    const ifExists = this.consumeIfExists();
-    const target = this.qualifiedName();
-    if (temporary && target.database !== undefined) {
-      throw this.error('Temporary tables cannot specify a database');
-    }
-    let clusterName: string | undefined;
-    if (this.consumeWord('ON')) {
-      this.expectWord('CLUSTER');
-      clusterName = this.identifier();
-    }
-    if (temporary && clusterName !== undefined) {
-      throw this.error('Temporary tables cannot use ON CLUSTER');
-    }
-    const sync = this.consumeWord('SYNC');
-    return {
-      kind: 'truncateTable',
-      ...(target.database === undefined ? {} : { database: target.database }),
-      name: target.name,
-      ifExists,
-      ...(temporary ? { temporary: true } : {}),
-      ...(clusterName === undefined ? {} : { clusterName }),
-      sync,
-    };
-  }
-
-  private parseRename(): Statement {
-    this.expectWord('TABLE');
-    const pairs = [this.parseRenamePair()];
-    while (this.consumeSymbol(',')) pairs.push(this.parseRenamePair());
-    let clusterName: string | undefined;
-    if (this.consumeWord('ON')) {
-      this.expectWord('CLUSTER');
-      clusterName = this.identifier();
-    }
-    return {
-      kind: 'renameTable',
-      pairs,
-      ...(clusterName === undefined ? {} : { clusterName }),
-    };
-  }
-
-  private parseRenamePair(): {
-    readonly from: { readonly database?: string; readonly name: string };
-    readonly to: { readonly database?: string; readonly name: string };
-  } {
-    const from = this.qualifiedName();
-    this.expectWord('TO');
-    const to = this.qualifiedName();
-    return { from, to };
+    return parseDropObject(this.cursor());
   }
 
   private parseAlter(): Statement {
+    if (this.consumeWord('DATABASE')) return parseAlterDatabase(this.cursor());
     if (this.consumeWord('USER')) {
       const name = this.identifier();
       this.expectWord('IDENTIFIED');
       this.expectWord('BY');
       return { kind: 'alterUserPassword', name, password: this.stringLiteral() };
     }
+    const temporary = this.consumeWord('TEMPORARY');
     this.expectWord('TABLE');
+    const start = this.position;
     const target = this.qualifiedName();
-    if (this.consumeWord('ADD')) {
-      if (this.consumeWord('INDEX')) {
-        const ifNotExists = this.consumeIfNotExists();
-        return {
-          kind: 'alterTableAddIndex',
-          ...(target.database === undefined ? {} : { database: target.database }),
-          name: target.name,
-          ifNotExists,
-          index: this.parseMinMaxIndexDefinition(),
-        };
-      }
-      this.expectWord('COLUMN');
-      const ifNotExists = this.consumeIfNotExists();
-      const column = this.parseColumnDefinition();
-      return {
-        kind: 'alterTableAddColumn',
-        ...(target.database === undefined ? {} : { database: target.database }),
-        name: target.name,
-        ifNotExists,
-        column,
-      };
-    }
-    const materialize = this.consumeWord('MATERIALIZE');
-    const clear = !materialize && this.consumeWord('CLEAR');
-    if (materialize || clear) {
-      if (materialize && this.consumeWord('TTL')) {
-        let partition: PartitionValue | undefined;
-        let partitionSql: string | undefined;
-        let byId = false;
-        if (this.consumeWord('IN')) {
-          this.expectWord('PARTITION');
-          byId = this.consumeWord('ID');
-          const start = this.peek().position;
-          partition = this.partitionLiteral();
-          partitionSql = this.sourceSql.slice(start, this.peek().position).trim();
-          if (byId && typeof partition !== 'string') throw this.error('PARTITION ID must be a string');
-        }
-        const settings = this.consumeWord('SETTINGS') ? this.parseQuerySettings() : undefined;
-        return {
-          kind: 'alterTableMaterializeTtl',
-          ...(target.database === undefined ? {} : { database: target.database }),
-          name: target.name,
-          ...(partition === undefined ? {} : { partition }),
-          ...(partitionSql === undefined ? {} : { partitionSql }),
-          ...(byId ? { byId: true } : {}),
-          ...(settings === undefined ? {} : { settings }),
-        };
-      }
-      this.expectWord('INDEX');
-      this.consumeIfExists();
-      const indexName = this.identifier();
-      let partition: PartitionValue | undefined;
-      let byId = false;
-      if (this.consumeWord('IN')) {
-        this.expectWord('PARTITION');
-        byId = this.consumeWord('ID');
-        partition = this.partitionLiteral();
-        if (byId && typeof partition !== 'string') throw this.error('PARTITION ID must be a string');
-      }
-      if (this.consumeWord('SETTINGS')) {
-        for (const setting of this.parseQuerySettings()) {
-          const value = setting.value;
-          if (setting.name.toLowerCase() !== 'mutations_sync' || value?.kind !== 'literal' ||
-              ![0, 1, 2, 0n, 1n, 2n].includes(value.value as never)) {
-            throw this.error('Index materialization supports mutations_sync values 0, 1, and 2');
-          }
-        }
-      }
-      return {
-        kind: 'alterTableChangeIndexMaterialization',
-        ...(target.database === undefined ? {} : { database: target.database }),
-        name: target.name, indexName, materialize,
-        ...(partition === undefined ? {} : { partition }),
-        ...(byId ? { byId: true } : {}),
-      };
-    }
-    if (this.consumeWord('RESET')) {
-      this.expectWord('SETTING');
-      const settings: QuerySetting[] = [ { name: this.identifier() } ];
-      while (this.consumeSymbol(',')) settings.push({ name: this.identifier() });
-      return {
-        kind: 'alterTableSettings', ...(target.database === undefined ? {} : { database: target.database }),
-        name: target.name, reset: true, settings,
-      };
-    }
-    if (this.consumeWord('REMOVE')) {
-      this.expectWord('TTL');
-      return {
-        kind: 'alterTableRemoveTtl',
-        ...(target.database === undefined ? {} : { database: target.database }),
-        name: target.name,
-      };
-    }
-    if (this.consumeWord('DROP')) {
-      if (this.consumeWord('INDEX')) {
-        const ifExists = this.consumeIfExists();
-        return {
-          kind: 'alterTableDropIndex',
-          ...(target.database === undefined ? {} : { database: target.database }),
-          name: target.name,
-          ifExists,
-          indexName: this.identifier(),
-        };
-      }
-      if (this.consumeWord('COLUMN')) {
-        const ifExists = this.consumeIfExists();
-        return {
-          kind: 'alterTableDropColumn',
-          ...(target.database === undefined ? {} : { database: target.database }),
-          name: target.name,
-          ifExists,
-          column: this.identifier(),
-        };
-      }
-      this.expectWord('PARTITION');
-      const byId = this.consumeWord('ID');
-      const partition = this.partitionLiteral();
-      if (byId && typeof partition !== 'string') throw this.error('PARTITION ID must be a string');
-      return {
-        kind: 'dropPartition',
-        ...(target.database === undefined ? {} : { database: target.database }),
-        name: target.name,
-        partition,
-        ...(byId ? { byId: true } : {}),
-      };
-    }
-    if (this.consumeWord('RENAME')) {
-      this.expectWord('COLUMN');
-      const ifExists = this.consumeIfExists();
-      const column = this.identifier();
-      this.expectWord('TO');
-      const newName = this.identifier();
-      return {
-        kind: 'alterTableRenameColumn',
-        ...(target.database === undefined ? {} : { database: target.database }),
-        name: target.name,
-        ifExists,
-        column,
-        newName,
-      };
-    }
-    if (this.consumeWord('ALTER')) {
-      this.expectWord('COLUMN');
-      const ifExists = this.consumeIfExists();
-      const column = this.identifier();
-      this.expectWord('TYPE');
-      return {
-        kind: 'alterTableModifyColumn',
-        ...(target.database === undefined ? {} : { database: target.database }),
-        name: target.name,
-        ifExists,
-        column: { name: column, type: this.dataType(true) },
-      };
-    }
-    if (this.consumeWord('MODIFY')) {
-      if (this.consumeWord('SETTING')) {
-        return {
-          kind: 'alterTableSettings', ...(target.database === undefined ? {} : { database: target.database }),
-          name: target.name, reset: false, settings: this.parseQuerySettings(),
-        };
-      }
-      if (this.consumeWord('TTL')) {
-        const ttlRules = this.parseTtlRules();
-        const settings = this.consumeWord('SETTINGS') ? this.parseQuerySettings() : undefined;
-        return {
-          kind: 'alterTableModifyTtl',
-          ...(target.database === undefined ? {} : { database: target.database }),
-          name: target.name,
-          ttlRules,
-          ...(settings === undefined ? {} : { settings }),
-        };
-      }
-      this.expectWord('COLUMN');
-      const ifExists = this.consumeIfExists();
-      return {
-        kind: 'alterTableModifyColumn',
-        ...(target.database === undefined ? {} : { database: target.database }),
-        name: target.name,
-        ifExists,
-        column: this.parseColumnDefinition(),
-      };
-    }
     const mutationStart = this.peek().position;
-    if (this.consumeWord('UPDATE')) return this.parseMutationUpdate(target, false, mutationStart);
-    if (this.consumeWord('DELETE')) return this.parseMutationDelete(target, false, mutationStart);
-    throw this.error('Expected ADD, DROP, RENAME, ALTER COLUMN, MODIFY COLUMN, UPDATE, DELETE, or DROP PARTITION after ALTER TABLE');
+    const isUpdate = this.consumeWord('UPDATE');
+    if (isUpdate || this.consumeWord('DELETE')) {
+      const statement = isUpdate ? this.parseMutationUpdate(target, false, mutationStart) : this.parseMutationDelete(target, false, mutationStart);
+      if (!this.matchSymbol(',') && !temporary) return statement;
+    }
+    this.position = start;
+    return parseAlterTable(this.cursor(), temporary);
   }
 
   private parseUpdate(): Statement {
@@ -1840,10 +892,13 @@ class Parser {
     target: { readonly database?: string; readonly name: string },
     requireSet: boolean,
     mutationStart?: number,
-  ): Statement {
+  ): Extract<Statement, { kind: 'mutateTable' }> {
     if (requireSet) this.expectWord('SET');
+    this.partitionEndsExpression = mutationStart !== undefined;
     const assignments: MutationAssignment[] = [this.parseMutationAssignment()];
     while (this.consumeSymbol(',')) assignments.push(this.parseMutationAssignment());
+    this.partitionEndsExpression = false;
+    const partition = mutationStart === undefined ? undefined : parseInPartition(this.cursor()).partition;
     this.expectWord('WHERE');
     const where = this.expression();
     const mutationEnd = this.peek().position;
@@ -1856,6 +911,7 @@ class Parser {
       ...(mutationStart === undefined ? {} : {
         alterCommand: `(${this.sourceSql.slice(mutationStart, mutationEnd).trim()})`,
       }),
+      ...(partition === undefined ? {} : { partition }),
       assignments,
       where,
       ...(settings === undefined ? {} : { settings }),
@@ -1877,7 +933,8 @@ class Parser {
     target: { readonly database?: string; readonly name: string },
     lightweight = false,
     mutationStart?: number,
-  ): Statement {
+  ): Extract<Statement, { kind: 'mutateTable' }> {
+    const partition = mutationStart === undefined ? undefined : parseInPartition(this.cursor()).partition;
     this.expectWord('WHERE');
     const where = this.expression();
     const mutationEnd = this.peek().position;
@@ -1890,6 +947,7 @@ class Parser {
       ...(mutationStart === undefined ? {} : {
         alterCommand: `(${this.sourceSql.slice(mutationStart, mutationEnd).trim()})`,
       }),
+      ...(partition === undefined ? {} : { partition }),
       ...(lightweight ? { lightweight: true } : {}),
       where,
       ...(settings === undefined ? {} : { settings }),
@@ -1897,7 +955,6 @@ class Parser {
   }
 
   private parseShow(): Statement {
-    if (this.consumeWord('DATABASES')) return { kind: 'showDatabases' };
     if (this.consumeWord('FUNCTIONS')) {
       const caseInsensitive = this.consumeWord('ILIKE');
       if (caseInsensitive || this.consumeWord('LIKE')) {
@@ -1905,34 +962,16 @@ class Parser {
       }
       return { kind: 'showFunctions' };
     }
-    if (this.consumeWord('DICTIONARIES')) {
-      const database = this.consumeWord('FROM') || this.consumeWord('IN') ? this.identifier() : undefined;
-      return { kind: 'showDictionaries', ...(database === undefined ? {} : { database }) };
-    }
-    if (this.consumeWord('CREATE')) {
-      const dictionary = this.consumeWord('DICTIONARY');
-      if (!dictionary) this.expectWord('TABLE');
-      const target = this.qualifiedName();
-      return {
-        kind: dictionary ? 'showCreateDictionary' : 'showCreateTable',
-        ...(target.database === undefined ? {} : { database: target.database }),
-        name: target.name,
-      };
-    }
-    if (this.consumeWord('GRANTS')) {
-      const name = this.consumeWord('FOR') ? this.identifier() : undefined;
-      return { kind: 'showGrants', ...(name === undefined ? {} : { name }) };
-    }
-    this.expectWord('TABLES');
-    let database: string | undefined;
-    if (this.consumeWord('FROM') || this.consumeWord('IN')) database = this.identifier();
-    return { kind: 'showTables', ...(database === undefined ? {} : { database }) };
+    const statement = parseShowStatement(this.cursor());
+    if (statement === undefined) throw this.error('Unknown SHOW statement');
+    return statement;
   }
 
   private parseDescribe(): Statement {
     this.consumeWord('TABLE');
+    if (this.matchWord('SELECT') || this.matchWord('WITH')) return { kind: 'describeTable', name: '', query: this.parseSelectQuery() };
     const target = this.tableSource();
-    if (target.subquery !== undefined) throw this.error('DESCRIBE requires a table or table function');
+    if (target.subquery !== undefined) return { kind: 'describeTable', name: '', query: target.subquery };
     return {
       kind: 'describeTable',
       ...(target.database === undefined ? {} : { database: target.database }),
@@ -1941,41 +980,28 @@ class Parser {
     };
   }
 
-  private parseOptimize(): Statement {
-    this.expectWord('TABLE');
-    const target = this.qualifiedName();
-    const final = this.consumeWord('FINAL');
-    return {
-      kind: 'optimizeTable',
-      ...(target.database === undefined ? {} : { database: target.database }),
-      name: target.name,
-      ...(final ? { final: true } : {}),
-    };
-  }
-
   private parseInsert(): Statement {
     this.expectWord('INTO');
     let target: { readonly database?: string; readonly name: string; readonly tableFunction?: InsertTableFunction };
+    // TABLE is optional here, and a table can have that name too.
+    const next = this.tokens[this.position + 1];
+    if (next?.kind === 'quotedIdentifier' || next?.kind === 'word' && !/^(?:VALUES|SELECT|WITH|FORMAT|SETTINGS|RETURNING)$/i.test(next.text)) {
+      this.consumeWord('TABLE');
+    }
     if (this.consumeWord('FUNCTION')) {
       const functionName = this.identifier();
       this.expectSymbol('(');
       const tableFunction = this.parseTableFunction(functionName);
-      if (!('kind' in tableFunction) || tableFunction.kind === 'format' || tableFunction.kind === 'input' ||
-          tableFunction.kind === 'merge' || tableFunction.kind === 'generateRandom') {
-        throw this.error('This table function does not support INSERT');
+      if (!isInsertTableFunction(tableFunction)) {
+        throw new ClickHouseError('NOT_IMPLEMENTED', `Method write is not supported by table function ${functionName}`);
       }
-      target = tableFunction.kind === 'file' ? { name: 'file', tableFunction } : {
+      target = tableFunction.kind === 'file' || tableFunction.kind === 'null' ? { name: tableFunction.kind, tableFunction } : {
         database: tableFunction.database, name: tableFunction.table, tableFunction,
       };
     } else {
       target = this.qualifiedName();
     }
-    let columns: string[] | undefined;
-    if (this.consumeSymbol('(')) {
-      columns = [this.identifier()];
-      while (this.consumeSymbol(',')) columns.push(this.identifier());
-      this.expectSymbol(')');
-    }
+    const columns = this.consumeSymbol('(') ? parseInsertColumns(this.cursor()) : undefined;
 
     let returning: SelectStatement | undefined;
     if (this.consumeWord('RETURNING')) {
@@ -1992,12 +1018,20 @@ class Parser {
       this.expectSymbol(')');
     }
 
+    // clickhouse-client reads the file itself, and sends its rows.
+    const infile = this.consumeWord('FROM');
+    if (infile) {
+      this.expectWord('INFILE');
+      this.stringLiteral();
+      if (this.consumeWord('COMPRESSION')) this.stringLiteral();
+    }
     const settings = this.consumeWord('SETTINGS') ? this.parseQuerySettings() : undefined;
 
-    if (this.consumeWord('FORMAT')) {
-      const format = this.identifier();
+    if (infile && this.isEof() || this.consumeWord('FORMAT')) {
+      const format = infile && this.isEof() ? 'Native' : this.identifier();
       return {
         kind: 'insert',
+        ...(infile ? { infile } : {}),
         ...(target.database === undefined ? {} : { database: target.database }),
         name: target.name,
         ...(target.tableFunction === undefined ? {} : { tableFunction: target.tableFunction }),
@@ -2037,6 +1071,7 @@ class Parser {
     }
 
     this.expectWord('VALUES');
+    const valuesStart = this.tokens[this.position]?.position ?? this.sourceSql.length;
     const values: InsertValue[][] = [];
     while (this.consumeSymbol('(')) {
       const row: InsertValue[] = [];
@@ -2046,9 +1081,9 @@ class Parser {
         this.expectSymbol(')');
       }
       values.push(row);
-      if (!this.consumeSymbol(',')) break;
+      this.consumeSymbol(',');
     }
-    if (values.length === 0) throw this.error('INSERT VALUES requires at least one row');
+    const valuesText = this.sourceSql.slice(valuesStart, this.tokens[this.position]?.position);
     let trailingSettings: readonly QuerySetting[] | undefined;
     if (this.consumeWord('SETTINGS')) {
       if (settings !== undefined) throw this.error('SETTINGS can only be specified once');
@@ -2061,6 +1096,7 @@ class Parser {
       ...(target.tableFunction === undefined ? {} : { tableFunction: target.tableFunction }),
       ...(columns === undefined ? {} : { columns }),
       values,
+      valuesText,
       ...((settings ?? trailingSettings) === undefined ? {} : { settings: settings ?? trailingSettings! }),
       ...(returning === undefined ? {} : { returning }),
     };
@@ -2090,48 +1126,126 @@ class Parser {
     };
   }
 
+  /** Parses the transformers that follow `*` or COLUMNS(...): EXCEPT, REPLACE, APPLY and LIKE. */
+  private columnModifiers(): SelectModifier[] {
+    const modifiers: SelectModifier[] = [];
+    while (true) {
+      const next = this.tokens[this.position + 1];
+      const like = this.wordAt(this.matchWord('NOT') ? 1 : 0);
+      if (like === 'LIKE' || like === 'ILIKE') {
+        const negated = this.consumeWord('NOT');
+        this.position += 1;
+        modifiers.push({ kind: 'like', pattern: this.stringLiteral(), caseInsensitive: like === 'ILIKE', negated });
+      } else if (this.matchWord('EXCEPT') && next !== undefined && !(next.kind === 'word' &&
+          ['SELECT', 'ALL', 'DISTINCT', 'WITH'].includes(next.text.toUpperCase())) &&
+          !(next.text === '(' && ['SELECT', 'WITH'].includes(this.wordAt(2) ?? ''))) {
+        this.position += 1;
+        const strict = this.consumeWord('STRICT') ? { strict: true as const } : {};
+        const parenthesized = this.consumeSymbol('(');
+        if (this.peek().kind === 'string') {
+          modifiers.push({ kind: 'except', columns: [], pattern: this.stringLiteral() });
+        } else {
+          const columns = [this.identifier()];
+          while (parenthesized && this.consumeSymbol(',')) columns.push(this.identifier());
+          modifiers.push({ kind: 'except', columns, ...strict });
+        }
+        if (parenthesized) this.expectSymbol(')');
+      } else if (this.consumeWord('REPLACE')) {
+        this.consumeWord('STRICT');
+        const parenthesized = this.consumeSymbol('(');
+        const replacements = [];
+        do {
+          const expression = this.expression();
+          this.expectWord('AS');
+          replacements.push({ column: this.identifier(), expression });
+        } while (parenthesized && this.consumeSymbol(','));
+        if (parenthesized) this.expectSymbol(')');
+        modifiers.push({ kind: 'replace', replacements });
+      } else if (this.consumeWord('APPLY')) {
+        const parenthesized = this.consumeSymbol('(');
+        const lambda = parenthesized ? this.parseNamedLambda() : undefined;
+        if (lambda?.kind === 'lambda') {
+          if (lambda.parameters.length !== 1) throw this.error('APPLY expects a lambda with one parameter');
+          modifiers.push({ kind: 'apply', functionName: '', lambda });
+        } else {
+          const originalName = this.identifier();
+          const parameters: Expression[] = [];
+          if (this.consumeSymbol('(') && !this.consumeSymbol(')')) {
+            do parameters.push(this.expression());
+            while (this.consumeSymbol(','));
+            this.expectSymbol(')');
+          }
+          const functionName = normalizeAggregateFunctionAlias(functionAliasTarget(originalName) ?? originalName);
+          modifiers.push({ kind: 'apply', functionName, ...(originalName === functionName ? {} : { originalName }),
+            ...(parameters.length === 0 ? {} : { parameters }) });
+        }
+        if (parenthesized) this.expectSymbol(')');
+      } else return modifiers;
+    }
+  }
+
+  /** Reads SELECT, or the FROM clause of a query that starts with it. */
+  private consumeSelect(): boolean {
+    if (this.consumeWord('SELECT')) return true;
+    if (!this.matchWord('FROM')) return false;
+    const start = this.position;
+    let depth = 0;
+    for (let index = start + 1; index < this.tokens.length; index += 1) {
+      const token = this.tokens[index]!;
+      if (token.kind === 'symbol') {
+        if (token.text === '(' || token.text === '[' || token.text === '{') depth += 1;
+        else if (token.text === ')' || token.text === ']' || token.text === '}') depth -= 1;
+      }
+      if (depth < 0) break;
+      if (depth === 0 && token.kind === 'word' && token.text.toUpperCase() === 'SELECT') {
+        this.leadingFrom = { start, end: index };
+        this.position = index + 1;
+        return true;
+      }
+    }
+    return false;
+  }
+
   private parseSelectCore(): SelectStatement {
+    const leadingFrom = this.leadingFrom;
+    this.leadingFrom = undefined;
     const inlineAliases: WithExpressionDefinition[] = [];
     let groupedAliasOverridden = false;
     this.inlineAliasScopes.push(inlineAliases);
-    const distinct = this.consumeWord('DISTINCT');
+    let distinct = false;
+    let distinctOn: Expression[] | undefined;
+    if (!this.consumeWord('ALL') && this.consumeWord('DISTINCT')) {
+      if (this.matchWord('ON') && this.tokens[this.position + 1]?.text === '(') {
+        this.position += 2;
+        distinctOn = [this.expression()];
+        while (this.consumeSymbol(',')) distinctOn.push(this.expression());
+        this.expectSymbol(')');
+      } else {
+        distinct = true;
+        this.consumeWord('ALL');
+      }
+    }
+    let top: number | undefined;
+    let topWithTies = false;
+    if (this.matchWord('TOP') && (this.tokens[this.position + 1]?.kind === 'number' || this.tokens[this.position + 1]?.text === '(' &&
+        this.tokens[this.position + 2]?.kind === 'number' && this.tokens[this.position + 3]?.text === ')')) {
+      this.position += 1;
+      const parenthesized = this.consumeSymbol('(');
+      top = this.numberLiteral();
+      if (parenthesized) this.expectSymbol(')');
+      if (this.consumeWord('WITH')) {
+        this.expectWord('TIES');
+        topWithTies = true;
+      }
+    }
     const items: SelectItem[] = [];
     do {
+      // One comma may follow the last column.
+      if (items.length > 0 && this.matchWord('FROM') && (this.tokens[this.position + 1]?.kind === 'quotedIdentifier' ||
+          this.wordAt(1) !== undefined || this.tokens[this.position + 1]?.text === '(' && this.wordAt(2) === 'SELECT')) break;
       let expression = this.expression();
-      const modifiers: SelectModifier[] = [];
-      if (expression.kind === 'star' || (expression.kind === 'function' && expression.name === 'columns')) {
-        let foundModifier = true;
-        while (foundModifier) {
-          foundModifier = false;
-          if (this.consumeWordBeforeOpenParenthesis('EXCEPT')) {
-            this.expectSymbol('(');
-            const columns = [this.identifier()];
-            while (this.consumeSymbol(',')) columns.push(this.identifier());
-            this.expectSymbol(')');
-            modifiers.push({ kind: 'except', columns });
-            foundModifier = true;
-          } else if (this.consumeWordBeforeOpenParenthesis('REPLACE')) {
-            this.expectSymbol('(');
-            const replacements = [];
-            do {
-              const replacementExpression = this.expression();
-              this.expectWord('AS');
-              const column = this.identifier();
-              replacements.push({ column, expression: replacementExpression });
-            } while (this.consumeSymbol(','));
-            this.expectSymbol(')');
-            modifiers.push({ kind: 'replace', replacements });
-            foundModifier = true;
-          } else if (this.consumeWordBeforeOpenParenthesis('APPLY')) {
-            this.expectSymbol('(');
-            const originalName = this.identifier();
-            const functionName = originalName.toLowerCase();
-            this.expectSymbol(')');
-            modifiers.push({ kind: 'apply', functionName, ...(originalName === functionName ? {} : { originalName }) });
-            foundModifier = true;
-          }
-        }
-      }
+      const modifiers = expression.kind === 'star' || expression.kind === 'function' && expression.name === 'columns'
+        ? this.columnModifiers() : [];
       const next = this.peek();
       const implicitAlias = expression.kind !== 'star' && (next.kind === 'quotedIdentifier' ||
         next.kind === 'word' && !SELECT_ALIAS_KEYWORDS.has(next.text.toUpperCase()));
@@ -2143,9 +1257,12 @@ class Parser {
         if (index >= 0) inlineAliases.splice(index, 1);
         expression = groupedAlias.expression;
       }
+      const named = expression;
       items.push({
         expression,
         ...(alias === undefined ? {} : { alias }),
+        ...(alias === undefined && expression.kind !== 'star' && expression.kind !== 'identifier'
+          ? { columnName: (identifier?: (name: string) => string) => expressionColumnName(named, identifier) } : {}),
         ...(modifiers.length === 0 ? {} : { modifiers }),
       });
     } while (this.consumeSymbol(','));
@@ -2174,22 +1291,26 @@ class Parser {
     let interpolate: InterpolateClause | undefined;
     let limit: number | undefined;
     let offset: number | undefined;
+    let limitExpression: Expression | undefined;
+    let offsetExpression: Expression | undefined;
     let limitWithTies = false;
     let limitBy: LimitByClause | undefined;
     let settings: QuerySetting[] | undefined;
     let format: string | undefined;
 
+    const afterItems = this.position;
+    if (leadingFrom !== undefined) this.position = leadingFrom.start;
     if (this.consumeWord('FROM')) {
       const target = this.tableSource();
       database = target.database;
       table = target.name;
       final = this.consumeWord('FINAL');
       if (final && (target.tableFunction !== undefined || target.subquery !== undefined)) {
-        throw this.error('FINAL is not supported for table functions or subqueries');
+        throw finalError(target);
       }
       sample = this.parseSampleClause();
       if (sample !== undefined && (target.tableFunction !== undefined || target.subquery !== undefined)) {
-        throw this.error('SAMPLE requires a MergeTree table');
+        throw new ClickHouseError('SAMPLING_NOT_SUPPORTED', "Table functions and subqueries don't support sampling");
       }
       const tableAlias = this.optionalTableAlias(true);
       alias = tableAlias.name;
@@ -2198,7 +1319,7 @@ class Parser {
       if (!final) final = this.consumeWord('FINAL');
       if (sample === undefined) sample = this.parseSampleClause();
       if (final && (target.tableFunction !== undefined || target.subquery !== undefined)) {
-        throw this.error('FINAL is not supported for table functions or subqueries');
+        throw finalError(target);
       }
       tableFunction = target.tableFunction;
       subquery = target.subquery;
@@ -2283,18 +1404,18 @@ class Parser {
         const joinedTable = this.tableSource();
         let joinedFinal = this.consumeWord('FINAL');
         if (joinedFinal && (joinedTable.tableFunction !== undefined || joinedTable.subquery !== undefined)) {
-          throw this.error('FINAL is not supported for table functions or subqueries');
+          throw finalError(joinedTable);
         }
         let joinedSample = this.parseSampleClause();
         if (joinedSample !== undefined && (joinedTable.tableFunction !== undefined || joinedTable.subquery !== undefined)) {
-          throw this.error('SAMPLE requires a MergeTree table');
+          throw new ClickHouseError('SAMPLING_NOT_SUPPORTED', "Table functions and subqueries don't support sampling");
         }
         const joinedTableAlias = this.optionalTableAlias(true);
         const joinedAlias = joinedTableAlias.name;
         if (!joinedFinal) joinedFinal = this.consumeWord('FINAL');
         if (joinedSample === undefined) joinedSample = this.parseSampleClause();
         if (joinedFinal && (joinedTable.tableFunction !== undefined || joinedTable.subquery !== undefined)) {
-          throw this.error('FINAL is not supported for table functions or subqueries');
+          throw finalError(joinedTable);
         }
         let on: Expression | undefined;
         let using: string[] | undefined;
@@ -2331,6 +1452,11 @@ class Parser {
           ...(using === undefined ? {} : { using }),
         });
       }
+    }
+
+    if (leadingFrom !== undefined) {
+      if (this.position !== leadingFrom.end) throw this.error('Unexpected token');
+      this.position = afterItems;
     }
 
     let advanced = true;
@@ -2434,21 +1560,16 @@ class Parser {
         }
         advanced = true;
       } else if (this.consumeWord('LIMIT')) {
-        const first = this.numberLiteral();
-        let parsedOffset = 0;
-        let parsedLimit = first;
+        let limitValue = this.expression();
+        let offsetValue: Expression | undefined;
         if (this.consumeSymbol(',')) {
-          parsedOffset = first;
-          parsedLimit = this.numberLiteral();
+          offsetValue = limitValue;
+          limitValue = this.expression();
         } else if (this.consumeWord('OFFSET')) {
-          parsedOffset = this.numberLiteral();
+          offsetValue = this.expression();
         }
-        if (
-          !Number.isSafeInteger(parsedLimit) || parsedLimit < 0 ||
-          !Number.isSafeInteger(parsedOffset) || parsedOffset < 0
-        ) {
-          throw this.error('LIMIT must be a non-negative integer');
-        }
+        const parsedLimit = rowCount(limitValue);
+        const parsedOffset = offsetValue === undefined ? 0 : rowCount(offsetValue);
         const withTies = this.consumeWord('WITH');
         if (withTies) this.expectWord('TIES');
         if (this.consumeWord('BY')) {
@@ -2456,12 +1577,35 @@ class Parser {
           const all = this.consumeWord('ALL');
           const expressions = all ? [] : [this.expression()];
           if (!all) while (this.consumeSymbol(',')) expressions.push(this.expression());
-          limitBy = { limit: parsedLimit, offset: parsedOffset, expressions, ...(all ? { all: true } : {}) };
+          limitBy = { limit: parsedLimit ?? 0, offset: parsedOffset ?? 0, expressions, ...(all ? { all: true } : {}),
+            ...(parsedLimit === undefined ? { limitExpression: limitValue } : {}),
+            ...(parsedOffset === undefined && offsetValue !== undefined ? { offsetExpression: offsetValue } : {}) };
         } else {
+          if (limit !== undefined || limitExpression !== undefined) throw this.error('LIMIT can only be specified once');
           limit = parsedLimit;
+          limitExpression = parsedLimit === undefined ? limitValue : undefined;
           offset = parsedOffset === 0 ? undefined : parsedOffset;
+          offsetExpression = parsedOffset === undefined ? offsetValue : undefined;
           limitWithTies = withTies;
         }
+        advanced = true;
+      } else if (this.consumeWord('OFFSET')) {
+        const value = this.expression();
+        offset = rowCount(value);
+        offsetExpression = offset === undefined ? value : undefined;
+        if (!this.consumeWord('ROWS')) this.consumeWord('ROW');
+        advanced = true;
+      } else if (this.matchWord('FETCH') && ['FIRST', 'NEXT'].includes(this.wordAt(1) ?? '')) {
+        if (limit !== undefined || limitExpression !== undefined) throw this.error('FETCH and LIMIT cannot be used together');
+        this.position += 2;
+        const value = this.expression();
+        limit = rowCount(value);
+        limitExpression = limit === undefined ? value : undefined;
+        if (!this.consumeWord('ROWS')) this.expectWord('ROW');
+        if (this.consumeWord('WITH')) {
+          this.expectWord('TIES');
+          limitWithTies = true;
+        } else this.expectWord('ONLY');
         advanced = true;
       } else if (this.consumeWord('SETTINGS')) {
         if (settings !== undefined) throw this.error('SETTINGS can only be specified once');
@@ -2482,10 +1626,15 @@ class Parser {
       }
     }
 
-    if (prewhere !== undefined && table === undefined && tableFunction === undefined && subquery === undefined) {
-      throw this.error('PREWHERE requires a table in FROM');
+    if (distinctOn !== undefined) {
+      if (limitBy !== undefined) throw this.error('DISTINCT ON and LIMIT BY cannot be used together');
+      limitBy = { limit: 1, offset: 0, expressions: distinctOn };
     }
-
+    if (top !== undefined) {
+      if (limit !== undefined) throw this.error('TOP and LIMIT cannot be used together');
+      limit = top;
+      limitWithTies = topWithTies;
+    }
     this.inlineAliasScopes.pop();
     return {
       kind: 'select',
@@ -2516,6 +1665,8 @@ class Parser {
       ...(interpolate === undefined ? {} : { interpolate }),
       ...(limit === undefined ? {} : { limit }),
       ...(offset === undefined ? {} : { offset }),
+      ...(limitExpression === undefined ? {} : { limitExpression }),
+      ...(offsetExpression === undefined ? {} : { offsetExpression }),
       ...(limitWithTies ? { limitWithTies: true } : {}),
       ...(limitBy === undefined ? {} : { limitBy }),
       ...(settings === undefined ? {} : { settings }),
@@ -2543,7 +1694,7 @@ class Parser {
         continue;
       }
       let branch: SelectStatement;
-      if (this.consumeWord('SELECT')) branch = this.parseSelectCore();
+      if (this.consumeSelect()) branch = this.parseSelectCore();
       else if (this.consumeWord('WITH')) branch = this.parseWithSelect(false);
       else throw this.error('Expected SELECT, WITH, or a parenthesized query');
       if (branch.format !== undefined) format = branch.format;
@@ -2610,6 +1761,7 @@ class Parser {
     if (tableScope !== undefined) this.tableScopes.push(tableScope);
     const ctes: CommonTableExpression[] = [];
     const withExpressions: WithExpressionDefinition[] = [];
+    const lambdaNames: string[] = [];
     do {
       if (this.isWithCteDefinition()) {
         const name = this.identifier();
@@ -2626,9 +1778,10 @@ class Parser {
         this.expectWord('AS');
         const name = this.identifier();
         withExpressions.push({ name, expression });
+        if (expression.kind === 'lambda') lambdaNames.push(name);
       }
     } while (this.consumeSymbol(','));
-    this.expectWord('SELECT');
+    if (!this.consumeSelect()) this.expectWord('SELECT');
     this.inlineAliasScopes.pop();
     const query = includeSetOperations ? this.parseSelect() : this.parseSelectCore();
     const result: SelectStatement = {
@@ -2638,6 +1791,7 @@ class Parser {
       ...(withExpressions.length === 0 ? {} : { withExpressions }),
     };
     if (tableScope !== undefined) this.tableScopes.pop();
+    for (const name of lambdaNames) this.misspelledFunctions.delete(name);
     return result;
   }
 
@@ -2652,17 +1806,10 @@ class Parser {
       openParenthesis?.kind === 'symbol' && openParenthesis.text === '(';
   }
 
-  private consumeWordBeforeOpenParenthesis(word: string): boolean {
-    const next = this.tokens[this.position + 1];
-    if (!this.matchWord(word) || next?.kind !== 'symbol' || next.text !== '(') return false;
-    this.position += 1;
-    return true;
-  }
-
   private parseSelectQuery(): SelectStatement {
     if (this.consumeSymbol('(')) return this.parseGroupedSelect();
     if (this.consumeWord('WITH')) return this.parseWithSelect();
-    this.expectWord('SELECT');
+    if (!this.consumeSelect()) this.expectWord('SELECT');
     return this.parseSelect();
   }
 
@@ -2723,7 +1870,7 @@ class Parser {
         while (this.consumeSymbol(',')) arguments_.push(this.expression());
         this.expectSymbol(')');
       }
-      if (arguments_.length === 0) throw this.error('VALUES requires at least one argument');
+      if (arguments_.length === 0) throw new ClickHouseError('TOO_FEW_ARGUMENTS_FOR_FUNCTION', "Table function 'values' requires at least 1 argument");
       const firstArgument = arguments_[0]!;
       return { name: 'values', subquery: {
         kind: 'select', items: [{ expression: { kind: 'star' } }], joins: [], groupBy: [], orderBy: [],
@@ -2735,11 +1882,32 @@ class Parser {
       } };
     }
     if (this.consumeSymbol('(')) {
-      return { name: first.toLowerCase(), tableFunction: this.parseTableFunction(first) };
+      const name = first.toLowerCase();
+      if (name === 'view' || name === 'viewifpermitted') return this.viewTableFunction(first);
+      if (name === 'dictionary') {
+        const [table = '', database] = this.engineStringOrIdentifier().split('.').reverse();
+        this.expectSymbol(')');
+        return { ...(database === undefined ? {} : { database }), name: table };
+      }
+      return { name, tableFunction: this.parseTableFunction(first) };
     }
-    if (this.consumeSymbol('.')) return { database: first, name: this.identifier() };
+    if (this.consumeSymbol('.')) {
+      const name = this.identifier();
+      if (!this.consumeSymbol('(')) return { database: first, name };
+      return { name, tableFunction: this.parseViewFunction(name, first) };
+    }
     if (this.captureTables) this.tableReferences.push({ position: sourcePosition, name: first, scopes: [...this.tableScopes] });
     return { name: first };
+  }
+
+  /** Reads `parameter = value, ...)` after the name of a view and the opening parenthesis. */
+  private parseViewFunction(name: string, database?: string): SelectTableFunction {
+    const args: Expression[] = [];
+    if (!this.consumeSymbol(')')) {
+      do args.push(this.expression()); while (this.consumeSymbol(','));
+      this.expectSymbol(')');
+    }
+    return { kind: 'view', name, parameters: viewArguments(args), ...(database === undefined ? {} : { database }) };
   }
 
   private parseTableFunction(name: string): SelectTableFunction {
@@ -2807,17 +1975,24 @@ class Parser {
         ...(compression === undefined ? {} : { compression }),
       };
     }
-    if (normalizedName === 'cluster') {
+    if (normalizedName === 'null') {
+      const structure = this.expression();
+      this.expectSymbol(')');
+      if (structure.kind !== 'literal' || typeof structure.value !== 'string') {
+        throw new ClickHouseError('BAD_ARGUMENTS', "Argument 'structure' must be a literal with type String");
+      }
+      return { kind: 'null', structure: structure.value };
+    }
+    if (normalizedName === 'primes') return { kind: 'primes', arguments: this.tableFunctionArguments() };
+    if (normalizedName === 'cluster' || normalizedName === 'clusterallreplicas') {
       const clusterName = this.engineStringOrIdentifier();
-      this.expectSymbol(',');
-      const database = this.engineStringOrIdentifier();
-      this.expectSymbol(',');
-      const table = this.engineStringOrIdentifier();
+      const { database, table } = this.remoteTableName();
       const shardingKey = this.consumeSymbol(',') ? this.expression() : undefined;
       this.expectSymbol(')');
       return {
         kind: 'cluster',
         clusterName,
+        ...(normalizedName === 'cluster' ? {} : { allReplicas: true }),
         database,
         table,
         ...(shardingKey === undefined ? {} : { shardingKey }),
@@ -2825,21 +2000,20 @@ class Parser {
     }
     if (normalizedName === 'remote' || normalizedName === 'remotesecure') {
       const address = this.engineStringOrIdentifier();
-      this.expectSymbol(',');
-      const database = this.engineStringOrIdentifier();
-      this.expectSymbol(',');
-      const table = this.engineStringOrIdentifier();
-      if (!this.consumeSymbol(',')) throw this.error(`${name} requires an explicit remote user`);
-      const user = this.engineStringOrIdentifier();
-      if (user.length === 0) throw this.error(`${name} requires a nonempty remote user`);
+      const { database, table } = this.remoteTableName();
+      let user = 'default';
       let password = '';
       let shardingKey: Expression | undefined;
       if (this.consumeSymbol(',')) {
-        if (this.peek().kind === 'string') {
-          password = this.stringLiteral();
-          if (this.consumeSymbol(',')) shardingKey = this.expression();
-        } else {
-          shardingKey = this.expression();
+        user = this.engineStringOrIdentifier();
+        if (user.length === 0) throw this.error(`${name} requires a nonempty remote user`);
+        if (this.consumeSymbol(',')) {
+          if (this.peek().kind === 'string') {
+            password = this.stringLiteral();
+            if (this.consumeSymbol(',')) shardingKey = this.expression();
+          } else {
+            shardingKey = this.expression();
+          }
         }
       }
       this.expectSymbol(')');
@@ -2857,14 +2031,12 @@ class Parser {
     if (normalizedName !== 'numbers' && normalizedName !== 'numbers_mt' &&
         normalizedName !== 'zeros' && normalizedName !== 'zeros_mt' &&
         normalizedName !== 'generate_series' && normalizedName !== 'generateseries') {
-      throw this.error(`Unsupported table function ${name}`);
+      if (isMissingTableFunction(name) || isMissingTableFunction(normalizedName)) {
+        throw new ClickHouseError('NOT_IMPLEMENTED', `Table function ${name} is not implemented`);
+      }
+      return this.parseViewFunction(name);
     }
-    const arguments_: Expression[] = [];
-    if (!this.consumeSymbol(')')) {
-      arguments_.push(this.expression());
-      while (this.consumeSymbol(',')) arguments_.push(this.expression());
-      this.expectSymbol(')');
-    }
+    const arguments_ = this.tableFunctionArguments();
     const isZeros = normalizedName === 'zeros' || normalizedName === 'zeros_mt';
     const isSeries = normalizedName === 'generate_series' || normalizedName === 'generateseries';
     if (isZeros && arguments_.length > 1) throw this.error(`${name} accepts at most one argument`);
@@ -2877,6 +2049,40 @@ class Parser {
         ? normalizedName : undefined;
     const source: Pick<NumbersTableFunction, 'sourceName'> = sourceName === undefined ? {} : { sourceName };
     return { ...source, arguments: arguments_, start: 0n, step: 1n };
+  }
+
+  private tableFunctionArguments(): Expression[] {
+    const arguments_: Expression[] = [];
+    if (this.consumeSymbol(')')) return arguments_;
+    do arguments_.push(this.expression()); while (this.consumeSymbol(','));
+    this.expectSymbol(')');
+    return arguments_;
+  }
+
+  /** Reads `, database, table` or `, database.table`, in quotes or not. Without a name it means system.one. */
+  private remoteTableName(): { readonly database: string; readonly table: string } {
+    if (!this.consumeSymbol(',')) return { database: 'system', table: 'one' };
+    const quoted = this.peek().kind === 'string';
+    const first = this.engineStringOrIdentifier();
+    if (this.consumeSymbol('.')) return { database: first, table: this.identifier() };
+    const dot = quoted ? first.indexOf('.') : -1;
+    if (dot >= 0) return { database: first.slice(0, dot), table: first.slice(dot + 1) };
+    this.expectSymbol(',');
+    return { database: first, table: this.engineStringOrIdentifier() };
+  }
+
+  /** Reads the arguments of view() and viewIfPermitted(). */
+  private viewTableFunction(name: string): { readonly name: string; readonly subquery: SelectStatement } {
+    const subquery = this.parseSelectQuery();
+    if (name.toLowerCase() === 'viewifpermitted') {
+      // A user without the needed privileges gets an error, where ClickHouse would read the second table.
+      this.expectWord('ELSE');
+      const fallback = this.identifier();
+      this.expectSymbol('(');
+      this.parseTableFunction(fallback);
+    }
+    this.expectSymbol(')');
+    return { name: 'view', subquery };
   }
 
   private optionalTableAlias(allowColumnAliases = false): {
@@ -2893,8 +2099,9 @@ class Parser {
         'WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'FORMAT', 'UNION', 'JOIN', 'INNER', 'LEFT', 'RIGHT',
         'FULL', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'ANY', 'ALL', 'ASOF', 'NATURAL', 'ON', 'USING', 'ARRAY', 'PREWHERE',
         'SAMPLE', 'FINAL', 'SETTINGS', 'INTERSECT', 'EXCEPT', 'WINDOW', 'QUALIFY', 'INTERPOLATE', 'GLOBAL',
+        'OFFSET', 'FETCH', 'SELECT', 'INTO',
       ]);
-      if (reserved.has(token.text.toUpperCase())) return {};
+      if (token.kind === 'word' && reserved.has(token.text.toUpperCase())) return {};
       name = this.identifier();
     }
     if (!allowColumnAliases || !this.consumeSymbol('(')) return { name };
@@ -2931,171 +2138,262 @@ class Parser {
       this.tokens[this.position + offset + 1]?.text.toUpperCase() === 'JOIN';
   }
 
+  /**
+   * Parses operators with the priorities of ClickHouse: a higher number binds tighter.
+   * Every binary operator groups from the left.
+   */
   private expression(minimumPrecedence = 0): Expression {
     const first = this.peek();
-    const start = first.position;
     let left = this.postfix(this.primary(), first);
     while (true) {
-      if (this.matchWord('IS')) {
-        const precedence = 3;
-        if (precedence < minimumPrecedence) break;
-        this.consumeWord('IS');
-        const negated = this.consumeWord('NOT');
-        if (this.consumeWord('DISTINCT')) {
-          this.expectWord('FROM');
-          const right = this.expression(precedence + 1);
-          left = { kind: 'function', name: negated ? 'isnotdistinctfrom' : 'isdistinctfrom',
-            originalName: negated ? 'isNotDistinctFrom' : 'isDistinctFrom', arguments: [left, right] };
-        } else if (this.consumeWord('UNKNOWN')) {
-          left = { kind: 'unary', operator: negated ? 'IS NOT NULL' : 'IS NULL', operand: left };
-        } else if (this.matchWord('TRUE') || this.matchWord('FALSE')) {
-          const value = this.consumeWord('TRUE');
-          if (!value) this.expectWord('FALSE');
-          left = { kind: 'function', name: negated ? 'isdistinctfrom' : 'isnotdistinctfrom',
-            originalName: negated ? 'isDistinctFrom' : 'isNotDistinctFrom',
-            arguments: [left, { kind: 'literal', value }] };
-        } else {
-          this.expectWord('NULL');
-          left = { kind: 'unary', operator: negated ? 'IS NOT NULL' : 'IS NULL', operand: left };
-        }
-        continue;
-      }
-      const notBetween = this.matchWord('NOT') &&
-        this.tokens[this.position + 1]?.kind === 'word' &&
-        this.tokens[this.position + 1]?.text.toUpperCase() === 'BETWEEN';
-      if (this.matchWord('BETWEEN') || notBetween) {
-        const precedence = 3;
-        if (precedence < minimumPrecedence) break;
-        this.position += notBetween ? 2 : 1;
-        const lower = this.expression(precedence + 1);
-        this.expectWord('AND');
-        const upper = this.expression(precedence + 1);
-        left = {
-          kind: 'binary',
-          operator: notBetween ? 'NOT BETWEEN' : 'BETWEEN',
-          left,
-          right: { kind: 'tuple', elements: [lower, upper] },
-        };
-        continue;
-      }
-      const notLike = this.matchWord('NOT') &&
-        this.tokens[this.position + 1]?.kind === 'word' &&
-        ['LIKE', 'ILIKE'].includes(this.tokens[this.position + 1]?.text.toUpperCase() ?? '');
-      const matchOperator = notLike
-        ? this.tokens[this.position + 1]?.text.toUpperCase()
-        : this.matchWord('LIKE') || this.matchWord('ILIKE')
-          ? this.peek().text.toUpperCase()
-          : undefined;
-      if (matchOperator !== undefined) {
-        const precedence = 3;
-        if (precedence < minimumPrecedence) break;
-        this.position += notLike ? 2 : 1;
-        const pattern = this.expression(precedence + 1);
-        const escape = this.consumeWord('ESCAPE') ? this.expression(precedence + 1) : undefined;
-        left = {
-          kind: 'binary',
-          operator: `${notLike ? 'NOT ' : ''}${matchOperator}`,
-          left,
-          right: escape === undefined
-            ? pattern
-            : { kind: 'tuple', elements: [pattern, escape] },
-        };
-        continue;
-      }
-      const notIn = this.matchWord('NOT') &&
-        this.tokens[this.position + 1]?.kind === 'word' &&
-        this.tokens[this.position + 1]?.text.toUpperCase() === 'IN';
-      const nextWord = (offset: number) => this.tokens[this.position + offset]?.kind === 'word'
-        ? this.tokens[this.position + offset]?.text.toUpperCase() : undefined;
-      const globalIn = this.matchWord('GLOBAL') &&
-        (nextWord(1) === 'IN' || nextWord(1) === 'NOT' && nextWord(2) === 'IN');
-      const globalNotIn = globalIn && nextWord(1) === 'NOT';
-      if (this.matchWord('IN') || notIn || globalIn) {
-        const precedence = 3;
-        if (precedence < minimumPrecedence) break;
-        this.position += globalIn ? globalNotIn ? 3 : 2 : notIn ? 2 : 1;
-        const negated = notIn || globalNotIn;
-        const global = globalIn ? { global: true as const } : {};
-        if (this.matchSymbol('(') && this.tokens[this.position + 1]?.text === ')') {
-          this.position += 2;
-          left = { kind: 'membership', operand: left, values: [], negated, ...global };
-          continue;
-        }
-        const rightStart = this.position;
-        const right = this.expression(precedence + 1);
-        left = right.kind === 'scalarSubquery'
-          ? { kind: 'membership', operand: left, values: [], subquery: right.query, subquerySql: right.displayName, negated, ...global }
-          : {
-              kind: 'membership', operand: left,
-              values: right.kind === 'tuple' && this.parenthesizedListHasComma(rightStart) ? right.elements : [right],
-              negated, ...global,
-            };
-        continue;
-      }
-      const operator = this.peekOperator();
-      if (operator === undefined) break;
-      if (operator === '->') {
-        if (minimumPrecedence > 0) break;
-        const parameters = lambdaParameters(left);
-        if (parameters === undefined) throw this.error('Lambda parameters must be identifiers');
-        this.consumeOperator('->');
-        if (new Set(parameters).size !== parameters.length) {
-          throw this.error('Lambda parameter names must be unique');
-        }
-        return { kind: 'lambda', parameters, body: this.expression() };
-      }
-      const precedence = operatorPrecedence(operator);
-      if (precedence < minimumPrecedence) break;
-      const operatorToken = this.peek();
-      this.position += 1;
-      const right = this.expression(precedence + 1);
-      if (operator === '/' && this.divisionRewrites !== undefined) {
-        this.divisionRewrites.set(operatorToken.position, {
-          start: operatorToken.position, end: operatorToken.end, replacement: ',',
-          wrapStart: start, wrapEnd: this.tokens[this.position - 1]!.end,
-        });
-      }
-      left = { kind: 'binary', operator: operator.toUpperCase(), left, right };
+      const next = this.infixOperator(left, minimumPrecedence, first);
+      if (next === undefined) return left;
+      left = next;
     }
-    return left;
+  }
+
+  /** The words at the current position in capitals, as long as they are plain words. */
+  private wordAt(offset: number): string | undefined {
+    const token = this.tokens[this.position + offset];
+    return token?.kind === 'word' ? token.text.toUpperCase() : undefined;
+  }
+
+  private infixOperator(left: Expression, minimum: number, first: Token): Expression | undefined {
+    const token = this.peek();
+    if (token.kind === 'word') return this.wordOperator(left, minimum, first);
+    if (token.kind !== 'operator') return undefined;
+    const operator = token.text;
+    if (operator === '->') {
+      if (minimum > 0) return undefined;
+      const parameters = lambdaParameters(left);
+      if (parameters === undefined) throw this.error('Lambda parameters must be identifiers');
+      this.position += 1;
+      if (new Set(parameters).size !== parameters.length) throw this.error('Lambda parameter names must be unique');
+      return { kind: 'lambda', parameters, body: this.expression() };
+    }
+    if (operator === '?') {
+      if (minimum > PRECEDENCE.conditional) return undefined;
+      this.position += 1;
+      const yes = this.expression(PRECEDENCE.or);
+      this.expectSymbol(':');
+      const no = this.expression(PRECEDENCE.and);
+      return { kind: 'function', name: 'if', arguments: [left, yes, no] };
+    }
+    if (operator === '||') {
+      if (minimum > PRECEDENCE.concat) return undefined;
+      this.position += 1;
+      const right = this.expression(PRECEDENCE.concat + 1);
+      const parts = this.concatenations.has(left) && left.kind === 'function' && !isGrouped(left) ? left.arguments : [left];
+      const result = functionCall('concat', [...parts, right]);
+      this.concatenations.add(result);
+      return result;
+    }
+    const matcher = MATCH_OPERATORS[operator];
+    if (matcher !== undefined) {
+      if (minimum > PRECEDENCE.comparison) return undefined;
+      this.position += 1;
+      return functionCall(matcher, [left, this.expression(PRECEDENCE.comparison + 1)]);
+    }
+    const precedence = operatorPrecedence(operator);
+    if (precedence < 0 || precedence < minimum) return undefined;
+    this.position += 1;
+    if (precedence === PRECEDENCE.comparison) {
+      const quantified = this.quantifiedComparison(left, operator);
+      if (quantified !== undefined) return quantified;
+    }
+    const right = this.expression(precedence + 1);
+    if (operator === '/' && this.divisionRewrites !== undefined) {
+      this.divisionRewrites.set(token.position, {
+        start: token.position, end: token.end, replacement: ',',
+        wrapStart: first.position, wrapEnd: this.tokens[this.position - 1]!.end,
+      });
+    }
+    return { kind: 'binary', operator, left, right };
+  }
+
+  private wordOperator(left: Expression, minimum: number, _first: Token): Expression | undefined {
+    const word = this.wordAt(0)!;
+    // After a column matcher these words select columns by name.
+    if ((left.kind === 'star' || left.kind === 'function' && left.name === 'columns') &&
+        /^I?LIKE$/.test(this.wordAt(word === 'NOT' ? 1 : 0) ?? '')) return undefined;
+    if (word === 'AND' || word === 'OR') {
+      const precedence = word === 'AND' ? PRECEDENCE.and : PRECEDENCE.or;
+      if (precedence < minimum) return undefined;
+      this.position += 1;
+      return { kind: 'binary', operator: word, left, right: this.expression(precedence + 1) };
+    }
+    if (word === 'DIV' || word === 'MOD') {
+      if (PRECEDENCE.multiplicative < minimum) return undefined;
+      this.position += 1;
+      const right = this.expression(PRECEDENCE.multiplicative + 1);
+      return word === 'MOD' ? { kind: 'binary', operator: '%', left, right } : functionCall('intDiv', [left, right]);
+    }
+    if (word === 'REGEXP') {
+      if (PRECEDENCE.comparison < minimum) return undefined;
+      this.position += 1;
+      return functionCall('match', [left, this.expression(PRECEDENCE.comparison + 1)]);
+    }
+    if (word === 'IS') return PRECEDENCE.is < minimum ? undefined : this.isOperator(left);
+
+    const global = word === 'GLOBAL';
+    const negated = this.wordAt(global ? 1 : 0) === 'NOT';
+    const length = (global ? 1 : 0) + (negated ? 1 : 0);
+    const operator = this.wordAt(length);
+    if (operator === 'IN') {
+      if (PRECEDENCE.comparison < minimum || this.partitionEndsExpression && this.wordAt(length + 1) === 'PARTITION') return undefined;
+      this.position += length + 1;
+      return this.membership(left, negated, global);
+    }
+    if (global) return undefined;
+    if (operator === 'BETWEEN') {
+      if (PRECEDENCE.between < minimum) return undefined;
+      this.position += length + 1;
+      const lower = this.expression(PRECEDENCE.between + 1);
+      this.expectWord('AND');
+      const upper = this.expression(PRECEDENCE.between + 1);
+      return {
+        kind: 'binary', operator: negated ? 'NOT BETWEEN' : 'BETWEEN', left,
+        right: { kind: 'tuple', elements: [lower, upper] },
+      };
+    }
+    if (operator === 'LIKE' || operator === 'ILIKE') {
+      if (PRECEDENCE.comparison < minimum) return undefined;
+      this.position += length + 1;
+      const pattern = this.expression(PRECEDENCE.comparison + 1);
+      const escape = this.consumeWord('ESCAPE') ? this.expression(PRECEDENCE.comparison + 1) : undefined;
+      return {
+        kind: 'binary', operator: `${negated ? 'NOT ' : ''}${operator}`, left,
+        right: escape === undefined ? pattern : { kind: 'tuple', elements: [pattern, escape] },
+      };
+    }
+    if (operator === 'SIMILAR' && this.wordAt(length + 1) === 'TO') {
+      if (PRECEDENCE.comparison < minimum) return undefined;
+      this.position += length + 2;
+      const pattern = this.expression(PRECEDENCE.comparison + 1);
+      const escape = this.consumeWord('ESCAPE') ? [this.expression(PRECEDENCE.comparison + 1)] : [];
+      return functionCall(negated ? 'notSimilarTo' : 'similarTo', [left, pattern, ...escape]);
+    }
+    return undefined;
+  }
+
+  private isOperator(left: Expression): Expression {
+    this.expectWord('IS');
+    const negated = this.consumeWord('NOT');
+    if (this.consumeWord('DISTINCT')) {
+      this.expectWord('FROM');
+      const right = this.expression(PRECEDENCE.is + 1);
+      return functionCall(negated ? 'isNotDistinctFrom' : 'isDistinctFrom', [left, right]);
+    }
+    if (this.matchWord('TRUE') || this.matchWord('FALSE')) {
+      const value = this.consumeWord('TRUE');
+      if (!value) this.expectWord('FALSE');
+      return functionCall(negated ? 'isDistinctFrom' : 'isNotDistinctFrom', [left, { kind: 'literal', value }]);
+    }
+    if (!this.consumeWord('UNKNOWN')) this.expectWord('NULL');
+    return { kind: 'unary', operator: negated ? 'IS NOT NULL' : 'IS NULL', operand: left };
+  }
+
+  private membership(operand: Expression, negated: boolean, isGlobal: boolean): Expression {
+    const global = isGlobal ? { global: true as const } : {};
+    if (this.matchSymbol('(') && this.tokens[this.position + 1]?.text === ')') {
+      this.position += 2;
+      return { kind: 'membership', operand, values: [], valueList: true, negated, ...global };
+    }
+    const start = this.position;
+    const right = this.expression(PRECEDENCE.comparison + 1);
+    if (right.kind === 'scalarSubquery') {
+      return { kind: 'membership', operand, values: [], subquery: right.query, subquerySql: right.displayName, negated, ...global };
+    }
+    return right.kind === 'tuple' && this.parenthesizedListHasComma(start)
+      ? { kind: 'membership', operand, values: right.elements, valueList: true, negated, ...global }
+      : { kind: 'membership', operand, values: [right], negated, ...global };
+  }
+
+  /** Parses the right side of comparisons such as `= ANY (SELECT ...)` and `> ALL (SELECT ...)`. */
+  private quantifiedComparison(left: Expression, operator: string): Expression | undefined {
+    const word = this.wordAt(0);
+    if (word !== 'ANY' && word !== 'SOME' && word !== 'ALL' || this.tokens[this.position + 1]?.text !== '(' ||
+        this.wordAt(2) !== 'SELECT' && this.wordAt(2) !== 'WITH') return undefined;
+    this.position += 2;
+    const start = this.peek().position;
+    const query = this.parseSelectQuery();
+    const sql = this.sourceSql.slice(start, this.peek().position);
+    this.expectSymbol(')');
+    const all = word === 'ALL';
+    const equal = operator === '=' || operator === '==';
+    const unequal = operator === '!=' || operator === '<>';
+    if (equal && !all || unequal && all) {
+      return { kind: 'membership', operand: left, values: [], subquery: query, subquerySql: `(${sql})`, negated: unequal };
+    }
+    const smallest = operator.startsWith('>') !== all;
+    const aggregate = equal || unequal ? 'singleValueOrNull' : smallest ? 'min' : 'max';
+    const text = `SELECT ${aggregate}(value) FROM (${sql}) AS compared(value)`;
+    const reduced = new Parser(tokenize(text), text).parseSelectQuery();
+    if (equal || unequal) {
+      return { kind: 'membership', operand: left, values: [], subquery: reduced, subquerySql: `(${text})`, negated: unequal };
+    }
+    return { kind: 'binary', operator, left, right: { kind: 'scalarSubquery', query: reduced, displayName: `(${text})` } };
   }
 
   private postfix(initial: Expression, first: Token): Expression {
     let left = initial;
     while (true) {
-      const tupleIndex = this.peek();
-      if (tupleIndex.kind === 'number' && /^\.[0-9]+$/.test(tupleIndex.text)) {
+      const token = this.peek();
+      if (token.kind === 'symbol' && token.text === '.') {
         this.position += 1;
-        left = { kind: 'function', name: 'tupleelement', arguments: [
-          left, { kind: 'literal', value: Number(tupleIndex.text.slice(1)) },
-        ] };
+        const negative = this.consumeOperator('-');
+        const field = this.peek();
+        if (field.kind === 'number') {
+          this.position += 1;
+          const index = Number(field.text.replaceAll('_', ''));
+          const literal: Expression = { kind: 'literal', value: negative ? -index : index };
+          left = functionCall('tupleElement', [left, negative ? withColumnName(literal, `negate(${index})`) : literal]);
+          continue;
+        }
+        if (negative) throw this.error('Expected the position of a tuple element');
+        left = functionCall('tupleElement', [left, { kind: 'literal', value: this.identifier() }]);
         continue;
       }
-      if (this.consumeSymbol('.')) {
-        const field = this.identifier();
-        left = { kind: 'function', name: 'tupleelement', arguments: [left, { kind: 'literal', value: field }] };
-        continue;
-      }
-      if (this.consumeSymbol('[')) {
+      if (token.kind === 'symbol' && token.text === '[') {
+        this.position += 1;
         const key = this.expression();
         this.expectSymbol(']');
-        left = { kind: 'function', name: 'arrayelement', arguments: [left, key] };
+        left = functionCall('arrayElement', [left, key]);
         continue;
       }
-      const end = this.tokens[this.position - 1]?.end ?? first.end;
-      if (this.consumeOperator('::')) {
+      if (token.kind === 'operator' && token.text === '::') {
+        const end = this.tokens[this.position - 1]?.end ?? first.end;
+        this.position += 1;
         const text = this.sourceSql.slice(first.position, end);
-        const literal = (first.kind === 'number' || first.text === '-' && /^-\d|^-\./.test(text) ||
+        const literal = (first.kind === 'number' || first.text === '-' && /^-\s*[\d.]/.test(text) ||
           first.text === '[' || first.text === '(' && left.kind === 'tuple') && isCastLiteral(left);
-        const value: Expression = literal
-          ? { kind: 'literal', value: /^-0+$/.test(text) ? text.slice(1) : text }
-          : left;
-        const type = this.dataType();
-        left = { kind: 'function', name: 'cast', arguments: [value, { kind: 'literal', value: type }] };
+        left = this.castCall(literal
+          ? { kind: 'literal', value: /^-\s*0+$/.test(text) ? '0' : text.replace(/^-\s+/, '-') }
+          : left);
         continue;
       }
       return left;
     }
+  }
+
+  /** Parses the type of CAST(value AS type) or value::type. */
+  private castCall(value: Expression): Extract<Expression, { kind: 'function' }> {
+    const start = this.peek().position;
+    const type: Expression = { kind: 'literal', value: this.dataType() };
+    const text = typeText(this.sourceSql.slice(start, this.tokens[this.position - 1]!.end));
+    return { kind: 'function', name: 'cast', arguments: [value, withColumnName(type, stringLiteralName(text))] };
+  }
+
+  /** Parses the end of CAST(value AS type). Numbers for a Decimal are read as text, because a float has fewer digits. */
+  private castAs(value: Expression, start: number): Extract<Expression, { kind: 'function' }> {
+    const first = this.tokens[start]!;
+    const text = this.sourceSql.slice(first.position, this.tokens[this.position - 1]!.end);
+    if (!this.consumeWord('AS')) throw this.error('Expected AS');
+    const cast = this.castCall(value);
+    const type = (cast.arguments[1] as Extract<Expression, { kind: 'literal' }>).value as string;
+    const isNumbers = /^(?:[-+\d.eE,\s[\]]|NULL)+$/i.test(text) && isCastLiteral(value);
+    if (!isNumbers || !/^Array\((?:(?:Array|Nullable)\()*Decimal/.test(type)) return cast;
+    return { ...cast, arguments: [{ kind: 'literal', value: text }, cast.arguments[1]!] };
   }
 
   private parenthesizedListHasComma(start: number): boolean {
@@ -3113,246 +2411,491 @@ class Parser {
     return false;
   }
 
-  private primary(): Expression {
-    if (this.consumeOperator('-')) {
-      const sign = this.tokens[this.position - 1]!;
-      const token = this.peek();
-      const literalSign = token.kind === 'number';
-      if (literalSign && /^\d+$/.test(token.text) && BigInt(token.text) > (1n << 63n)) {
+  /** Runs a parser and returns to the start if the text does not have that form. */
+  private attempt<Result>(parse: () => Result | undefined): Result | undefined {
+    const start = this.position;
+    const aliases = this.inlineAliasScopes.at(-1)?.length;
+    try {
+      const result = parse();
+      if (result !== undefined) return result;
+    } catch (error) {
+      if (!(error instanceof ClickHouseError)) throw error;
+    }
+    this.position = start;
+    if (aliases !== undefined) this.inlineAliasScopes.at(-1)!.length = aliases;
+    return undefined;
+  }
+
+  private signed(operator: '+' | '-'): Expression {
+    const sign = this.tokens[this.position - 1]!;
+    const token = this.peek();
+    const literalSign = token.kind === 'number' || token.kind === 'word' && /^(?:inf|infinity|nan)$/i.test(token.text);
+    if (operator === '-' && token.kind === 'number') {
+      const value = parseNumber(token.text);
+      if (typeof value === 'bigint' && value > (1n << 63n)) {
         this.position += 1;
-        const value = -Number(token.text);
-        if (!Number.isFinite(value)) throw this.error('Number is outside the supported range');
-        return { kind: 'literal', value, dataType: 'Float64' };
+        return { kind: 'literal', value: -Number(value), dataType: 'Float64' };
       }
-      const operand = this.primary();
-      return { kind: 'unary', operator: '-', operand: literalSign && sign.end === token.position
-        ? operand : this.postfix(operand, token), ...(literalSign ? { literalSign: true } : {}) };
     }
-    if (this.consumeOperator('+')) {
-      const sign = this.tokens[this.position - 1]!;
-      const token = this.peek();
-      const literalSign = token.kind === 'number';
-      const operand = this.primary();
-      return { kind: 'unary', operator: '+', operand: literalSign && sign.end === token.position
-        ? operand : this.postfix(operand, token), ...(literalSign ? { literalSign: true } : {}) };
-    }
-    if (this.consumeWord('NOT')) {
-      return { kind: 'unary', operator: 'NOT', operand: this.primary() };
-    }
-    if (this.consumeWord('INTERVAL')) {
-      let sign = 1;
-      if (this.consumeOperator('-')) sign = -1;
-      else this.consumeOperator('+');
-      const offset = sign * this.numberLiteral();
-      if (!Number.isSafeInteger(offset)) {
-        throw this.error('INTERVAL offsets must be safe integers');
+    const operand = this.primary();
+    const isLiteral = literalSign && operand.kind === 'literal';
+    return { kind: 'unary', operator, operand: isLiteral && (sign.end === token.position || operator === '-')
+      ? operand : this.postfix(operand, token), ...(isLiteral ? { literalSign: true } : {}) };
+  }
+
+  private intervalCall(part: DatePart, value: Expression): Expression {
+    return functionCall(`toInterval${part}`, [value]);
+  }
+
+  private intervalParts(parts: readonly (readonly [DatePart, number])[]): Expression {
+    const calls = parts.map(([part, value]) => this.intervalCall(part, { kind: 'literal', value }));
+    return calls.length === 1 ? calls[0]! : { kind: 'tuple', elements: calls };
+  }
+
+  /** Parses what follows the word INTERVAL. */
+  private intervalOperand(): Expression | undefined {
+    const token = this.peek();
+    const nextWord = this.wordAt(1);
+    const unit = nextWord === undefined ? undefined : datePart(nextWord);
+    if (token.kind === 'string') {
+      const text = token.text;
+      if (unit === undefined) {
+        const parts = intervalText(text);
+        if (parts === undefined) return undefined;
+        this.position += 1;
+        return this.intervalParts(parts);
       }
-      const unit = this.identifier().toUpperCase();
-      const units: readonly string[] = [
-        'NANOSECOND', 'MICROSECOND', 'MILLISECOND', 'SECOND', 'MINUTE', 'HOUR', 'DAY', 'WEEK', 'MONTH', 'QUARTER', 'YEAR',
-      ];
-      if (!units.includes(unit)) {
-        throw this.error(`Unsupported INTERVAL unit ${unit}`);
+      if (this.wordAt(2) === 'TO') {
+        const last = datePart(this.wordAt(3) ?? '');
+        const parts = last === undefined ? undefined : compoundInterval(text, unit, last);
+        if (parts === undefined) return undefined;
+        this.position += 4;
+        return this.intervalParts(parts);
       }
-      return {
-        kind: 'function',
-        name: `tointerval${unit.toLowerCase()}`,
-        arguments: [{ kind: 'literal', value: offset }],
-      };
-    }
-    if (this.consumeSymbol('[')) return this.parseArrayExpression();
-    if (this.matchSymbol('{')) {
-      const parameter = this.tryParseQueryParameter();
-      if (parameter !== undefined) return parameter;
-      this.expectSymbol('{');
-      return this.parseMapExpression();
-    }
-    if (this.matchWord('CASE')) {
-      const start = this.peek().position;
-      this.consumeWord('CASE');
-      const operand = this.matchWord('WHEN') ? undefined : this.expression();
-      const branches: { condition: Expression; result: Expression }[] = [];
-      while (this.consumeWord('WHEN')) {
-        const condition = this.expression();
-        this.expectWord('THEN');
-        const result = this.expression();
-        branches.push({ condition, result });
+      if (/^\s*[+-]?\d/.test(text)) {
+        this.position += 2;
+        const literal: Expression = { kind: 'literal', value: /^[+-]?\d{1,15}$/.test(text) ? Number(text) : text };
+        return this.intervalCall(unit, withColumnName(literal, stringLiteralName(text)));
       }
-      if (branches.length === 0) throw this.error('CASE requires at least one WHEN branch');
-      const elseExpression = this.consumeWord('ELSE') ? this.expression() : undefined;
+      return undefined;
+    }
+    let value = this.expression();
+    const word = this.wordAt(0);
+    const part = word === undefined ? undefined : datePart(word);
+    if (part === undefined) return undefined;
+    this.position += 1;
+    if (value.kind === 'unary' && value.literalSign && value.operand.kind === 'literal' &&
+        typeof value.operand.value === 'number' && value.operand.numericText === undefined) {
+      value = { kind: 'literal', value: value.operator === '-' ? -value.operand.value : value.operand.value };
+    }
+    return this.intervalCall(part, value);
+  }
+
+  private caseExpression(): Expression {
+    const start = this.peek().position;
+    this.expectWord('CASE');
+    const operand = this.matchWord('WHEN') ? undefined : this.expression();
+    const branches: { condition: Expression; result: Expression }[] = [];
+    while (this.consumeWord('WHEN')) {
+      const condition = this.expression();
+      this.expectWord('THEN');
+      const result = this.expression();
+      branches.push({ condition, result });
+    }
+    if (branches.length === 0) throw this.error('CASE requires at least one WHEN branch');
+    const elseExpression = this.consumeWord('ELSE') ? this.expression() : undefined;
+    const closing = this.peek();
+    this.expectWord('END');
+    return {
+      kind: 'case',
+      ...(operand === undefined ? {} : { operand }),
+      branches,
+      ...(elseExpression === undefined ? {} : { elseExpression }),
+      displayName: this.sourceSql.slice(start, closing.position + closing.text.length),
+    };
+  }
+
+  private parenthesized(): Expression {
+    if (this.consumeSymbol(')')) return { kind: 'tuple', elements: [] };
+    if (this.matchWord('SELECT') || this.matchWord('WITH') || this.matchWord('FROM')) {
+      const opening = this.tokens[this.position - 1];
+      const query = this.parseSelectQuery();
       const closing = this.peek();
-      this.expectWord('END');
+      this.expectSymbol(')');
       return {
-        kind: 'case',
-        ...(operand === undefined ? {} : { operand }),
-        branches,
-        ...(elseExpression === undefined ? {} : { elseExpression }),
-        displayName: this.sourceSql.slice(start, closing.position + closing.text.length),
+        kind: 'scalarSubquery',
+        query,
+        displayName: this.sourceSql.slice(opening?.position ?? 0, closing.position + 1),
       };
     }
-    if (this.consumeSymbol('(')) {
-      if (this.consumeSymbol(')')) return { kind: 'tuple', elements: [] };
-      if (this.matchWord('SELECT') || this.matchWord('WITH')) {
-        const opening = this.tokens[this.position - 1];
-        const query = this.parseSelectQuery();
-        const closing = this.peek();
-        this.expectSymbol(')');
-        return {
-          kind: 'scalarSubquery',
-          query,
-          displayName: this.sourceSql.slice(opening?.position ?? 0, closing.position + 1),
-        };
-      }
-      const original = this.expression();
-      const expression = this.parseInlineAlias(original);
-      if (this.consumeSymbol(',')) {
-        const elements = [expression];
-        while (!this.matchSymbol(')')) {
-          elements.push(this.parseInlineAlias(this.expression()));
-          if (!this.consumeSymbol(',')) break;
-        }
-        this.expectSymbol(')');
-        return { kind: 'tuple', elements };
+    const original = this.expression();
+    const expression = this.parseInlineAlias(original);
+    if (this.consumeSymbol(',')) {
+      const elements = [expression];
+      while (!this.matchSymbol(')')) {
+        elements.push(this.parseInlineAlias(this.expression()));
+        if (!this.consumeSymbol(',')) break;
       }
       this.expectSymbol(')');
-      if (expression !== original) {
-        const definition = this.inlineAliasScopes.at(-1)?.findLast((item) => item.name ===
-          (expression.kind === 'identifier' ? expression.name : undefined));
-        if (definition !== undefined) this.groupedAliases.set(expression, definition);
-      }
-      return expression;
+      return { kind: 'tuple', elements };
     }
+    this.expectSymbol(')');
+    if (expression !== original) {
+      const definition = this.inlineAliasScopes.at(-1)?.findLast((item) => item.name ===
+        (expression.kind === 'identifier' ? expression.name : undefined));
+      if (definition !== undefined) this.groupedAliases.set(expression, definition);
+    }
+    if (expression.kind === 'binary' || this.concatenations.has(expression)) markGrouped(expression);
+    return expression;
+  }
 
+  private primary(): Expression {
     const token = this.peek();
+    if (token.kind === 'operator') {
+      if (token.text === '-' || token.text === '+') {
+        this.position += 1;
+        return this.signed(token.text);
+      }
+      if (token.text === '*') {
+        this.position += 1;
+        return { kind: 'star' };
+      }
+      if (token.text === '@@') {
+        this.position += 1;
+        const scope = this.identifier();
+        const name = this.consumeSymbol('.') ? this.identifier() : scope;
+        return withColumnName(functionCall('globalVariable', [{ kind: 'literal', value: name }]), `@@${name}`);
+      }
+      throw this.error('Expected an expression');
+    }
+    if (token.kind === 'symbol') {
+      if (this.consumeSymbol('(')) return this.parenthesized();
+      if (this.consumeSymbol('[')) return this.parseArrayExpression();
+      if (token.text === '{') {
+        const parameter = this.tryParseQueryParameter();
+        if (parameter !== undefined) return parameter;
+        this.expectSymbol('{');
+        return this.parseMapExpression();
+      }
+      throw this.error('Expected an expression');
+    }
     if (token.kind === 'string') {
       this.position += 1;
       return { kind: 'literal', value: token.literalValue ?? token.text };
     }
     if (token.kind === 'number') {
       this.position += 1;
-      return {
-        kind: 'literal',
-        value: parseNumber(token.text),
-        ...(/[.eE]/.test(token.text) ? { numericText: token.text } : {}),
-      };
+      const numericText = floatText(token.text);
+      return { kind: 'literal', value: parseNumber(token.text), ...(numericText === undefined ? {} : { numericText }) };
     }
-    if (this.consumeWord('NULL')) return { kind: 'literal', value: null };
-    if (this.consumeWord('TRUE')) return { kind: 'literal', value: true };
-    if (this.consumeWord('FALSE')) return { kind: 'literal', value: false };
-    if (token.kind === 'word' && /^(?:nan|inf|infinity)$/i.test(token.text) &&
-        this.tokens[this.position + 1]?.text !== '(') {
-      this.position += 1;
-      return { kind: 'literal', value: /^nan$/i.test(token.text) ? NaN : Infinity, dataType: 'Float64' };
+    if (token.kind === 'word') {
+      const special = this.keywordExpression(token);
+      if (special !== undefined) return special;
     }
-    if (this.consumeOperator('*')) return { kind: 'star' };
-    if (this.matchWord('EXISTS')) {
-      const start = this.peek().position;
-      this.consumeWord('EXISTS');
-      this.expectSymbol('(');
-      const query = this.parseSelectQuery();
-      const closing = this.peek();
+    if (token.kind === 'word' || token.kind === 'quotedIdentifier') return this.nameExpression(token);
+    throw this.error('Expected an expression');
+  }
+
+  private keywordExpression(token: Token): Expression | undefined {
+    const next = this.tokens[this.position + 1];
+    switch (token.text.toUpperCase()) {
+      case 'NOT':
+        this.position += 1;
+        return { kind: 'unary', operator: 'NOT', operand: this.expression(PRECEDENCE.not + 1) };
+      case 'NULL':
+        this.position += 1;
+        return { kind: 'literal', value: null };
+      case 'TRUE':
+      case 'FALSE':
+        this.position += 1;
+        return { kind: 'literal', value: token.text.toUpperCase() === 'TRUE' };
+      case 'NAN':
+      case 'INF':
+      case 'INFINITY':
+        if (next?.text === '(') return undefined;
+        this.position += 1;
+        return { kind: 'literal', value: /^nan$/i.test(token.text) ? NaN : Infinity, dataType: 'Float64' };
+      case 'INTERVAL':
+        return this.attempt(() => {
+          this.position += 1;
+          return this.intervalOperand();
+        });
+      case 'CASE': return this.attempt(() => this.caseExpression()) ??
+        (next?.text === ',' || next?.kind === 'eof' ? undefined : this.caseExpression());
+      case 'DATE':
+      case 'TIMESTAMP':
+        if (next?.kind !== 'string') return undefined;
+        this.position += 2;
+        return functionCall(token.text.toUpperCase() === 'DATE' ? 'toDate' : 'toDateTime',
+          [{ kind: 'literal', value: next.literalValue ?? next.text }]);
+      case 'EXISTS': {
+        if (next?.text !== '(' || this.wordAt(2) !== 'SELECT' && this.wordAt(2) !== 'WITH') return undefined;
+        this.position += 2;
+        const query = this.parseSelectQuery();
+        const closing = this.peek();
+        this.expectSymbol(')');
+        return { kind: 'existsSubquery', query, displayName: this.sourceSql.slice(token.position, closing.position + 1) };
+      }
+      case 'ARRAY':
+        if (next?.text !== '[') return undefined;
+        this.position += 2;
+        return this.parseArrayExpression();
+      default:
+        if (next?.text !== '(') return undefined;
+        return /^cast$/i.test(token.text) ? this.castSyntax() : this.attempt(() => this.standardSyntax(token));
+    }
+  }
+
+  /** CAST(value AS type). Here AS can also name the value, as in CAST(1 AS one, 'UInt8'). */
+  private castSyntax(): Expression | undefined {
+    const start = this.position;
+    this.position += 2;
+    const value = this.attempt(() => this.expression());
+    if (value === undefined || !this.matchWord('AS') || this.tokens[this.position + 2]?.text === ',') {
+      this.position = start;
+      return undefined;
+    }
+    const result = this.castAs(value, start + 2);
+    this.expectSymbol(')');
+    return result;
+  }
+
+  /** Function calls that SQL writes with words between the arguments, such as SUBSTRING(text FROM 2 FOR 3). */
+  private standardSyntax(token: Token): Expression | undefined {
+    this.position += 2;
+    const name = token.text.toUpperCase();
+    const close = (result: Expression): Expression => {
       this.expectSymbol(')');
+      return result;
+    };
+    switch (name) {
+      case 'TRY_CAST': {
+        const start = this.position;
+        const value = this.expression();
+        if (!this.matchWord('AS')) return undefined;
+        const cast = close(this.castAs(value, start)) as Extract<Expression, { kind: 'function' }>;
+        return functionCall('accurateCastOrNull', cast.arguments);
+      }
+      case 'EXTRACT': {
+        const unit = this.identifier().toUpperCase();
+        if (!this.consumeWord('FROM')) return undefined;
+        const value = this.expression();
+        return this.extractPart(unit, close(value));
+      }
+      case 'SUBSTRING': {
+        const text = this.expression();
+        if (!this.consumeWord('FROM')) return undefined;
+        const args = [text, this.expression()];
+        if (this.consumeWord('FOR')) args.push(this.expression());
+        return close(functionCall('substring', args));
+      }
+      case 'OVERLAY': {
+        const args = [this.expression()];
+        if (!this.consumeWord('PLACING')) return undefined;
+        args.push(this.expression());
+        this.expectWord('FROM');
+        args.push(this.expression());
+        if (this.consumeWord('FOR')) args.push(this.expression());
+        return close(functionCall('overlay', args));
+      }
+      case 'POSITION': {
+        const needle = this.expression(PRECEDENCE.comparison + 1);
+        return this.consumeWord('IN') ? close(functionCall('position', [this.expression(), needle])) : undefined;
+      }
+      case 'TRIM': {
+        const side = this.consumeWord('BOTH') ? 'trimBoth' : this.consumeWord('LEADING') ? 'trimLeft'
+          : this.consumeWord('TRAILING') ? 'trimRight' : undefined;
+        if (side === undefined) return undefined;
+        const characters = this.expression();
+        this.expectWord('FROM');
+        return close(functionCall(side, [this.expression(), characters]));
+      }
+      case 'DATEADD': case 'DATE_ADD': case 'TIMESTAMPADD': case 'TIMESTAMP_ADD':
+      case 'DATESUB': case 'DATE_SUB': case 'TIMESTAMPSUB': case 'TIMESTAMP_SUB': {
+        const operator = name.includes('SUB') ? '-' : '+';
+        const part = this.tokens[this.position + 1]?.text === ',' ? datePart(this.wordAt(0) ?? '') : undefined;
+        if (part !== undefined) {
+          this.position += 2;
+          const offset = this.expression();
+          this.expectSymbol(',');
+          return close({ kind: 'binary', operator, left: this.expression(), right: this.intervalCall(part, offset) });
+        }
+        const left = this.expression();
+        this.expectSymbol(',');
+        return close({ kind: 'binary', operator, left, right: this.expression() });
+      }
+      case 'DATEDIFF': case 'DATE_DIFF': case 'TIMESTAMPDIFF': case 'TIMESTAMP_DIFF': {
+        const part = this.tokens[this.position + 1]?.text === ',' ? datePart(this.wordAt(0) ?? '') : undefined;
+        const args: Expression[] = [];
+        if (part !== undefined) {
+          this.position += 1;
+          args.push({ kind: 'literal', value: part.toLowerCase() });
+        } else args.push(this.expression());
+        while (this.consumeSymbol(',')) args.push(this.expression());
+        return close(functionCall('dateDiff', args));
+      }
+      default: return undefined;
+    }
+  }
+
+  private extractPart(unit: string, value: Expression): Expression | undefined {
+    const integer = (number: number): Expression => ({ kind: 'literal', value: number });
+    const periodStart = (years: number): Expression => ({
+      kind: 'binary', operator: '+', right: integer(1),
+      left: functionCall('intDiv', [
+        { kind: 'binary', operator: '-', left: functionCall('__toYearCalendarOnly', [value]), right: integer(1) }, integer(years),
+      ]),
+    });
+    switch (unit) {
+      case 'EPOCH': return functionCall('toUnixTimestamp', [value]);
+      case 'DOW': return functionCall('toDayOfWeek', [value, integer(2)]);
+      case 'ISODOW': return functionCall('toDayOfWeek', [value]);
+      case 'DOY': return functionCall('toDayOfYear', [value]);
+      case 'ISOYEAR': return functionCall('toISOYear', [value]);
+      case 'CENTURY': return periodStart(100);
+      case 'MILLENNIUM': return periodStart(1000);
+      case 'DECADE': return functionCall('intDiv', [functionCall('__toYearCalendarOnly', [value]), integer(10)]);
+      default: {
+        const part = datePart(unit);
+        if (part === undefined) return undefined;
+        return functionCall(part === 'Day' ? 'toDayOfMonth' : part === 'Week' ? 'toISOWeek' : `to${part}`, [value]);
+      }
+    }
+  }
+
+  private nameExpression(token: Token): Expression {
+    const name = this.identifier();
+    if (this.consumeSymbol('(')) return this.functionExpression(name, token);
+    let fullName = name;
+    while (this.matchSymbol('.') && this.tokens[this.position + 1]?.kind !== 'number' &&
+        this.tokens[this.position + 1]?.text !== '-') {
+      this.position += 1;
+      if (this.consumeOperator('*')) return { kind: 'star', qualifier: fullName };
+      if (this.matchWord('COLUMNS') && this.tokens[this.position + 1]?.text === '(') {
+        const matcher = this.nameExpression(this.peek());
+        if (matcher.kind === 'function') {
+          return { ...matcher, arguments: [...matcher.arguments, { kind: 'star', qualifier: fullName }] };
+        }
+      }
+      fullName += this.consumeOperator('^') ? `.^${this.jsonNamePart()}` : this.consumeSymbol(':') ? `.:${this.jsonNamePart()}` : `.${this.identifier()}`;
+      while (this.matchSymbol('[') && this.tokens[this.position + 1]?.text === ']') {
+        this.position += 2;
+        fullName += '.:`Array(JSON)`';
+      }
+    }
+    return { kind: 'identifier', name: fullName };
+  }
+
+  /** The object after `json.^` or the type after `json.path.:`, in backquotes. */
+  private jsonNamePart(): string {
+    return `\`${this.identifier().replace(/[\\`]/g, '\\$&')}\``;
+  }
+
+  private argumentList(): Expression[] {
+    const args: Expression[] = [];
+    if (this.consumeSymbol(')')) return args;
+    args.push(this.parseInlineAlias(this.parseNamedLambda() ?? this.expression()));
+    while (this.consumeSymbol(',')) args.push(this.parseInlineAlias(this.expression()));
+    this.expectSymbol(')');
+    return args;
+  }
+
+  private functionExpression(spelling: string, token: Token): Expression {
+    const start = token.position;
+    let name = PRINTED_AS[spelling.toLowerCase()] ?? spelling;
+    if (name === 'divide' && this.divisionRewrites !== undefined) {
+      this.divisionRewrites.set(token.position, { start: token.position, end: token.end, replacement: 'divideExact' });
+    }
+    if (name === spelling && isMisspelledFunctionName(name)) this.misspelledFunctions.add(name);
+    // ALL and DISTINCT come before the arguments of an aggregate function, but they can also be column names.
+    const quantifier = (): boolean => {
+      const word = this.wordAt(0);
+      const next = this.tokens[this.position + 1];
+      if (word !== 'DISTINCT' && word !== 'ALL' || next === undefined || next.text === ',' || next.text === ')' ||
+          next.text === '.' || next.kind === 'operator' && next.text !== '*' && next.text !== '-' && next.text !== '+') return false;
+      this.position += 1;
+      return word === 'DISTINCT';
+    };
+    let distinct = quantifier();
+    let args = this.argumentList();
+    let parameters: Expression[] | undefined;
+    if (this.consumeSymbol('(')) {
+      parameters = args;
+      distinct = quantifier();
+      args = this.argumentList();
+    }
+    if (distinct) name += 'Distinct';
+    if (this.matchWord('FILTER') && this.tokens[this.position + 1]?.text === '(' && this.wordAt(2) === 'WHERE') {
+      this.position += 3;
+      name += 'If';
+      args = [...args.filter((argument) => argument.kind !== 'star'), this.expression()];
+      this.expectSymbol(')');
+    }
+
+    const aliasTarget = functionAliasTarget(name);
+    let normalizedName = normalizeAggregateFunctionAlias(aliasTarget ?? name);
+    // Only one column can use the states of count.
+    if (normalizedName === 'countdistinct' && args.length > 1) normalizedName = 'uniqexact';
+    if (normalizedName === 'groupconcat' && args.length === 2) {
+      const separator = args[1]!;
+      if (separator.kind !== 'literal' || typeof separator.value !== 'string' && !(separator.value instanceof Uint8Array)) {
+        throw this.error('groupConcat expects a constant String delimiter');
+      }
+      parameters = [separator, ...(parameters?.slice(1) ?? [])];
+      args = [args[0]!];
+    }
+    let nullTreatment: 'IGNORE' | 'RESPECT' | undefined;
+    const modifierStart = this.peek().position;
+    if (this.consumeWord('IGNORE')) {
+      this.expectWord('NULLS');
+      nullTreatment = 'IGNORE';
+    } else if (this.consumeWord('RESPECT')) {
+      this.expectWord('NULLS');
+      nullTreatment = 'RESPECT';
+    }
+    const modifierEnd = this.peek().position;
+    if (nullTreatment !== undefined) normalizedName = nullsModifierTarget(normalizedName, nullTreatment, name);
+    if (this.consumeWord('OVER')) {
+      let windowName: string | undefined;
+      let specification: WindowSpecification;
+      let displayName: string;
+      if (this.consumeSymbol('(')) {
+        specification = this.parseWindowSpecification();
+        const closing = this.peek();
+        this.expectSymbol(')');
+        displayName = this.sourceSql.slice(start, modifierStart) + this.sourceSql.slice(modifierEnd, closing.position + 1);
+      } else {
+        windowName = this.identifier();
+        specification = { partitionBy: [], orderBy: [] };
+        displayName = (this.sourceSql.slice(start, modifierStart) + this.sourceSql.slice(modifierEnd, this.peek().position)).trim();
+      }
+      const functionName = ['dense_rank', 'percent_rank', 'first_value', 'last_value'].includes(name.toLowerCase())
+        ? name.toLowerCase() : normalizedName;
       return {
-        kind: 'existsSubquery',
-        query,
-        displayName: this.sourceSql.slice(start, closing.position + 1),
+        kind: 'windowFunction',
+        name: functionName,
+        arguments: args,
+        ...(parameters === undefined ? {} : { parameters }),
+        ...specification,
+        ...(windowName === undefined ? {} : { windowName }),
+        ...(nullTreatment === undefined || !/^(?:first|last)_value$/.test(functionName) ? {} : { nullTreatment }),
+        ...(functionName === name ? {} : { originalName: name }),
+        displayName,
       };
     }
-
-    if (token.kind === 'word' || token.kind === 'quotedIdentifier') {
-      const start = token.position;
-      const name = this.identifier();
-      if (name.toLowerCase() === 'array' && this.consumeSymbol('[')) return this.parseArrayExpression();
-      if (this.consumeSymbol('(')) {
-        if (name === 'divide' && this.divisionRewrites !== undefined) {
-          this.divisionRewrites.set(token.position, {
-            start: token.position, end: token.end, replacement: 'divideExact',
-          });
-        }
-        let args: Expression[] = [];
-        if (!this.consumeSymbol(')')) {
-          args.push(this.parseNamedLambda() ?? this.expression());
-          if (name.toLowerCase() === 'cast' && this.consumeWord('AS')) {
-            args.push({ kind: 'literal', value: this.dataType() });
-            this.expectSymbol(')');
-            return { kind: 'function', name: 'cast', arguments: args };
-          }
-          args[0] = this.parseInlineAlias(args[0]!);
-          while (this.consumeSymbol(',')) args.push(this.parseInlineAlias(this.expression()));
-          this.expectSymbol(')');
-        }
-        let parameters: Expression[] | undefined;
-        if (this.consumeSymbol('(')) {
-          parameters = args;
-          args = [];
-          if (!this.consumeSymbol(')')) {
-            args.push(this.parseInlineAlias(this.parseNamedLambda() ?? this.expression()));
-            while (this.consumeSymbol(',')) args.push(this.parseInlineAlias(this.expression()));
-            this.expectSymbol(')');
-          }
-        }
-        const normalizedName = normalizeAggregateFunctionAlias(name);
-        if (normalizedName === 'groupconcat' && args.length === 2) {
-          const separator = args[1]!;
-          if (separator.kind !== 'literal' || typeof separator.value !== 'string' && !(separator.value instanceof Uint8Array)) {
-            throw this.error('groupConcat expects a constant String delimiter');
-          }
-          parameters = [separator, ...(parameters?.slice(1) ?? [])];
-          args = [args[0]!];
-        }
-        let nullTreatment: 'IGNORE' | 'RESPECT' | undefined;
-        if (this.consumeWord('IGNORE')) {
-          this.expectWord('NULLS');
-          nullTreatment = 'IGNORE';
-        } else if (this.consumeWord('RESPECT')) {
-          this.expectWord('NULLS');
-          nullTreatment = 'RESPECT';
-        }
-        if (this.consumeWord('OVER')) {
-          let windowName: string | undefined;
-          let specification: WindowSpecification;
-          let displayName: string;
-          if (this.consumeSymbol('(')) {
-            specification = this.parseWindowSpecification();
-            const closing = this.peek();
-            this.expectSymbol(')');
-            displayName = this.sourceSql.slice(start, closing.position + 1);
-          } else {
-            windowName = this.identifier();
-            specification = { partitionBy: [], orderBy: [] };
-            displayName = this.sourceSql.slice(start, this.peek().position).trim();
-          }
-          const functionName = normalizeAggregateFunctionAlias(name);
-          if (['row_number', 'rank', 'dense_rank'].includes(functionName) && args.length !== 0) {
-            throw this.error(`Unsupported window function ${name}`);
-          }
-          return {
-            kind: 'windowFunction',
-            name: functionName,
-            arguments: args,
-            ...(parameters === undefined ? {} : { parameters }),
-            ...specification,
-            ...(windowName === undefined ? {} : { windowName }),
-            ...(nullTreatment === undefined ? {} : { nullTreatment }),
-            displayName,
-          };
-        }
-        if (nullTreatment !== undefined) throw this.error('NULLS treatment requires a window function');
-        return { kind: 'function', name: normalizedName, arguments: args,
-          ...(normalizedName === name.toLowerCase() ? {} : { displayName: name }),
-          ...(normalizedName.startsWith('windowfunnel') || /^sequence(?:match|count)/.test(normalizedName) ? { originalName: name } :
-            name === normalizedName && !/^(?:groupconcat|retention|groupbitmap|bitmap|subbitmap|simplelinearregression|timeseries|argand(?:min|max)|avgweighted|quantiles?(?:tdigest|timing|deterministic|dd)(?:weighted)?)/.test(normalizedName) ? {} : { originalName: name }),
-          ...(parameters === undefined ? {} : { parameters }) };
-      }
-      let fullName = name;
-      while (this.consumeSymbol('.')) {
-        if (this.consumeOperator('*')) return { kind: 'star', qualifier: fullName };
-        fullName += `.${this.identifier()}`;
-      }
-      return { kind: 'identifier', name: fullName };
+    if (name === 'caseWithExpression' || aliasTarget === 'caseWithExpression') return caseWithOperand(args);
+    if (name === '_CAST') return { kind: 'function', name: 'cast', arguments: args, displayName: name };
+    if (aliasTarget !== undefined) {
+      return { kind: 'function', name: normalizedName, arguments: args, displayName: name, originalName: aliasTarget,
+        ...(parameters === undefined ? {} : { parameters }) };
     }
-
-    throw this.error(`Expected an expression, received ${JSON.stringify(token.text)}`);
+    return { kind: 'function', name: normalizedName, arguments: args,
+      ...(normalizedName === name.toLowerCase() ? {} : { displayName: name }),
+      ...(normalizedName.startsWith('windowfunnel') || /^sequence(?:match|count)/.test(normalizedName) ||
+        registeredAggregate(normalizedName) !== undefined ? { originalName: name } :
+        name === normalizedName && !/^(?:groupconcat|retention|groupbitmap|bitmap|subbitmap|simplelinearregression|timeseries|argand(?:min|max)|avgweighted|quantiles?(?:tdigest|timing|deterministic|dd)(?:weighted)?)/.test(normalizedName) ? {} : { originalName: name }),
+      ...(/^formatrow/i.test(normalizedName) ? { argumentNames: args.map((argument) => expressionColumnName(argument)) } : {}),
+      ...(parameters === undefined ? {} : { parameters }) };
   }
 
   private parseWindowFrame(): WindowFrame | undefined {
@@ -3377,21 +2920,13 @@ class Parser {
     if (unit !== 'RANGE' && hasInterval) {
       throw this.error('INTERVAL offsets require a RANGE frame');
     }
-    if (start.kind === 'unbounded' && start.direction === 'FOLLOWING') {
-      throw this.error('UNBOUNDED FOLLOWING cannot start a window frame');
-    }
-    if (end.kind === 'unbounded' && end.direction === 'PRECEDING') {
-      throw this.error('UNBOUNDED PRECEDING cannot end a window frame');
-    }
-    const hasExpression = (bound: WindowFrameBound) => bound.kind === 'offset' && bound.expression !== undefined;
-    if (!hasInterval && !hasExpression(start) && !hasExpression(end) &&
-        windowFrameBoundPosition(start) > windowFrameBoundPosition(end)) {
-      throw this.error('Window frame start cannot follow its end');
-    }
     return { unit, start, end };
   }
 
   private parseWindowSpecification(): WindowSpecification {
+    const first = this.peek();
+    const base = first.kind === 'quotedIdentifier' || first.kind === 'word' &&
+      !['PARTITION', 'ORDER', 'ROWS', 'RANGE', 'GROUPS'].includes(first.text.toUpperCase()) ? this.identifier() : undefined;
     const partitionBy: Expression[] = [];
     if (this.consumeWord('PARTITION')) {
       this.expectWord('BY');
@@ -3405,15 +2940,8 @@ class Parser {
       while (this.consumeSymbol(',')) orderBy.push(this.orderItem(false));
     }
     const frame = this.parseWindowFrame();
-    if (
-      frame?.unit === 'RANGE' &&
-      (frame.start.kind === 'offset' || frame.start.kind === 'interval' ||
-        frame.end.kind === 'offset' || frame.end.kind === 'interval') &&
-      orderBy.length !== 1
-    ) {
-      throw this.error('RANGE frame offsets require exactly one ORDER BY expression');
-    }
     return {
+      ...(base === undefined ? {} : { base }),
       partitionBy,
       orderBy,
       ...(frame === undefined ? {} : { frame }),
@@ -3435,14 +2963,10 @@ class Parser {
       if (!Number.isSafeInteger(offset) || offset < 0) {
         throw this.error('Window interval offsets must be non-negative safe integers');
       }
-      const unitName = this.identifier().toUpperCase();
-      const units: readonly WindowIntervalUnit[] = [
-        'SECOND', 'MINUTE', 'HOUR', 'DAY', 'WEEK', 'MONTH', 'QUARTER', 'YEAR',
-      ];
-      if (!units.includes(unitName as WindowIntervalUnit)) {
-        throw this.error(`Unsupported RANGE interval unit ${unitName}`);
-      }
-      const unit = unitName as WindowIntervalUnit;
+      const unitName = this.identifier();
+      const part = datePart(unitName);
+      const unit = part === undefined ? undefined : windowIntervalUnit(part);
+      if (unit === undefined) throw this.error(`Unsupported RANGE interval unit ${unitName}`);
       if (this.consumeWord('PRECEDING')) return { kind: 'interval', offset, unit, direction: 'PRECEDING' };
       this.expectWord('FOLLOWING');
       return { kind: 'interval', offset, unit, direction: 'FOLLOWING' };
@@ -3451,17 +2975,15 @@ class Parser {
     const direction = this.consumeWord('PRECEDING') ? 'PRECEDING' : 'FOLLOWING';
     if (direction === 'FOLLOWING') this.expectWord('FOLLOWING');
     if (expression.kind === 'literal' && typeof expression.value === 'number' && expression.numericText === undefined) {
-      if (!Number.isSafeInteger(expression.value) || expression.value < 0 || expression.value >= 2_147_483_647) {
-        throw this.error('Window frame offsets must be nonnegative 32-bit integers');
-      }
       return { kind: 'offset', offset: expression.value, direction };
     }
     return { kind: 'offset', offset: 0, expression, direction };
   }
 
   private dataType(pinVersionedAggregates = false): DataType {
-    const typeName = this.identifier();
-    if (typeName.toUpperCase() === 'JSON') {
+    const spelling = this.peek();
+    const typeName = this.typeName();
+    if (typeName === 'JSON') {
       if (!this.consumeSymbol('(')) return 'JSON';
       const start = this.peek().position;
       let nestedDepth = 0;
@@ -3488,30 +3010,32 @@ class Parser {
       this.expectSymbol(')');
       const type = decimalTypeForPrecision(precision, scale);
       if (type === undefined) {
-        throw this.error('Decimal precision must be from 1 to 153 and scale must be from 0 to precision');
+        throw new ClickHouseError('ARGUMENT_OUT_OF_BOUND', 'Wrong precision or scale: the precision must be between 1 and 153, and the scale from 0 to the precision');
       }
       return type as DataType;
     }
     if (this.consumeSymbol('(')) {
-      if (typeName === 'Enum8' || typeName === 'Enum16') {
+      if (typeName === 'Enum' || typeName === 'Enum8' || typeName === 'Enum16') {
         const values: EnumValueDefinition[] = [];
         if (this.consumeSymbol(')')) throw this.error(`${typeName} requires at least one value`);
         while (true) {
           const name = this.stringLiteral();
-          if (!this.consumeOperator('=')) throw this.error('Expected = after Enum label');
-          const sign = this.consumeOperator('-') ? -1 : this.consumeOperator('+') ? 1 : 1;
-          const token = this.peek();
-          if (token.kind !== 'number' || !/^\d+$/.test(token.text)) {
-            throw this.error('Enum values must be signed integers');
-          }
-          this.position += 1;
-          values.push({ name, value: sign * Number(token.text) });
+          if (this.consumeOperator('=')) {
+            const sign = this.consumeOperator('-') ? -1 : this.consumeOperator('+') ? 1 : 1;
+            const token = this.peek();
+            if (token.kind !== 'number' || !/^\d+$/.test(token.text)) {
+              throw this.error('Enum values must be signed integers');
+            }
+            this.position += 1;
+            values.push({ name, value: sign * Number(token.text) });
+          } else values.push({ name, value: values.length === 0 ? 1 : values.at(-1)!.value + 1 });
           if (!this.consumeSymbol(',')) break;
           if (this.peek().kind === 'symbol' && this.peek().text === ')') break;
         }
         this.expectSymbol(')');
+        const enumType = typeName !== 'Enum' ? typeName : values.some(({ value }) => value < -128 || value > 127) ? 'Enum16' : 'Enum8';
         try {
-          return enumDataType(typeName as EnumTypeName, values);
+          return enumDataType(enumType as EnumTypeName, values);
         } catch (error) {
           throw this.error(error instanceof Error ? error.message : String(error));
         }
@@ -3552,7 +3076,7 @@ class Parser {
         if (!isDataType(type)) throw this.error(`Unsupported column type ${type}`);
         return type;
       }
-      if (typeName.toLowerCase() === 'map') {
+      if (typeName === 'Map') {
         const keyType = this.dataType(pinVersionedAggregates);
         this.expectSymbol(',');
         const valueType = this.dataType(pinVersionedAggregates);
@@ -3577,7 +3101,7 @@ class Parser {
       }
       if (typeName === 'Tuple') {
         const fields: { name?: string; type: DataType }[] = [];
-        if (this.consumeSymbol(')')) throw this.error('Tuple must contain at least one element');
+        if (this.consumeSymbol(')')) return 'Tuple()' as DataType;
         do {
           const next = this.tokens[this.position + 1];
           const hasName =
@@ -3621,7 +3145,7 @@ class Parser {
         const functionName = this.identifier();
         let parameters: AggregateFunctionParameter[] | undefined;
         if (this.consumeSymbol('(')) {
-          if (/^(?:(?:grouparrayinsertat|groupconcat|argand(?:min|max)|timeseries[a-z]+togrid)(?:if|array|foreach|map|distinct|ornull|ordefault|state|merge|mergestate)*)$/.test(normalizeAggregateFunctionAlias(functionName))) {
+          if (registeredAggregate(functionName.toLowerCase()) !== undefined || /^(?:(?:grouparrayinsertat|groupconcat|argand(?:min|max)|timeseries[a-z]+togrid)(?:if|array|foreach|map|distinct|ornull|ordefault|state|merge|mergestate)*)$/.test(normalizeAggregateFunctionAlias(functionName))) {
             const start = this.peek().position;
             let depth = 0;
             while (this.peek().kind !== 'eof') {
@@ -3675,7 +3199,7 @@ class Parser {
       if (typeName === 'DateTime64') {
         const precision = this.numberLiteral();
         if (!Number.isSafeInteger(precision) || precision < 0 || precision > 9) {
-          throw this.error('DateTime64 precision must be an integer from 0 to 9');
+          throw new ClickHouseError('ARGUMENT_OUT_OF_BOUND', `Scale ${precision} is not supported for DateTime64. It must be from 0 to 9`);
         }
         const timezone = this.consumeSymbol(',') ? this.stringLiteral() : undefined;
         this.expectSymbol(')');
@@ -3685,7 +3209,12 @@ class Parser {
         if (!isDataType(type)) throw this.error(`Unsupported column type ${type}`);
         return type;
       }
-      if (typeName !== 'DateTime') throw this.error(`Unsupported column type ${typeName}`);
+      if (typeName !== 'DateTime') {
+        if (isDataType(typeName)) {
+          throw new ClickHouseError('DATA_TYPE_CANNOT_HAVE_ARGUMENTS', `Data type ${typeName} cannot have arguments`);
+        }
+        throw this.unknownType(typeName);
+      }
       const timezone = this.stringLiteral();
       this.expectSymbol(')');
       const type = `${typeName}('${timezone}')`;
@@ -3693,9 +3222,42 @@ class Parser {
       return type;
     }
     if (typeName === 'Time64') return 'Time64(3)';
-    if (!isDataType(typeName)) throw this.error(`Unsupported column type ${typeName}`);
+    if (typeName === 'Tuple') return 'Tuple()' as DataType;
+    if (!isDataType(typeName)) {
+      if (/^(?:Array|Map|Nullable|LowCardinality|FixedString|Variant|Nested|Decimal\d+|Enum\d*|(?:Simple)?AggregateFunction)$/.test(typeName)) {
+        throw new ClickHouseError('NUMBER_OF_ARGUMENTS_DOESNT_MATCH', `Data type ${typeName} needs arguments`);
+      }
+      throw this.unknownType(spelling.text);
+    }
     if (typeName === 'DateTime64') return 'DateTime64(3)';
     return typeName;
+  }
+
+  private unknownType(name: string): Error {
+    return new ClickHouseError('UNKNOWN_TYPE', `Unknown data type family: ${name}`);
+  }
+
+  /** Reads the name of a type, which can have several words, and resolves the names of other databases. */
+  private typeName(): string {
+    if (this.peek().kind === 'quotedIdentifier') return this.identifier();
+    const words: string[] = [];
+    while (words.length < LONGEST_TYPE_NAME && this.wordAt(words.length) !== undefined) {
+      words.push(this.tokens[this.position + words.length]!.text);
+    }
+    if (words.length === 0) return this.identifier();
+    let { family, length } = typeFamily(words);
+    this.position += length;
+    if (family === 'DateTime32') return 'DateTime';
+    if (family === 'DateTime' && this.matchSymbol('(') && this.tokens[this.position + 1]?.kind === 'number') return 'DateTime64';
+    if (ignoresLength(family) && this.matchSymbol('(') && this.tokens[this.position + 1]?.kind === 'number') {
+      this.position += 1;
+      this.numberLiteral();
+      if (this.consumeSymbol(',')) this.numberLiteral();
+      this.expectSymbol(')');
+      if (this.consumeWord('UNSIGNED')) family = unsignedFamily(family) ?? family;
+      else this.consumeWord('SIGNED');
+    }
+    return family;
   }
 
   private compressionCodec(): CompressionCodec {
@@ -3772,13 +3334,16 @@ class Parser {
       return undefined;
     }
     try {
+      const typeStart = this.peek().position;
       const dataType = this.dataType();
+      const text = this.sourceSql.slice(typeStart, this.tokens[this.position - 1]!.end);
       if (!this.consumeSymbol('}')) {
         this.position = start;
         return undefined;
       }
-      return { kind: 'queryParameter', name, dataType };
-    } catch {
+      return { kind: 'queryParameter', name, dataType, typeText: text };
+    } catch (error) {
+      if (error instanceof ClickHouseError && error.errorName === 'UNKNOWN_TYPE') throw error;
       this.position = start;
       return undefined;
     }
@@ -3972,6 +3537,12 @@ class Parser {
         this.expectWord('REPLICA');
         return 'SYSTEM SYNC REPLICA';
       }
+      for (const action of ['DROP', 'RESTART', 'RESTORE']) {
+        if (!this.consumeWord(action)) continue;
+        this.expectWord('REPLICA');
+        return `SYSTEM ${action} REPLICA`;
+      }
+      if (this.consumeWord('VIEWS')) return 'SYSTEM VIEWS';
       return 'SYSTEM ' + this.backgroundAction();
     }
     if (first.toUpperCase() === 'ALL') this.consumeWord('PRIVILEGES');
@@ -3987,7 +3558,8 @@ class Parser {
       privilege === 'ACCESS MANAGEMENT' || privilege === 'CLUSTER' || privilege === 'REMOTE' || privilege === 'FILE' || privilege === 'ALL' ||
       privilege === 'CREATE DICTIONARY' || privilege === 'DROP DICTIONARY' || privilege === 'DICTGET' ||
       privilege === 'CREATE FUNCTION' || privilege === 'DROP FUNCTION' ||
-      privilege === 'SYSTEM RELOAD DICTIONARY' || privilege === 'SYSTEM SYNC REPLICA' || privilege === 'SYSTEM' ||
+      privilege === 'SYSTEM RELOAD DICTIONARY' || privilege === 'SYSTEM SYNC REPLICA' || privilege === 'SYSTEM VIEWS' ||
+      privilege === 'SYSTEM DROP REPLICA' || privilege === 'SYSTEM RESTART REPLICA' || privilege === 'SYSTEM RESTORE REPLICA' || privilege === 'SYSTEM' ||
       BACKGROUND_ACTIONS.some((action) => privilege === 'SYSTEM ' + action)
     ) return privilege as AccessPrivilege;
     throw this.error(`Unsupported privilege ${value}`);
@@ -4011,7 +3583,7 @@ class Parser {
   private identifier(): string {
     const token = this.peek();
     if (token.kind !== 'word' && token.kind !== 'quotedIdentifier') {
-      throw this.error(`Expected an identifier, received ${JSON.stringify(token.text)}`);
+      throw this.error('Expected an identifier');
     }
     this.position += 1;
     return token.text;
@@ -4048,15 +3620,6 @@ class Parser {
     if (!this.consumeWord('IF')) return false;
     this.expectWord('EXISTS');
     return true;
-  }
-
-  private peekOperator(): string | undefined {
-    const token = this.peek();
-    if (token.kind === 'operator') return token.text;
-    if (token.kind === 'word' && ['AND', 'OR'].includes(token.text.toUpperCase())) {
-      return token.text;
-    }
-    return undefined;
   }
 
   private matchWord(word: string): boolean {
@@ -4096,9 +3659,13 @@ class Parser {
   }
 
   finish(): void {
-    this.consumeSymbol(';');
+    const end = this.peek();
+    if (this.consumeSymbol(';')) {
+      while (this.consumeSymbol(';'));
+      if (!this.isEof()) throw multiStatementError(this.sourceSql, end.position);
+    }
     if (!this.isEof()) {
-      throw this.error(`Unexpected token ${JSON.stringify(this.peek().text)}`);
+      throw this.error('Unexpected token');
     }
   }
 
@@ -4111,29 +3678,42 @@ class Parser {
   }
 
   error(message: string): Error {
-    return new Error(`${message} at position ${this.peek().position}`);
+    return syntaxError(this.sourceSql, this.tokens, this.peek(), message);
   }
 }
 
+/** Priorities of the operators, in the order of ClickHouse's own table. */
+const PRECEDENCE = {
+  conditional: 2, or: 3, and: 4, not: 5, is: 6, between: 7, comparison: 9, concat: 10, additive: 11, multiplicative: 12,
+} as const;
+
+const MATCH_OPERATORS: Readonly<Record<string, string>> = {
+  '<=>': 'isNotDistinctFrom', '~': 'match', '!~': 'notMatch', '~*': 'matchCaseInsensitive', '!~*': 'notMatchCaseInsensitive',
+};
+
+/** Functions that ClickHouse always prints with one spelling. */
+const PRINTED_AS: Readonly<Record<string, string>> = {
+  ltrim: 'trimLeft', rtrim: 'trimRight', trim: 'trimBoth', substring: 'substring', position: 'position',
+};
+
 function operatorPrecedence(operator: string): number {
-  switch (operator.toUpperCase()) {
-    case 'OR': return 1;
-    case 'AND': return 2;
-    case '=':
-    case '==':
-    case '!=':
-    case '<>':
-    case '<':
-    case '<=':
-    case '>':
-    case '>=': return 3;
-    case '+':
-    case '-': return 4;
-    case '*':
-    case '/':
-    case '%': return 5;
+  switch (operator) {
+    case '=': case '==': case '!=': case '<>': case '<': case '<=': case '>': case '>=': return PRECEDENCE.comparison;
+    case '+': case '-': return PRECEDENCE.additive;
+    case '*': case '/': case '%': return PRECEDENCE.multiplicative;
     default: return -1;
   }
+}
+
+/** The number in a LIMIT or OFFSET clause, or undefined if it has to be computed. */
+function rowCount(expression: Expression): number | undefined {
+  return expression.kind === 'literal' && expression.dataType === undefined && typeof expression.value === 'number' &&
+    Number.isSafeInteger(expression.value) && expression.value >= 0 ? expression.value : undefined;
+}
+
+function functionCall(name: string, args: readonly Expression[]): Expression {
+  const lowerCase = name.toLowerCase();
+  return { kind: 'function', name: lowerCase, arguments: args, ...(lowerCase === name ? {} : { originalName: name }) };
 }
 
 function lambdaParameters(expression: Expression): readonly string[] | undefined {
@@ -4156,27 +3736,47 @@ function isCastLiteral(expression: Expression): boolean {
     expression.arguments.every(isCastLiteral);
 }
 
-function parseNumber(text: string): number | bigint {
-  if (/[.eE]/.test(text)) {
-    const value = Number(text);
-    if (!Number.isFinite(value)) throw new Error(`Number is outside the supported range: ${text}`);
-    return value;
-  }
-  const integer = BigInt(text);
-  if (integer > (1n << 64n) - 1n) {
-    const value = Number(text);
-    if (!Number.isFinite(value)) throw new Error(`Number is outside the supported range: ${text}`);
-    return value;
-  }
-  if (integer <= BigInt(Number.MAX_SAFE_INTEGER) && integer >= BigInt(Number.MIN_SAFE_INTEGER)) {
-    return Number(integer);
-  }
-  return integer;
+/** Decimal text of a floating-point literal, or undefined for an integer. */
+function floatText(text: string): string | undefined {
+  const plain = text.replaceAll('_', '');
+  if (/^0[xXbB]/.test(plain)) return /[.pP]/.test(plain) ? String(radixFloat(plain)).replace('e+', 'e') : undefined;
+  return /[.eE]/.test(plain) ? plain : undefined;
 }
 
-function windowFrameBoundPosition(bound: WindowFrameBound): number {
-  if (bound.kind === 'unbounded') return bound.direction === 'PRECEDING' ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY;
-  if (bound.kind === 'currentRow') return 0;
-  if (bound.kind === 'interval') return 0;
-  return bound.direction === 'PRECEDING' ? -bound.offset : bound.offset;
+/** Value of a binary or hexadecimal literal with a point or an exponent, such as 0x1.8p1. */
+function radixFloat(text: string): number {
+  const radix = /^0[xX]/.test(text) ? 16 : 2;
+  const [mantissa = '', exponent = '0'] = text.slice(2).split(/[pP]/);
+  const [whole = '', fraction = ''] = mantissa.split('.');
+  const digits = Number(BigInt(`${text.slice(0, 2)}${whole}${fraction}` || '0'));
+  return digits * radix ** -fraction.length * 2 ** Number(exponent || '0');
+}
+
+function finalError({ tableFunction }: { readonly tableFunction?: SelectTableFunction }): ClickHouseError {
+  if (tableFunction === undefined) return new ClickHouseError('UNSUPPORTED_METHOD', 'Table expression modifiers FINAL are not supported for subquery.');
+  return 'kind' in tableFunction ? new ClickHouseError('NOT_IMPLEMENTED', 'FINAL is not supported for this table function')
+    : new ClickHouseError('ILLEGAL_FINAL', "Storage SystemNumbers doesn't support FINAL.");
+}
+
+function parseNumber(text: string): number | bigint {
+  const float = floatText(text);
+  if (float !== undefined) {
+    const value = Number(float);
+    if (!Number.isFinite(value)) throw new ClickHouseError('SYNTAX_ERROR', `Syntax error: number ${text} is outside the supported range`);
+    return value;
+  }
+  const integer = BigInt(text.replaceAll('_', '').replace(/^0+(?=\d+$)/, ''));
+  if (integer > (1n << 64n) - 1n) return Number(integer);
+  return integer <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(integer) : integer;
+}
+
+/** caseWithExpression(value, when, then, …, otherwise) is another way to write CASE value WHEN … END. */
+function caseWithOperand(args: readonly Expression[]): Expression {
+  if (args.length < 4 || args.length % 2 !== 0) {
+    throw new ClickHouseError('BAD_ARGUMENTS',
+      'Function caseWithExpression expects an even number of arguments: (expr, when1, then1, ..., else)');
+  }
+  const branches = [];
+  for (let index = 1; index < args.length - 1; index += 2) branches.push({ condition: args[index]!, result: args[index + 1]! });
+  return { kind: 'case', operand: args[0]!, branches, elseExpression: args.at(-1)!, displayName: 'caseWithExpression' };
 }

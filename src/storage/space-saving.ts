@@ -1,4 +1,5 @@
 import { bfloat16Value } from './bfloat16.js';
+import { partialSort, selectNth } from './partial-sort.js';
 
 const MASK64 = 0xffff_ffff_ffff_ffffn;
 const MAX_ALPHA = 0xffff_ffffn;
@@ -93,7 +94,8 @@ function rank(a: Counter, b: Counter): number {
 
 function truncate(state: SpaceSavingState, config: SpaceSavingConfig): void {
   if (state.counters.size < Math.max(64, config.capacity * 2)) return;
-  const sorted = [...state.counters.entries()].sort((a, b) => rank(a[1], b[1]));
+  const sorted = [...state.counters.entries()];
+  selectNth(sorted, config.capacity, (a, b) => rank(a[1], b[1]) < 0);
   state.counters = new Map(sorted.slice(0, config.capacity));
   const mask = BigInt(spaceSavingAlphaSize(config.capacity) - 1);
   for (const [, counter] of sorted.slice(config.capacity)) {
@@ -154,7 +156,9 @@ export function mergeSpaceSaving(left: SpaceSavingState, right: SpaceSavingState
 }
 
 export function topSpaceSaving(state: SpaceSavingState, count: number): readonly Counter[] {
-  return [...state.counters.values()].sort(rank).slice(0, count);
+  const counters = [...state.counters.values()];
+  partialSort(counters, count, (a, b) => rank(a, b) < 0);
+  return counters.slice(0, count);
 }
 
 function writeVar(value: bigint): Buffer {

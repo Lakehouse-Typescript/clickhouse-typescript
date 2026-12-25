@@ -44,7 +44,7 @@ test('array search returns matching values, defaults and one-based positions', a
 
 test('array search validates lambda inputs and parallel array lengths', async () => {
   await withEngine(async (engine) => {
-    await assert.rejects(engine.execute('SELECT arrayFirst([1,2])'), /lambda/);
+    await assert.rejects(engine.execute('SELECT arrayFirst([1,2])'), /passed 1, should be at least 2/);
     await assert.rejects(engine.execute('SELECT arrayLastIndex((x,y)->x>0,[1],[1,2])'), /same size/);
     const result = await engine.execute("SELECT arrayFirst(x->x='z',['a','b']) AS value");
     assert.deepEqual(result.rows[0], { value: '' });

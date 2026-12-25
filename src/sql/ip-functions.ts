@@ -1,19 +1,27 @@
 import { isIP } from 'node:net';
+import { ClickHouseError } from '../error-definitions.js';
 import {
   decodeAddressValue, encodeAddressValue, formatAddressValue, formatIPv6, normalizeAddressValue, parseIPv6Address,
-  parseIPv4Address, parseIPv6OrIPv4Address,
 } from '../storage/address-types.js';
 import { isFixedStringDataType, trimFixedStringPadding } from '../storage/fixed-string.js';
 import {
-  isDataType, isLowCardinalityDataType, isNullableDataType, lowCardinalityElementDataType, type DataType,
+  isArrayDataType, isDataType, isLowCardinalityDataType, isMapDataType, isNullableDataType, isTupleDataType, lowCardinalityElementDataType,
+  type DataType,
 } from '../storage/types.js';
+import { textConversionOnly, wrongCount, wrongDefaultType } from './call-errors.js';
+import { compositeRefusal } from './composite-casts.js';
+import { scalarCast } from './scalar-casts.js';
+
+function requireText(name: string, type: DataType): void {
+  const plain = unwrap(type);
+  if (plain !== 'String' && !isFixedStringDataType(plain)) throw textConversionOnly(name, type);
+}
 
 const names = new Set([
   'isipv4string', 'isipv6string', 'ipv4stringtonum', 'ipv4stringtonumordefault', 'ipv4stringtonumornull',
   'ipv6stringtonum', 'ipv6stringtonumordefault', 'ipv6stringtonumornull', 'ipv4numtostring',
   'ipv4numtostringclassc', 'ipv6numtostring', 'ipv4toipv6', 'ipv4cidrtorange', 'ipv6cidrtorange',
   'cutipv6', 'macnumtostring', 'macstringtonum', 'macstringtooui', 'isipaddressinrange',
-  'toipv4', 'toipv6',
   'toipv4ordefault', 'toipv4ornull', 'toipv4orzero', 'toipv6ordefault', 'toipv6ornull', 'toipv6orzero',
 ]);
 
@@ -35,11 +43,13 @@ export function ipFunctionType(
   const cidr = name.endsWith('cidrtorange');
   const range = name === 'isipaddressinrange';
   const cut = name === 'cutipv6';
-  const plain = name === 'toipv4' || name === 'toipv6';
-  const conversion = name.startsWith('toipv') && !plain;
+  const conversion = name.startsWith('toipv');
   const customDefault = conversion && name.endsWith('ordefault');
-  if (hasParameters || (customDefault ? types.length < 1 || types.length > 2 :
-    types.length !== (cut ? 3 : cidr || range ? 2 : 1))) throw new Error('Invalid arguments for ' + name);
+  const expected = cut ? 3 : cidr || range ? 2 : 1;
+  if (hasParameters || types.length < expected || types.length > expected + Number(customDefault)) {
+    if (/or(?:null|zero)$/.test(name) && conversion && types.length === 2 && types[0] !== undefined && types[0] !== 'Nullable(Nothing)') requireText(name, types[0]);
+    throw wrongCount(name, types.length, customDefault ? '1 or 2' : String(expected));
+  }
   if (types.some((type) => type === undefined)) return undefined;
   const first = unwrap(types[0]!);
   const second = types[1] === undefined ? undefined : unwrap(types[1]);
@@ -51,21 +61,16 @@ export function ipFunctionType(
   }
   if (customDefault) {
     const target = name.startsWith('toipv4') ? 'IPv4' : 'IPv6';
-    if (types[1] !== undefined && types[1] !== target) throw new Error(name + ' expects a default of type ' + target);
+    if (types[1] !== undefined && types[1] !== target) throw wrongDefaultType(target, types[1]);
+    refuseAddressSource(first, target);
     return isLowCardinalityDataType(types[0]!) ? ('LowCardinality(' + target + ')') as DataType : target;
   }
   if (types.includes('Nullable(Nothing)')) return 'Nullable(Nothing)';
-  const unsigned4 = /^(?:UInt8|UInt16|UInt32)$/.test(first);
+  const unsigned4 = /^(?:Bool|UInt8|UInt16|UInt32)$/.test(first);
   const fixed16 = first === 'FixedString(16)';
   let result: string;
-  if (plain) {
-    const numeric = name === 'toipv4' && /^(?:UInt(?:8|16|32|64)|Bool)$/.test(first);
-    if (first !== 'String' && !isFixedStringDataType(first) && first !== 'IPv4' && first !== 'IPv6' && !numeric) {
-      throw new Error(name + ' received an unsupported address type');
-    }
-    result = name === 'toipv4' ? 'IPv4' : 'IPv6';
-  } else if (conversion) {
-    if (first !== 'String' && !isFixedStringDataType(first)) throw new Error(name + ' expects a String');
+  if (conversion) {
+    requireText(name, types[0]!);
     result = name.startsWith('toipv4') ? 'IPv4' : 'IPv6';
   } else if (name === 'isipv4string' || name === 'isipv6string' || name.startsWith('ipv') && name.includes('stringtonum')) {
     if (first !== 'String' && !(name.startsWith('ipv6stringtonum') && isFixedStringDataType(first))) {
@@ -81,7 +86,9 @@ export function ipFunctionType(
   } else if (name === 'ipv4numtostring' || name === 'ipv4numtostringclassc' ||
       name === 'ipv4toipv6' || name === 'ipv4cidrtorange') {
     if (first !== 'IPv4' && (!unsigned4 || name === 'ipv4toipv6' && first !== 'UInt32')) {
-      throw new Error(name + ' received an invalid IPv4 argument');
+      throw new ClickHouseError('ILLEGAL_TYPE_OF_ARGUMENT', name.startsWith('ipv4numtostring')
+        ? `Illegal type ${types[0]} of first argument of function ${name}, expected IPv4 or UInt8 or UInt16 or UInt32`
+        : `Illegal type ${types[0]} of argument of function ${name}`);
     }
     result = name.startsWith('ipv4numtostring') ? 'String' : name === 'ipv4cidrtorange' ? 'Tuple(IPv4, IPv4)' :
       first === 'IPv4' ? 'IPv6' : 'FixedString(16)';
@@ -89,7 +96,7 @@ export function ipFunctionType(
     if (first !== 'IPv6' && !fixed16) throw new Error(name + ' expects IPv6 or FixedString(16)');
     result = name === 'ipv6cidrtorange' ? 'Tuple(IPv6, IPv6)' : 'String';
   }
-  if (cidr && second !== 'UInt8') throw new Error(name + ' expects a UInt8 prefix');
+  if (cidr && second !== 'UInt8' && second !== 'Bool') throw new Error(name + ' expects a UInt8 prefix');
   if (cut && (second !== 'UInt8' || unwrap(types[2]!) !== 'UInt8')) throw new Error(name + ' expects UInt8 tail lengths');
   if (name.endsWith('ornull') || types.some((type) => type !== undefined && nullable(type))) result = 'Nullable(' + result + ')';
   if (isLowCardinalityDataType(types[0]!)) result = 'LowCardinality(' + result + ')';
@@ -138,14 +145,16 @@ function parseConversionIPv4(input: string, ipv6: boolean): bigint | undefined {
 function parseAddress(value: string): { readonly version: 4 | 6; readonly value: bigint } {
   if (isIP(value) === 4) return { version: 4, value: normalizeAddressValue('IPv4', value) & 0xffffffffn };
   const address = parseIPv6Address(value);
-  if (address === undefined) throw new Error('Neither IPv4 nor IPv6 address: ' + value);
+  if (address === undefined) throw new ClickHouseError('CANNOT_PARSE_TEXT', `Neither IPv4 nor IPv6 address: '${value}'`);
   return { version: 6, value: address };
 }
 
 function addressInRange(values: readonly unknown[], types: readonly DataType[]): number {
   const cidr = text(values[1]);
   const slash = cidr.indexOf('/');
-  if (slash <= 0) throw new Error('Invalid CIDR: ' + cidr);
+  if (typeof values[0] === 'string') parseAddress(values[0]);
+  if (slash < 0) throw new ClickHouseError('CANNOT_PARSE_TEXT', `The text does not contain '/': ${cidr}`);
+  if (slash === 0) throw new Error('Invalid CIDR: ' + cidr);
   const network = parseAddress(cidr.slice(0, slash));
   const prefixText = cidr.slice(slash + 1);
   const width = network.version === 4 ? 32 : 128;
@@ -172,6 +181,17 @@ function macNumber(input: Buffer, oui: boolean): bigint {
   return result;
 }
 
+/** Throws for a type that has no conversion to addresses at all. */
+function refuseAddressSource(source: DataType, target: 'IPv4' | 'IPv6'): void {
+  if (isArrayDataType(source) || isTupleDataType(source) || isMapDataType(source)) throw compositeRefusal(source, target);
+  if (source === 'String' || source === 'Nothing') return;
+  if (isFixedStringDataType(source)) {
+    if (target === 'IPv4') throw new ClickHouseError('ILLEGAL_COLUMN', `Illegal column type ${source}. Expected String`);
+    return;
+  }
+  scalarCast(source, target, true);
+}
+
 export function evaluateIpFunction(name: string, values: readonly unknown[], types: readonly DataType[]): unknown {
   if (name === 'isipaddressinrange') return addressInRange(values, types);
   if (name === 'toipv4ordefault' || name === 'toipv6ordefault') {
@@ -180,24 +200,8 @@ export function evaluateIpFunction(name: string, values: readonly unknown[], typ
     return castAddress(values[0], types[0]!, type) ?? fallback;
   }
   if (values.some((value) => value === null)) return null;
+  values = values.map((value) => typeof value === 'boolean' ? Number(value) : value);
   const value = values[0];
-  if (name === 'toipv4' || name === 'toipv6') {
-    const target = name === 'toipv4' ? 'IPv4' : 'IPv6';
-    const source = unwrap(types[0]!);
-    if (source === target || source === 'IPv4' && target === 'IPv6') return value;
-    if (source === 'IPv6' && target === 'IPv4') {
-      if ((value as bigint) >> 32n === 0xffffn) return value;
-      throw new Error('IPv6 address is not in the IPv4 mapping block');
-    }
-    if (target === 'IPv4' && /^(?:UInt(?:8|16|32|64)|Bool)$/.test(source)) {
-      return (0xffffn << 32n) | BigInt.asUintN(32, BigInt(value as number | bigint | boolean));
-    }
-    if (source === 'FixedString(16)' && target === 'IPv6') return ipv6Value(value, types[0]!);
-    const input = isFixedStringDataType(source) ? trimFixedStringPadding(bytes(value)).toString('utf8') : text(value);
-    const address = target === 'IPv4' ? parseIPv4Address(input) : parseIPv6OrIPv4Address(input);
-    if (address === undefined) throw new Error('Invalid ' + target + ' value');
-    return address;
-  }
   if (name === 'isipv4string') return Number(isIP(text(value)) === 4);
   if (name === 'isipv6string') return Number(parseIPv6Address(text(value)) !== undefined);
   if (name === 'macstringtonum' || name === 'macstringtooui') return macNumber(bytes(value), name === 'macstringtooui');

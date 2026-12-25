@@ -56,13 +56,13 @@ test('compact JSON input maps names, checks types, and reads string values', asy
       '[42, "hello", [1,2], [3,"x"], null]\n');
     await assert.rejects(engine.execute('INSERT INTO t FORMAT JSONCompactEachRowWithNamesAndTypes', {
       inputData: '["n"]\n["UInt8"]\n[1]\n',
-    }), /expected UInt64/);
+    }), /Type of 'n' must be UInt64, not UInt8/);
     await assert.rejects(engine.execute('INSERT INTO t SETTINGS input_format_skip_unknown_fields=0 FORMAT JSONCompactEachRowWithNames', {
       inputData: '["extra"]\n[1]\n',
-    }), /Unknown column extra/);
+    }), /Unknown field found in format header: 'extra' at position 0/);
     await assert.rejects(engine.execute('INSERT INTO t FORMAT JSONCompactEachRowWithNames', {
       inputData: '["n", "n"]\n[1,2]\n',
-    }), /repeats/);
+    }), /Duplicate field found while parsing format header: n/);
     await engine.execute('CREATE TABLE u (a String,b String) ENGINE=Memory');
     await engine.execute('INSERT INTO u SETTINGS input_format_with_names_use_header=0,input_format_with_types_use_header=0 FORMAT JSONCompactEachRowWithNamesAndTypes', {
       inputData: '["b", "a"]\n["UInt8", "UInt8"]\n["first", "second"]\n',
@@ -88,13 +88,13 @@ test('compact JSON input handles scalar conversions and preserves raw string fie
       '[42, 1, true, null, 0, "1.2500", "[ 1, 2 ]", "{ \\"a\\" : 1 }"]\n');
     await assert.rejects(engine.execute('INSERT INTO t SETTINGS input_format_json_read_arrays_as_strings=0 FORMAT JSONCompactEachRow', {
       inputData: '[1,2,true,null,0,"x",[1],"x"]\n',
-    }), /Cannot read/);
+    }), /Cannot parse JSON String value here: \[1\]/);
     await assert.rejects(engine.execute('INSERT INTO t SETTINGS input_format_null_as_default=0 FORMAT JSONCompactEachRow', {
       inputData: '[null,2,true,null,0,"x","x","x"]\n',
     }));
     await assert.rejects(engine.execute('INSERT INTO t FORMAT JSONCompactEachRow', {
       inputData: '[1,2,"true",null,0,"x","x","x"]\n',
-    }), /Invalid Bool/);
+    }), /Invalid boolean value/);
   });
 });
 

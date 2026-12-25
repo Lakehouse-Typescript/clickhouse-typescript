@@ -1,0 +1,55 @@
+# porter
+group v aeiouy
+group v_WXY Yaeiouwxy
+among 0 3: s
+among 0 2: ies
+among 0 1: sses
+among 0 -1: ss
+strings 0 ss|i|
+among 1 3: ""
+among 1 2: bb dd ff gg mm nn pp rr tt
+among 1 1: bl at iz
+among 2 2: ed ing
+among 2 1: eed
+among 3 3: anci
+among 3 2: enci
+among 3 4: abli
+among 3 6: eli
+among 3 9: alli aliti alism
+among 3 11: ousli ousness
+among 3 5: entli
+among 3 13: biliti
+among 3 12: iviti iveness
+among 3 1: tional
+among 3 8: ational ation ator
+among 3 7: ization izer
+among 3 10: fulness
+strings 3 tion|ence|ance|able|ent|e|ize|ate|al|ful|ous|ive|ble
+among 4 2: icate iciti ical
+among 4 3: ative ful ness
+among 4 1: alize
+strings 4 al|ic|
+among 5 1: ic ance ence able ible ate ive ize iti al ism er ous ant ent ment ement ou
+among 5 2: ion
+shortv: if !outb(v_WXY) fail if !inb(v) fail is outb(v)
+R1: is I_p1<=c
+R2: is I_p2<=c
+Step_1a: ket=c x=findb(0) if x==0 fail bra=c if x>0 pick(0) done
+Step_1b: ket=c x=findb(2) if x==0 fail bra=c if x==1 {if !R1() fail set("ee")} else {v1=end-c if !gooutb(v) fail c=c-1 c=end-v1
+  del() v2=end-c x=findb(1) c=end-v2 if x==1 {vc=c insert(c c "e") c=vc} else if x==2 {ket=c if c<=begin fail c=c-1 bra=c del()}
+  else {if c!=I_p1 fail v3=end-c if !shortv() fail c=end-v3 vc=c insert(c c "e") c=vc}} done
+Step_1c: ket=c loop{@0{if !eqb("y") @0 break} if !eqb("Y") fail break} bra=c if !gooutb(v) fail c=c-1 set("i") done
+Step_2: ket=c x=findb(3) if x==0 fail bra=c if !R1() fail pick(3) done
+Step_3: ket=c x=findb(4) if x==0 fail bra=c if !R1() fail pick(4) done
+Step_4: ket=c x=findb(5) if x==0 fail bra=c if !R2() fail if x==1 del() else {loop{@0{if !eqb("s") @0 break} if !eqb("t") fail
+  break} del()} done
+Step_5a: ket=c if !eqb("e") fail bra=c loop{@0{if !R2() @0 break} if !R1() fail v1=end-c @0{if !shortv() @0 fail} c=end-v1
+  break} del() done
+Step_5b: ket=c if !eqb("l") fail bra=c if !R2() fail if !eqb("l") fail del() done
+stem: Y_found=0 v1=c @0{bra=c if !eq("y") @0 ket=c set("Y") Y_found=1} c=v1 v2=c @0{loop{v3=c @1{loop{v4=c @2{if !in(v) @2 bra=c
+  if !eq("y") @2 ket=c c=v4 break} c=v4 if c>=end @1 c=c+1} set("Y") Y_found=1 next} c=v3 break}} c=v2 I_p1=end I_p2=end v5=c
+  @0{if !goout(v) @0 c=c+1 if !goin(v) @0 c=c+1 I_p1=c if !goout(v) @0 c=c+1 if !goin(v) @0 c=c+1 I_p2=c} c=v5 begin=c c=end
+  v6=end-c Step_1a() c=end-v6 v7=end-c Step_1b() c=end-v7 v8=end-c Step_1c() c=end-v8 v9=end-c Step_2() c=end-v9 v10=end-c
+  Step_3() c=end-v10 v11=end-c Step_4() c=end-v11 v12=end-c Step_5a() c=end-v12 v13=end-c Step_5b() c=end-v13 c=begin v14=c
+  @0{if !Y_found @0 loop{v15=c @1{loop{v16=c @2{bra=c if !eq("Y") @2 ket=c c=v16 break} c=v16 if c>=end @1 c=c+1} set("y") next}
+  c=v15 break}} c=v14 done

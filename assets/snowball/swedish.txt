@@ -1,0 +1,26 @@
+# swedish
+group v aeiouyäåö
+group s_ending bcdfghjklmnoprtvy
+group ost_ending iklnprtuv
+among 0 -1: fab h pak rak stak kom iet cit dit alit ilit mit nit pit rit sit tit uit ivit kvit xit
+among 1 1: a arna erna heterna orna ad e ade ande arne are aste en anden aren heten ern ar er heter or as arnas ernas ornas es
+among 1 1: ades andes ens arens hetens erns at andet het ast
+among 1 2: s
+among 1 3: et
+among 2 -1: dd gd nn dt gt kt tt
+among 3 1: ig lig els
+among 3 3: fullt
+among 3 2: öst
+mark_regions: I_p1=end v1=c if c+3>end fail c=c+3 vI_x=c c=v1 if !goout(v) fail c=c+1 if !goin(v) fail c=c+1 I_p1=c @0{if
+  I_p1>=vI_x @0 I_p1=vI_x} done
+et_condition: v1=end-c if !outb(v) fail if !inb(v) fail if c<=begin fail c=end-v1 v2=end-c @0{if findb(0)==0 @0 fail} c=end-v2
+  done
+main_suffix: if c<I_p1 fail v2=begin begin=I_p1 ket=c x=findb(1) if x==0 {begin=v2 fail} bra=c begin=v2 if x==1 del() else if
+  x==2 {loop{v3=end-c @0{if !eqb("et") @0 if !et_condition() @0 bra=c break} c=end-v3 if !inb(s_ending) fail break} del()} else
+  {if !et_condition() fail del()} done
+consonant_pair: if c<I_p1 fail v2=begin begin=I_p1 v3=end-c if findb(2)==0 {begin=v2 fail} c=end-v3 ket=c if c<=begin {begin=v2
+  fail} c=c-1 bra=c del() begin=v2 done
+other_suffix: if c<I_p1 fail v2=begin begin=I_p1 ket=c x=findb(3) if x==0 {begin=v2 fail} bra=c begin=v2 if x==1 del() else if
+  x==2 {if !inb(ost_ending) fail set("ös")} else set("full") done
+stem: v1=c mark_regions() c=v1 begin=c c=end v2=end-c main_suffix() c=end-v2 v3=end-c consonant_pair() c=end-v3 v4=end-c
+  other_suffix() c=end-v4 c=begin done

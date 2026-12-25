@@ -44,11 +44,11 @@ test('Null discards rows after forwarding inserts to materialized views', async 
     await engine.execute('ALTER TABLE empty_clone ADD COLUMN extra UInt16 DEFAULT 9');
     assert.deepEqual((await engine.execute('DESCRIBE empty_clone')).rows.map((row) => row.name), ['id', 'value', 'extra']);
     await assert.rejects(() => engine.execute('SELECT count() FROM raw FINAL'), /FINAL/);
-    await assert.rejects(() => engine.execute('TRUNCATE TABLE raw'), /TRUNCATE/);
+    await assert.rejects(() => engine.execute('TRUNCATE TABLE raw'), /Truncate is not supported by storage Null/);
     await assert.rejects(() => engine.execute('OPTIMIZE TABLE raw FINAL'), /not supported/);
     await assert.rejects(() => engine.execute('ALTER TABLE raw DELETE WHERE id=1'), /support mutations/);
     await assert.rejects(() => engine.execute('CREATE TABLE invalid_null (id UInt8) ENGINE=Null(1)'));
-    await assert.rejects(() => engine.execute('INSERT INTO raw VALUES (999, \'bad\')'));
+    await assert.rejects(() => engine.execute('INSERT INTO raw VALUES (\'x\', \'bad\')'));
   });
 });
 

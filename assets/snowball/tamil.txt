@@ -1,0 +1,97 @@
+# tamil
+among 0 3: வு
+among 0 4: வூ
+among 0 2: வொ
+among 0 1: வோ
+strings 0 ஓ|ஒ|உ|ஊ
+among 1 -1: க ங ச ஞ த ந ப ம ய வ
+among 2 -1: ி ீ ை
+among 3 -1: ா ி ீ ு ூ ெ ே ை
+among 4 2: ""
+among 4 1: ை ்
+strings 4 |ம்
+among 5 1: ந்த ய வ ந்த் ந் வ்
+among 5 8: னு
+among 5 7: ுக் ுக்க்
+among 5 3: ட்க் ட்ப்
+among 5 4: ற்க் ன்ற்
+among 5 9: ங்
+among 5 5: ட்ட்
+among 5 6: த்த்
+among 5 2: ய்
+among 6 -1: க ச ட த ப ற
+among 7 -1: க ச ட த ப ற
+among 8 -1: ஞ ண ந ன ம ய ர ல ள ழ வ
+among 9 -1: ா ி ீ ு ூ ெ ே ை ்
+among 10 -1: அ இ உ
+among 11 -1: க ங ச ஞ த ந ப ம ய வ
+among 12 -1: க ச ட த ப ற
+among 13 4: கள்
+among 13 1: ுங்கள்
+among 13 3: ட்கள்
+among 13 2: ற்கள்
+among 14 -1: ா ே ோ
+among 15 -1: பி வி
+among 16 -1: ா ி ீ ு ூ ெ ே ை
+among 17 3: பட்ட பட்டண தான படிதான குரிய படி பற்றி படு விடு பட்டு விட்டு பட்டது ெல்லாம்
+among 17 1: ென ாகிய ுடைய ுள்ள ாகி ின்றி ென்று ுடை ில்லை ுடன் ிடம் ெனும்
+among 17 2: ல்ல
+among 18 -1: ா ி ீ ு ூ ெ ே ை
+among 19 -1: ா ி ீ ு ூ ெ ே ை
+among 20 2: விட ொடு ோடு ிருந்து ின்று ுடை ிற் ாமல் ால் ில் ுள்
+among 20 7: ீ
+among 20 6: து
+among 20 1: னை கண் முன் மேற் மேல் கீழ்
+among 20 3: ின்
+among 20 4: ிடம்
+among 20 5: ல்
+among 21 -1: க ச ட த ப ற
+among 22 -1: க ச ட த ப ற
+among 23 -1: அ ஆ இ ஈ உ ஊ எ ஏ ஐ ஒ ஓ ஔ
+among 24 -1: ா ி ீ ு ூ ெ ே ை
+among 25 1: க த ன ப ய படு ிற்று னை வை னன் பன் னான் மின் னென் னம் பம் கும் தும் றும் னர் பர் வர் னார் மார் கொண்டிர் னள் பள் வள்
+among 25 1: னாள்
+among 25 5: ா ேன் ாம் டும் ெம் ேம் ோம் ாய் ீயர் ார் னிர் ீர் ாள்
+among 25 6: கு
+among 25 3: து
+among 25 2: வன்
+among 25 4: ான்
+among 26 -1: கிற கின்ற ாநின்ற கிற் கின்ற் ாநின்ற்
+has_min_length: is length>4
+fix_va_start: bra=c x=find(0) if x==0 fail ket=c pick(0) done
+fix_endings: v1=c @0{loop{v2=c @1{if !fix_ending() @1 next} c=v2 break}} c=v1 done
+remove_question_prefixes: bra=c if !eq("எ") fail if find(1)==0 fail if !eq("்") fail ket=c del() v1=c fix_va_start() c=v1 done
+fix_ending: if length<=3 fail begin=c c=end loop{v1=end-c @0{ket=c x=findb(5) if x==0 @0 bra=c if x==1 del() else if x==2
+  {v2=end-c if findb(2)==0 @0 c=end-v2 del()} else if x==3 set("ள்") else if x==4 set("ல்") else if x==5 set("டு") else if x==6
+  {if !B_found_vetrumai_urupu @0 @1{if !eqb("ை") @1 @0} set("ம்")} else if x==7 set("்") else if x==8 {v3=end-c @1{if
+  findb(3)==0 @1 @0} c=end-v3 del()} else {x=findb(4) pick(4)} break} c=end-v1 ket=c if !eqb("்") fail loop{v4=end-c @0{if
+  findb(6)==0 @0 v5=end-c @1{if !eqb("்") {c=end-v5 @1} if findb(7)==0 {c=end-v5 @1}} bra=c del() break} c=end-v4 @0{if
+  findb(8)==0 @0 bra=c if !eqb("்") @0 del() break} c=end-v4 v6=end-c if findb(9)==0 fail c=end-v6 bra=c del() break} break}
+  c=begin done
+remove_pronoun_prefixes: bra=c if find(10)==0 fail if find(11)==0 fail if !eq("்") fail ket=c del() v1=c fix_va_start() c=v1
+  done
+remove_plural_suffix: begin=c c=end ket=c x=findb(13) if x==0 fail bra=c if x==1 loop{v1=end-c @0{if findb(12)==0 @0 set("ுங்")
+  break} c=end-v1 set("்") break} else if x==2 set("ல்") else if x==3 set("ள்") else del() c=begin done
+remove_question_suffixes: if !has_min_length() fail begin=c c=end v1=end-c @0{ket=c if findb(14)==0 @0 bra=c set("்")} c=end-v1
+  c=begin fix_endings() done
+remove_command_suffixes: if !has_min_length() fail begin=c c=end ket=c if findb(15)==0 fail bra=c del() c=begin done
+remove_um: if !has_min_length() fail begin=c c=end ket=c if !eqb("ும்") fail bra=c set("்") c=begin v1=c fix_ending() c=v1 done
+remove_common_word_endings: if !has_min_length() fail begin=c c=end ket=c x=findb(17) if x==0 fail bra=c if x==1 set("்") else
+  if x==2 {v1=end-c @0{if findb(16)==0 @0 fail} c=end-v1 set("்")} else del() c=begin fix_endings() done
+remove_vetrumai_urupukal: B_found_vetrumai_urupu=0 if !has_min_length() fail begin=c c=end loop{v1=end-c @0{v2=end-c ket=c
+  x=findb(20) if x==0 @0 bra=c if x==1 del() else if x==2 set("்") else if x==3 {@1{if !eqb("ம") @1 @0} set("்")} else if x==4
+  {if length<7 @0 set("்")} else if x==5 {v3=end-c @1{if findb(18)==0 @1 @0} c=end-v3 set("்")} else if x==6 {v4=end-c @1{if
+  findb(19)==0 @1 @0} c=end-v4 del()} else set("ி") c=end-v2 break} c=end-v1 v5=end-c ket=c if !eqb("ை") fail loop{v6=end-c
+  @0{v7=end-c @1{if findb(21)==0 @1 @0} c=end-v7 break} c=end-v6 v8=end-c if findb(22)==0 fail if !eqb("்") fail c=end-v8 break}
+  bra=c set("்") c=end-v5 break} B_found_vetrumai_urupu=1 v9=end-c @0{ket=c if !eqb("ின்") @0 bra=c set("்")} c=end-v9 c=begin
+  fix_endings() done
+remove_tense_suffixes: loop{v1=c @0{if !remove_tense_suffix() @0 next} c=v1 break} done
+remove_tense_suffix: found_a_match=0 if !has_min_length() fail begin=c c=end v1=end-c @0{v2=end-c ket=c x=findb(25) if x==0 @0
+  bra=c if x==1 del() else if x==2 {v3=end-c @1{if findb(23)==0 @1 @0} c=end-v3 del()} else if x==3 {v4=end-c @1{if findb(24)==0
+  @1 @0} c=end-v4 del()} else if x==4 {@1{if !eqb("ச") @1 @0} set("்")} else if x==5 set("்") else {v5=end-c if !eqb("்") @0
+  c=end-v5 del()} found_a_match=1 c=end-v2} c=end-v1 v6=end-c @0{ket=c if findb(26)==0 @0 bra=c del() found_a_match=1} c=end-v6
+  c=begin fix_endings() is found_a_match
+stem: B_found_vetrumai_urupu=0 v1=c fix_ending() c=v1 if !has_min_length() fail v2=c remove_question_prefixes() c=v2 v3=c
+  remove_pronoun_prefixes() c=v3 remove_question_suffixes() v4=c remove_um() c=v4 v5=c remove_common_word_endings() c=v5 v6=c
+  remove_vetrumai_urupukal() c=v6 v7=c remove_plural_suffix() c=v7 v8=c remove_command_suffixes() c=v8 v9=c
+  remove_tense_suffixes() c=v9 done

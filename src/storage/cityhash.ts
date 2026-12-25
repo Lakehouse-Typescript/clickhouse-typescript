@@ -71,6 +71,34 @@ export function cityHash64(data: Buffer): bigint {
   );
 }
 
+/** `std::hash` of libc++ for strings: a later CityHash that differs above 32 bytes. */
+export function standardStringHash(data: Buffer): bigint {
+  const length = data.byteLength;
+  if (length <= 32) return cityHash64(data);
+  if (length <= 64) return hashLen33to64(data, true);
+  let x = fetch64(data, length - 40);
+  let y = add(fetch64(data, length - 16), fetch64(data, length - 56));
+  let z = hashLen16(add(fetch64(data, length - 48), BigInt(length)), fetch64(data, length - 24));
+  let v = weakHash32(data, length - 64, BigInt(length), z);
+  let w = weakHash32(data, length - 32, add(y, K1), x);
+  x = add(multiply(x, K1), fetch64(data, 0));
+  const end = Math.floor((length - 1) / 64) * 64;
+  for (let offset = 0; offset < end; offset += 64) {
+    x = multiply(rotate64(add(x, y, v.low, fetch64(data, offset + 8)), 37), K1);
+    y = multiply(rotate64(add(y, v.high, fetch64(data, offset + 48)), 42), K1);
+    x ^= w.high;
+    y = add(y, v.low, fetch64(data, offset + 40));
+    z = multiply(rotate64(add(z, w.low), 33), K1);
+    v = weakHash32(data, offset, multiply(v.high, K1), add(x, w.low));
+    w = weakHash32(data, offset + 32, add(z, w.high), add(y, fetch64(data, offset + 16)));
+    [z, x] = [x, z];
+  }
+  return hashLen16(
+    add(hashLen16(v.low, w.low), multiply(shiftMix(y), K1), z),
+    add(hashLen16(v.high, w.high), x),
+  );
+}
+
 export function intHash64(value: bigint): bigint {
   let hash = BigInt.asUintN(64, value ^ INT_HASH64_SEED);
   hash ^= hash >> 33n;
@@ -136,13 +164,10 @@ function cityHash128WithSeed(data: Buffer, seed: Hash128): Hash128 {
     high: multiply(rotate64(add(x, fetch64(data, 88)), 53), K1),
   };
 
-  do {
-    [x, y, z, v, w] = hash128Chunk(data, position, x, y, z, v, w);
-    position += 64;
-    [x, y, z, v, w] = hash128Chunk(data, position, x, y, z, v, w);
-    position += 64;
-    remaining -= 128;
-  } while (remaining >= 128);
+  const chunks = Math.floor(remaining / 128) * 2;
+  [x, y, z, v, w] = hash128Chunks(data, chunks, x, y, z, v, w);
+  position += chunks * 64;
+  remaining -= chunks * 64;
 
   y = add(y, multiply(rotate64(w.low, 37), K0), z);
   x = add(x, multiply(rotate64(add(v.low, z), 49), K0));
@@ -164,23 +189,146 @@ function cityHash128WithSeed(data: Buffer, seed: Hash128): Hash128 {
   };
 }
 
-function hash128Chunk(
+const K1_LOW = 0xbe98f273 | 0;
+const K1_HIGH = 0xb492b66f | 0;
+const K1_LOW_0 = 0xf273;
+const K1_LOW_1 = 0xbe98;
+const WORD = 0x1_0000_0000;
+
+/** The high half of a 64-bit product with K1. The low half is Math.imul(low, K1_LOW). */
+function multiplyK1High(low: number, high: number): number {
+  const low0 = low & 0xffff;
+  const low1 = low >>> 16;
+  const middle = (Math.imul(low1, K1_LOW_0) >>> 0) + (Math.imul(low0, K1_LOW_0) >>> 16);
+  const carry = (Math.imul(low0, K1_LOW_1) >>> 0) + middle % 0x1_0000;
+  const product = (Math.imul(low1, K1_LOW_1) >>> 0) + Math.floor(middle / 0x1_0000) + Math.floor(carry / 0x1_0000);
+  return product + Math.imul(low, K1_HIGH) + Math.imul(high, K1_LOW) | 0;
+}
+
+/**
+ * Mixes 64-byte chunks into the state. Every block of a part passes through here, so the 64-bit words are kept as pairs of
+ * 32-bit integers, because arithmetic on bigint values is many times slower.
+ */
+function hash128Chunks(
   data: Buffer,
-  offset: number,
+  count: number,
   x: bigint,
   y: bigint,
   z: bigint,
   v: Hash128,
   w: Hash128,
 ): [bigint, bigint, bigint, Hash128, Hash128] {
-  x = multiply(rotate64(add(x, y, v.low, fetch64(data, offset + 16)), 37), K1);
-  y = multiply(rotate64(add(y, v.high, fetch64(data, offset + 48)), 42), K1);
-  x ^= w.high;
-  y ^= v.low;
-  z = rotate64(z ^ w.low, 33);
-  v = weakHash32(data, offset, v.high * K1 & MASK_64, add(x, w.low));
-  w = weakHash32(data, offset + 32, add(z, w.high), y);
-  return [z, y, x, v, w];
+  const words = new Int32Array(14);
+  const view64 = new DataView(words.buffer);
+  [x, y, z, v.low, v.high, w.low, w.high].forEach((word, index) => { view64.setBigUint64(index * 8, word, true); });
+  const read = (index: number): number => view64.getInt32(index * 4, true);
+  let x0 = read(0);
+  let x1 = read(1);
+  let y0 = read(2);
+  let y1 = read(3);
+  let z0 = read(4);
+  let z1 = read(5);
+  let v0 = read(6);
+  let v1 = read(7);
+  let v2 = read(8);
+  let v3 = read(9);
+  let w0 = read(10);
+  let w1 = read(11);
+  let w2 = read(12);
+  let w3 = read(13);
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  for (let chunk = 0, offset = 0; chunk < count; chunk += 1, offset += 64) {
+    const a0 = view.getInt32(offset, true);
+    const a1 = view.getInt32(offset + 4, true);
+    const a2 = view.getInt32(offset + 8, true);
+    const a3 = view.getInt32(offset + 12, true);
+    const a4 = view.getInt32(offset + 16, true);
+    const a5 = view.getInt32(offset + 20, true);
+    const a6 = view.getInt32(offset + 24, true);
+    const a7 = view.getInt32(offset + 28, true);
+    const b0 = view.getInt32(offset + 32, true);
+    const b1 = view.getInt32(offset + 36, true);
+    const b2 = view.getInt32(offset + 40, true);
+    const b3 = view.getInt32(offset + 44, true);
+    const b4 = view.getInt32(offset + 48, true);
+    const b5 = view.getInt32(offset + 52, true);
+    const b6 = view.getInt32(offset + 56, true);
+    const b7 = view.getInt32(offset + 60, true);
+
+    // x = rotate(x + y + v.low + word(16), 37) * K1 ^ w.high
+    let sum = (x0 >>> 0) + (y0 >>> 0) + (v0 >>> 0) + (a4 >>> 0);
+    let low = sum | 0;
+    let high = x1 + y1 + v1 + a5 + Math.floor(sum / WORD) | 0;
+    let turned = high >>> 5 | low << 27;
+    x1 = multiplyK1High(turned, low >>> 5 | high << 27) ^ w3;
+    x0 = Math.imul(turned, K1_LOW) ^ w2;
+
+    // y = rotate(y + v.high + word(48), 42) * K1 ^ v.low
+    sum = (y0 >>> 0) + (v2 >>> 0) + (b4 >>> 0);
+    low = sum | 0;
+    high = y1 + v3 + b5 + Math.floor(sum / WORD) | 0;
+    turned = high >>> 10 | low << 22;
+    y1 = multiplyK1High(turned, low >>> 10 | high << 22) ^ v1;
+    y0 = Math.imul(turned, K1_LOW) ^ v0;
+
+    // z = rotate(z ^ w.low, 33)
+    low = z0 ^ w0;
+    high = z1 ^ w1;
+    z0 = high >>> 1 | low << 31;
+    z1 = low >>> 1 | high << 31;
+
+    // v = weakHash(words 0 to 24, v.high * K1, x + w.low)
+    sum = (Math.imul(v2, K1_LOW) >>> 0) + (a0 >>> 0);
+    let first = multiplyK1High(v2, v3) + a1 + (sum >= WORD ? 1 : 0) | 0;
+    let firstLow = sum | 0;
+    sum = (x0 >>> 0) + (w0 >>> 0) + (firstLow >>> 0) + (a6 >>> 0);
+    low = sum | 0;
+    high = x1 + w1 + first + a7 + Math.floor(sum / WORD) | 0;
+    let secondLow = low >>> 21 | high << 11;
+    let second = high >>> 21 | low << 11;
+    let startLow = firstLow;
+    let start = first;
+    sum = (firstLow >>> 0) + (a2 >>> 0) + (a4 >>> 0);
+    first = first + a3 + a5 + Math.floor(sum / WORD) | 0;
+    firstLow = sum | 0;
+    sum = (secondLow >>> 0) + ((first >>> 12 | firstLow << 20) >>> 0) + (startLow >>> 0);
+    v2 = sum | 0;
+    v3 = second + (firstLow >>> 12 | first << 20) + start + Math.floor(sum / WORD) | 0;
+    sum = (firstLow >>> 0) + (a6 >>> 0);
+    v0 = sum | 0;
+    v1 = first + a7 + (sum >= WORD ? 1 : 0) | 0;
+
+    // w = weakHash(words 32 to 56, z + w.high, y)
+    sum = (z0 >>> 0) + (w2 >>> 0) + (b0 >>> 0);
+    first = z1 + w3 + b1 + Math.floor(sum / WORD) | 0;
+    firstLow = sum | 0;
+    sum = (y0 >>> 0) + (firstLow >>> 0) + (b6 >>> 0);
+    low = sum | 0;
+    high = y1 + first + b7 + Math.floor(sum / WORD) | 0;
+    secondLow = low >>> 21 | high << 11;
+    second = high >>> 21 | low << 11;
+    startLow = firstLow;
+    start = first;
+    sum = (firstLow >>> 0) + (b2 >>> 0) + (b4 >>> 0);
+    first = first + b3 + b5 + Math.floor(sum / WORD) | 0;
+    firstLow = sum | 0;
+    sum = (secondLow >>> 0) + ((first >>> 12 | firstLow << 20) >>> 0) + (startLow >>> 0);
+    w2 = sum | 0;
+    w3 = second + (firstLow >>> 12 | first << 20) + start + Math.floor(sum / WORD) | 0;
+    sum = (firstLow >>> 0) + (b6 >>> 0);
+    w0 = sum | 0;
+    w1 = first + b7 + (sum >= WORD ? 1 : 0) | 0;
+
+    low = z0;
+    high = z1;
+    z0 = x0;
+    z1 = x1;
+    x0 = low;
+    x1 = high;
+  }
+  const word = (low: number, high: number): bigint => BigInt(high >>> 0) << 32n | BigInt(low >>> 0);
+  return [word(x0, x1), word(y0, y1), word(z0, z1),
+    { low: word(v0, v1), high: word(v2, v3) }, { low: word(w0, w1), high: word(w2, w3) }];
 }
 
 function cityMurmur(data: Buffer, seed: Hash128): Hash128 {
@@ -251,7 +399,7 @@ function hashLen17to32(data: Buffer): bigint {
   );
 }
 
-function hashLen33to64(data: Buffer): bigint {
+function hashLen33to64(data: Buffer, standard = false): bigint {
   const length = data.byteLength;
   let z = fetch64(data, 24);
   let a = add(fetch64(data, 0), multiply(add(BigInt(length), fetch64(data, length - 16)), K0));
@@ -264,7 +412,7 @@ function hashLen33to64(data: Buffer): bigint {
   const vs = add(b, rotate64(a, 31), c);
 
   a = add(fetch64(data, 16), fetch64(data, length - 32));
-  z = fetch64(data, length - 8);
+  z = add(standard ? z : 0n, fetch64(data, length - 8));
   b = rotate64(add(a, z), 52);
   c = rotate64(a, 37);
   a = add(a, fetch64(data, length - 24));
@@ -311,8 +459,8 @@ function shiftMix(value: bigint): bigint {
   return value ^ value >> 47n;
 }
 
-function add(...values: bigint[]): bigint {
-  return values.reduce((sum, value) => sum + value, 0n) & MASK_64;
+function add(first: bigint, second: bigint, third = 0n, fourth = 0n): bigint {
+  return (first + second + third + fourth) & MASK_64;
 }
 
 function subtract(left: bigint, right: bigint): bigint {

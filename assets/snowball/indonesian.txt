@@ -1,0 +1,36 @@
+# indonesian
+group vowel aeiou
+among 0 1: kah lah pun
+among 1 1: nya ku mu
+among 2 2: i
+among 2 1: an
+among 3 1: di me meng ter
+among 3 3: ke peng
+among 3 5: mem
+among 3 2: men
+among 3 6: pem
+among 3 4: pen
+among 4 2: be
+among 4 1: pe
+remove_particle: ket=c if findb(0)==0 fail bra=c del() I_measure=I_measure-1 done
+remove_possessive_pronoun: ket=c if findb(1)==0 fail bra=c del() I_measure=I_measure-1 done
+remove_suffix: ket=c x=findb(2) if x==0 fail bra=c if x==1 loop{v1=end-c @0{if I_prefix==3 @0 if I_prefix==2 @0 if !eqb("k") @0
+  bra=c break} c=end-v1 if I_prefix==1 fail break} else {if I_prefix>2 fail @0{if !eqb("s") @0 fail}} del()
+  I_measure=I_measure-1 done
+remove_first_order_prefix: bra=c x=find(3) if x==0 fail ket=c if x==1 {del() I_prefix=1 I_measure=I_measure-1} else if x==2
+  loop{v1=c @0{if !eq("y") @0 v2=c if !in(vowel) @0 c=v2 ket=c set("s") I_prefix=1 I_measure=I_measure-1 break} c=v1 del()
+  I_prefix=1 I_measure=I_measure-1 break} else if x==3 {del() I_prefix=3 I_measure=I_measure-1} else if x==4 loop{v3=c @0{if
+  !eq("y") @0 v4=c if !in(vowel) @0 c=v4 ket=c set("s") I_prefix=3 I_measure=I_measure-1 break} c=v3 del() I_prefix=3
+  I_measure=I_measure-1 break} else if x==5 {I_prefix=1 I_measure=I_measure-1 loop{v5=c @0{v6=c if !in(vowel) @0 c=v6 set("p")
+  break} c=v5 del() break}} else {I_prefix=3 I_measure=I_measure-1 loop{v7=c @0{v8=c if !in(vowel) @0 c=v8 set("p") break} c=v7
+  del() break}} done
+remove_second_order_prefix: bra=c x=find(4) if x==0 fail if x==1 loop{v1=c @0{if !eq("r") @0 ket=c I_prefix=2 break} c=v1 @0{if
+  !eq("l") @0 ket=c if !eq("ajar") @0 break} c=v1 ket=c I_prefix=2 break} else {loop{v2=c @0{if !eq("r") @0 ket=c break} c=v2
+  @0{if !eq("l") @0 ket=c if !eq("ajar") @0 break} c=v2 ket=c if !out(vowel) fail if !eq("er") fail break} I_prefix=4}
+  I_measure=I_measure-1 del() done
+stem: I_measure=0 v1=c @0{loop{v2=c @1{if !goout(vowel) @1 c=c+1 I_measure=I_measure+1 next} c=v2 break}} c=v1 if I_measure<=2
+  fail I_prefix=0 begin=c c=end v3=end-c remove_particle() c=end-v3 if I_measure<=2 fail v4=end-c remove_possessive_pronoun()
+  c=end-v4 c=begin if I_measure<=2 fail loop{v5=c @0{v6=c if !remove_first_order_prefix() @0 v7=c @1{v8=c if I_measure<=2 @1
+  begin=c c=end if !remove_suffix() @1 c=begin c=v8 if I_measure<=2 @1 if !remove_second_order_prefix() @1} c=v7 c=v6 break}
+  c=v5 v9=c remove_second_order_prefix() c=v9 v10=c @0{if I_measure<=2 @0 begin=c c=end if !remove_suffix() @0 c=begin} c=v10
+  break} done

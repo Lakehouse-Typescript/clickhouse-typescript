@@ -1,5 +1,10 @@
 import { readlinkSync } from 'node:fs';
 import type { TextTokenizer } from './text-tokenizer.js';
+import { ClickHouseError } from '../error-definitions.js';
+import { copyState } from './aggregates/combinators.js';
+import { registeredAggregate, registeredStateInfo, registeredStateType, type AggregateInstance } from './aggregates/registry.js';
+import type { TableDescription, TableSetting } from './table-description.js';
+import type { GroupedTtl } from './ttl-groups.js';
 import { decimalToScaledInteger, decimalTypeInfo, formatDecimalValue } from './decimal.js';
 import { decodeBoolByte, encodeBoolByte } from './bool-byte.js';
 import { formatFloatText, parseFloatText } from './float-text.js';
@@ -12,8 +17,14 @@ import { formatAggregateParameter, isAggregateDecimalParameter, parseAggregatePa
 import { parseSequencePattern } from './sequence-match.js';
 import { bitmapIntegerLayout } from './bitmap.js';
 import { bitmapAggregateOperation } from './bitmap-aggregate.js';
+import { checkVectorAggregate, isVectorIndexType, isVectorValueType } from './numeric-indexed-vector.js';
+import { checkMasksArguments, isMasksFunction } from './time-series-masks.js';
+import {
+  GEOMETRY_VARIANTS, geoTypeLayout, isGeoArrayDataType, isGeoDataType, type GeoArrayDataType, type GeoDataType,
+} from './geo-types.js';
 import { timeSeriesGridGeometry, type TimeSeriesGridGeometry } from './time-series-grid-geometry.js';
 export type { AggregateFunctionParameter } from './aggregate-parameters.js';
+export { isGeoDataType, type GeoDataType } from './geo-types.js';
 import { fixedStringLength, isFixedStringDataType, normalizeFixedStringValue } from './fixed-string.js';
 import type { FixedStringDataType } from './fixed-string.js';
 import { enumCodeForValue, enumDefaultValue, enumTypeInfo, isEnumDataType } from './enums.js';
@@ -33,7 +44,35 @@ import {
 import type { JsonObject, JsonValue } from './json-data.js';
 import { bundledTimeZoneOffsetAt, bundledTimeZoneTransitionAfter, hasTimeZoneData } from './timezone-data.js';
 import { sessionTimeZone } from './timezone-context.js';
+import { INTERVAL_KINDS, isIntervalDataType, type IntervalDataType } from './interval.js';
 import { normalizeTimeFloat, normalizeTimeSeconds, parseTimeText, rescaleTimeValue, time64PrecisionOf } from './time-value.js';
+
+import { memoizeByText } from './memoize.js';
+import { quoteName, readQuotedName } from './quote-name.js';
+
+// Results of functions that queries call for every row with the same few types and names.
+const isDataTypeCache = memoizeByText((value: string) => computeIsDataType(value));
+const baseDataTypeCache = memoizeByText((value: DataType) => computeBaseDataType(value));
+const simpleAggregateFunctionInfoCache = memoizeByText((value: string) => computeSimpleAggregateFunctionInfo(value));
+const aggregateFunctionInfoCache = memoizeByText((value: string) => computeAggregateFunctionInfo(value));
+const normalizeAggregateFunctionAliasCache = memoizeByText((value: string) => computeNormalizeAggregateFunctionAlias(value));
+const canonicalAggregateFunctionNameCache = memoizeByText((value: string) => computeCanonicalAggregateFunctionName(value));
+const conditionalAggregateBaseCache = memoizeByText((value: string) => computeConditionalAggregateBase(value));
+const orFillAggregateFunctionCache = memoizeByText((value: string) => computeOrFillAggregateFunction(value));
+const wrappedConditionalAggregateBaseCache = memoizeByText((value: string) => computeWrappedConditionalAggregateBase(value));
+const arrayAggregateFunctionCache = memoizeByText((value: string) => computeArrayAggregateFunction(value));
+const forEachAggregateFunctionCache = memoizeByText((value: string) => computeForEachAggregateFunction(value));
+const mapAggregateFunctionCache = memoizeByText((value: string) => computeMapAggregateFunction(value));
+const distinctAggregateFunctionCache = memoizeByText((value: string) => computeDistinctAggregateFunction(value));
+const tupleFieldsCache = memoizeByText((value: string) => computeTupleFields(value));
+const variantDataTypesCache = memoizeByText((value: string) => computeVariantDataTypes(value));
+const mapKeyValueDataTypesCache = memoizeByText((value: string) => computeMapKeyValueDataTypes(value));
+const timeZoneOfCache = memoizeByText((value: DataType) => computeTimeZoneOf(value));
+const dateTime64PrecisionOfCache = memoizeByText((value: DataType) => computeDateTime64PrecisionOf(value));
+const isNullableValueTypeCache = memoizeByText((value: string) => computeIsNullableValueType(value));
+const containsBFloat16TypeCache = memoizeByText((type: DataType) => computeContainsBFloat16Type(type));
+const isLowCardinalityDataTypeCache = memoizeByText((value: string) => computeIsLowCardinalityDataType(value));
+const isTimeSeriesGridFunctionCache = memoizeByText((name: string) => computeIsTimeSeriesGridFunction(name));
 
 export const DATA_TYPES = [
   'UInt8',
@@ -66,6 +105,7 @@ export const DATA_TYPES = [
   'Dynamic',
   'Bool',
   'Nothing',
+  ...INTERVAL_KINDS.map((kind): IntervalDataType => `Interval${kind}`),
 ] as const;
 
 export type BaseDataType =
@@ -107,16 +147,16 @@ export type LowCardinalityElementDataType =
   | LowCardinalityBaseDataType
   | `Nullable(${LowCardinalityBaseDataType})`;
 export type LowCardinalityDataType = `LowCardinality(${LowCardinalityElementDataType})`;
-export type ArrayDataType = `Array(${string})`;
-export type TupleDataType = `Tuple(${string})`;
+export type ArrayDataType = `Array(${string})` | GeoArrayDataType;
+export type TupleDataType = `Tuple(${string})` | 'Point';
 export type MapDataType = `Map(${string})`;
-export type VariantDataType = `Variant(${string})`;
+export type VariantDataType = `Variant(${string})` | 'Geometry';
 declare const simpleAggregateFunctionBrand: unique symbol;
 export type SimpleAggregateFunctionDataType = string & { readonly [simpleAggregateFunctionBrand]: true };
 declare const aggregateFunctionBrand: unique symbol;
 export type AggregateFunctionDataType = string & { readonly [aggregateFunctionBrand]: true };
 export type DataType = ScalarDataType | JsonParameterizedDataType | NullableDataType | LowCardinalityDataType | ArrayDataType | TupleDataType | MapDataType |
-  VariantDataType | SimpleAggregateFunctionDataType | AggregateFunctionDataType;
+  VariantDataType | GeoDataType | SimpleAggregateFunctionDataType | AggregateFunctionDataType;
 
 export class DynamicValue {
   readonly __clickhouse_dynamic_value__ = true;
@@ -142,6 +182,8 @@ export interface AggregateFunctionInfo {
   readonly version?: 0 | 1;
   readonly argumentTypes: readonly DataType[];
   readonly parameters?: readonly AggregateFunctionParameter[];
+  /** Set for the functions of `aggregates/registry.ts`, which handles their states. */
+  readonly instance?: AggregateInstance;
 }
 export type CompressionCodec =
   | { readonly method: 'NONE' }
@@ -183,6 +225,14 @@ export interface ColumnDefinition {
   readonly defaultKind?: ColumnDefaultKind;
   readonly defaultExpression?: string;
   readonly storageName?: string;
+  /** An EPHEMERAL column: `defaultKind` is ALIAS, so nothing is stored, but INSERT accepts values for other defaults. */
+  readonly ephemeral?: true;
+  readonly comment?: string;
+  /** The codecs of the CODEC clause as the server shows them. The storage may use another codec. */
+  readonly codecText?: string;
+  readonly ttlExpression?: string;
+  readonly settings?: readonly TableSetting[];
+  readonly statistics?: string;
 }
 
 export type TableEngine =
@@ -202,6 +252,10 @@ export type TableEngine =
   | 'Null'
   | 'Alias'
   | 'GenerateRandom'
+  | 'Log'
+  | 'TinyLog'
+  | 'StripeLog'
+  | 'Buffer'
   | 'Memory';
 
 export interface GenerateRandomTableDefinition {
@@ -254,6 +308,24 @@ export interface JoinTableDefinition {
   readonly persistent?: boolean;
 }
 
+/** The destination of a Buffer table and the limits that decide when its rows move there. */
+export interface BufferTableDefinition {
+  readonly database: string;
+  readonly table: string;
+  readonly layers: number;
+  readonly minimum: BufferLimits;
+  readonly maximum: BufferLimits;
+  /** The limits for flushes in the background, of which the user has given the first `flushArguments`. */
+  readonly flush?: BufferLimits;
+  readonly flushArguments?: number;
+}
+
+export interface BufferLimits {
+  readonly seconds: number;
+  readonly rows: number;
+  readonly bytes: number;
+}
+
 export type PartitionExpression =
   | { readonly kind: 'column'; readonly column: string }
   | { readonly kind: 'toDate'; readonly column: string }
@@ -283,6 +355,9 @@ export interface SkippingIndexDefinition {
   readonly textPostprocessor?: string;
   readonly textDictionaryBlockSize?: number;
   readonly textPostingListBlockSize?: number;
+  /** The expression and the type as the user wrote them. */
+  readonly expressionSql?: string;
+  readonly typeSql?: string;
 }
 
 export type MinMaxIndexDefinition = SkippingIndexDefinition;
@@ -320,6 +395,7 @@ export interface TableDefinition {
   readonly mergeTable?: MergeTableDefinition;
   readonly aliasTable?: AliasTableDefinition;
   readonly randomTable?: GenerateRandomTableDefinition;
+  readonly bufferTable?: BufferTableDefinition;
   readonly replicationPath?: string;
   readonly replicaName?: string;
   readonly clusterName?: string;
@@ -333,6 +409,7 @@ export interface TableDefinition {
   readonly coalescingColumns?: readonly string[];
   readonly minRowsToKeep?: number;
   readonly maxRowsToKeep?: number;
+  readonly description?: TableDescription;
 }
 
 export interface PartMetadata {
@@ -350,6 +427,7 @@ export interface PartMetadata {
   readonly level?: number;
   readonly dataVersion?: number;
   readonly appliedMutationCutoff?: number;
+  readonly groupedTtl?: GroupedTtl;
   readonly primaryKeyMax?: {
     readonly column: string;
     readonly type: DataType;
@@ -372,9 +450,13 @@ export interface TableMetadata extends TableDefinition {
 }
 
 export function isDataType(value: string): value is DataType {
+  return isDataTypeCache(value);
+}
+
+function computeIsDataType(value: string): boolean {
   if (
     isScalarDataType(value) || isDateTime64DataType(value) || time64PrecisionOf(value) !== undefined ||
-    decimalTypeInfo(value) !== undefined || isEnumDataType(value)
+    decimalTypeInfo(value) !== undefined || isEnumDataType(value) || isGeoDataType(value)
   ) return true;
   const jsonOptions = parseJsonDataTypeOptions(value);
   if (jsonOptions !== undefined) {
@@ -441,6 +523,10 @@ export function isJsonDataType(value: DataType | string): value is JSONDataType 
 }
 
 export function containsBFloat16Type(type: DataType): boolean {
+  return containsBFloat16TypeCache(type);
+}
+
+function computeContainsBFloat16Type(type: DataType): boolean {
   if (type === 'BFloat16') return true;
   if (isNullableDataType(type)) return containsBFloat16Type(type.slice(9, -1) as DataType);
   if (isLowCardinalityDataType(type)) return containsBFloat16Type(lowCardinalityElementDataType(type));
@@ -470,6 +556,10 @@ export function jsonPathDataType(value: DataType | string, path: string): DataTy
 }
 
 export function isNullableValueType(value: DataType | string | undefined): boolean {
+  return value === undefined ? computeIsNullableValueType(undefined) : isNullableValueTypeCache(value);
+}
+
+function computeIsNullableValueType(value: DataType | string | undefined): boolean {
   if (value === undefined) return false;
   const simpleAggregate = simpleAggregateFunctionInfo(value);
   if (simpleAggregate !== undefined) return isNullableValueType(simpleAggregate.argumentType);
@@ -480,6 +570,10 @@ export function isNullableValueType(value: DataType | string | undefined): boole
 }
 
 export function isLowCardinalityDataType(value: DataType | string): value is LowCardinalityDataType {
+  return isLowCardinalityDataTypeCache(value);
+}
+
+function computeIsLowCardinalityDataType(value: DataType | string): boolean {
   return value.startsWith('LowCardinality(') && value.endsWith(')');
 }
 
@@ -497,11 +591,11 @@ export function lowCardinalityDataType(elementType: LowCardinalityElementDataTyp
 }
 
 export function isArrayDataType(value: DataType | string): value is ArrayDataType {
-  return value.startsWith('Array(') && value.endsWith(')');
+  return value.startsWith('Array(') && value.endsWith(')') || isGeoArrayDataType(value);
 }
 
 export function isTupleDataType(value: DataType | string): value is TupleDataType {
-  return value.startsWith('Tuple(') && value.endsWith(')');
+  return value.startsWith('Tuple(') && value.endsWith(')') || value === 'Point';
 }
 
 export function isMapDataType(value: DataType | string): value is MapDataType {
@@ -509,10 +603,15 @@ export function isMapDataType(value: DataType | string): value is MapDataType {
 }
 
 export function isVariantDataType(value: DataType | string): value is VariantDataType {
-  return value.startsWith('Variant(') && value.endsWith(')');
+  return value.startsWith('Variant(') && value.endsWith(')') || value === 'Geometry';
 }
 
 export function variantDataTypes(value: VariantDataType | string): readonly DataType[] {
+  return variantDataTypesCache(value);
+}
+
+function computeVariantDataTypes(value: VariantDataType | string): readonly DataType[] {
+  if (value === 'Geometry') return GEOMETRY_VARIANTS;
   if (!isVariantDataType(value)) throw new Error(`Invalid Variant type ${value}`);
   const types = splitTupleArguments(value.slice('Variant('.length, -1));
   if (types === undefined || types.some((type) => !isDataType(type) || type === 'Dynamic' ||
@@ -529,7 +628,7 @@ export function variantDataType(types: readonly DataType[]): VariantDataType {
 }
 
 export function arrayElementDataType(value: ArrayDataType): DataType {
-  const elementType = value.slice('Array('.length, -1);
+  const elementType = geoTypeLayout(value).slice('Array('.length, -1);
   if (!isDataType(elementType)) {
     throw new Error(`Invalid array element type in ${value}`);
   }
@@ -537,6 +636,10 @@ export function arrayElementDataType(value: ArrayDataType): DataType {
 }
 
 export function mapKeyValueDataTypes(value: MapDataType | string): readonly [DataType, DataType] {
+  return mapKeyValueDataTypesCache(value);
+}
+
+function computeMapKeyValueDataTypes(value: MapDataType | string): readonly [DataType, DataType] {
   const match = /^Map\(([\s\S]*)\)$/.exec(value);
   const types = match === null ? undefined : splitTupleArguments(match[1] ?? '');
   const keyType = types?.[0];
@@ -558,7 +661,11 @@ export function mapDataType(keyType: DataType, valueType: DataType): MapDataType
 }
 
 export function tupleFields(value: TupleDataType | string): readonly TupleFieldDefinition[] {
-  const match = /^Tuple\(([\s\S]*)\)$/.exec(value);
+  return tupleFieldsCache(value);
+}
+
+function computeTupleFields(value: TupleDataType | string): readonly TupleFieldDefinition[] {
+  const match = /^Tuple\(([\s\S]*)\)$/.exec(geoTypeLayout(value));
   if (match === null) throw new Error(`Invalid Tuple data type ${value}`);
   const fields = parseTupleFields(match[1] ?? '');
   if (
@@ -572,6 +679,27 @@ export function tupleFields(value: TupleDataType | string): readonly TupleFieldD
   return fields;
 }
 
+/** Whether two types differ at most in the names of geometric types, so their values have the same layout. */
+export function sameDataTypeLayout(left: DataType, right: DataType): boolean {
+  if (left === right) return true;
+  if (isArrayDataType(left)) {
+    return isArrayDataType(right) && sameDataTypeLayout(arrayElementDataType(left), arrayElementDataType(right));
+  }
+  if (isTupleDataType(left)) {
+    if (!isTupleDataType(right)) return false;
+    const fields = tupleFields(left);
+    const others = tupleFields(right);
+    return fields.length === others.length && fields.every((field, index) =>
+      field.name === others[index]!.name && sameDataTypeLayout(field.type, others[index]!.type));
+  }
+  if (isMapDataType(left)) {
+    if (!isMapDataType(right)) return false;
+    const types = mapKeyValueDataTypes(right);
+    return mapKeyValueDataTypes(left).every((type, index) => sameDataTypeLayout(type, types[index]!));
+  }
+  return false;
+}
+
 export function tupleDataType(fields: readonly TupleFieldDefinition[]): TupleDataType {
   if (fields.length === 0) return 'Tuple()' as TupleDataType;
   const hasNames = fields[0]?.name !== undefined;
@@ -579,13 +707,17 @@ export function tupleDataType(fields: readonly TupleFieldDefinition[]): TupleDat
     throw new Error('Tuple elements must either all have names or all be unnamed');
   }
   const type = `Tuple(${fields.map((field) =>
-    field.name === undefined ? field.type : `${quoteTupleFieldName(field.name)} ${field.type}`,
+    field.name === undefined ? field.type : `${quoteName(field.name)} ${field.type}`,
   ).join(', ')})`;
   if (!isDataType(type)) throw new Error(`Invalid Tuple data type ${type}`);
   return type as TupleDataType;
 }
 
 export function baseDataType(value: DataType): BaseDataType {
+  return baseDataTypeCache(value);
+}
+
+function computeBaseDataType(value: DataType): BaseDataType {
   const simpleAggregate = simpleAggregateFunctionInfo(value);
   if (simpleAggregate !== undefined) return baseDataType(simpleAggregate.argumentType);
   if (isAggregateFunctionDataType(value)) return 'AggregateFunction';
@@ -594,6 +726,8 @@ export function baseDataType(value: DataType): BaseDataType {
   if (isArrayDataType(scalar)) {
     throw new Error(`Array type ${value} does not have a scalar base type`);
   }
+  // Intervals are stored, sent and printed as Int64.
+  if (isIntervalDataType(scalar)) return 'Int64';
   if (isTupleDataType(scalar)) return 'Tuple' as BaseDataType;
   if (isMapDataType(scalar)) return 'Map' as BaseDataType;
   if (isVariantDataType(scalar)) return 'Variant' as BaseDataType;
@@ -609,6 +743,10 @@ export function baseDataType(value: DataType): BaseDataType {
 }
 
 export function simpleAggregateFunctionInfo(value: DataType | string): SimpleAggregateFunctionInfo | undefined {
+  return simpleAggregateFunctionInfoCache(value);
+}
+
+function computeSimpleAggregateFunctionInfo(value: DataType | string): SimpleAggregateFunctionInfo | undefined {
   const match = /^SimpleAggregateFunction\(([\s\S]*)\)$/.exec(value);
   if (match === null) return undefined;
   const arguments_ = splitTupleArguments(match[1] ?? '');
@@ -632,7 +770,11 @@ export function simpleAggregateFunctionDataType(
 ): SimpleAggregateFunctionDataType {
   functionName = normalizeAggregateFunctionAlias(functionName);
   if (!isSimpleAggregateFunctionName(functionName)) {
-    throw new Error(`Unsupported SimpleAggregateFunction ${functionName}`);
+    const name = registeredAggregate(functionName)?.definition?.name ?? aggregateFunctionDisplayName(functionName.toLowerCase());
+    throw new ClickHouseError('BAD_ARGUMENTS', `Unsupported aggregate function ${name}, supported functions are ` +
+      'any,any_respect_nulls,anyLast,anyLast_respect_nulls,min,max,sum,sumWithOverflow,groupBitAnd,groupBitOr,groupBitXor,sumMap,' +
+      'minMap,maxMap,groupArrayArray,groupArrayLastArray,groupUniqArrayArray,groupUniqArrayArrayMap,sumMappedArrays,' +
+      'minMappedArrays,maxMappedArrays,timeSeriesGroupArray');
   }
   if (!isDataType(argumentType) || isSimpleAggregateFunctionDataType(argumentType) ||
       isAggregateFunctionDataType(argumentType)) {
@@ -645,6 +787,8 @@ export function simpleAggregateFunctionDataType(
   const bitwiseName: Record<string, string> = {
     groupbitand: 'groupBitAnd', groupbitor: 'groupBitOr', groupbitxor: 'groupBitXor',
     grouparrayarray: 'groupArrayArray', timeseriesgrouparray: 'timeSeriesGroupArray', sumwithoverflow: 'sumWithOverflow',
+    anylast_respect_nulls: 'anyLast_respect_nulls', summap: 'sumMap', minmap: 'minMap', maxmap: 'maxMap',
+    summappedarrays: 'sumMap', minmappedarrays: 'minMap', maxmappedarrays: 'maxMap',
   };
   return `SimpleAggregateFunction(${bitwiseName[functionName.toLowerCase()] ?? functionName}, ${argumentType})` as SimpleAggregateFunctionDataType;
 }
@@ -652,11 +796,19 @@ export function simpleAggregateFunctionDataType(
 function isSimpleAggregateFunctionName(value: string): boolean {
   const name = normalizeAggregateFunctionAlias(value);
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) &&
-    ['any', 'anylast', 'max', 'min', 'sum', 'sumwithoverflow', 'groupbitand', 'groupbitor', 'groupbitxor', 'grouparrayarray', 'timeseriesgrouparray']
-      .includes(name.toLowerCase());
+    ['any', 'anylast', 'max', 'min', 'sum', 'sumwithoverflow', 'groupbitand', 'groupbitor', 'groupbitxor', 'grouparrayarray', 'timeseriesgrouparray',
+      'any_respect_nulls', 'anylast_respect_nulls', 'summap', 'minmap', 'maxmap', 'summappedarrays', 'minmappedarrays',
+      'maxmappedarrays'].includes(name.toLowerCase());
 }
 
 export function aggregateFunctionInfo(value: DataType | string): AggregateFunctionInfo | undefined {
+  return aggregateFunctionInfoCache(value);
+}
+
+function computeAggregateFunctionInfo(value: DataType | string): AggregateFunctionInfo | undefined {
+  if (!value.startsWith('AggregateFunction(')) return undefined;
+  const registered = registeredStateInfo(value);
+  if (registered !== undefined) return registered ?? undefined;
   const match = /^AggregateFunction\(([\s\S]*)\)$/.exec(value);
   if (match === null) return undefined;
   let parts = splitTupleArguments(match[1] ?? '');
@@ -667,7 +819,7 @@ export function aggregateFunctionInfo(value: DataType | string): AggregateFuncti
   const functionName = parsed?.[1] === undefined ? undefined : normalizeAggregateFunctionAlias(parsed[1]);
   let parameters: AggregateFunctionParameter[] | undefined;
   const underlyingName = aggregateBaseName(functionName ?? '');
-  if (parsed?.[2] !== undefined && (isTimeSeriesGridFunction(conditionalAggregateBase(underlyingName) ?? underlyingName) || ['grouparrayinsertat', 'groupconcat', 'windowfunnel', 'sequencematch', 'sequencecount', 'sequencematchevents', 'argandmin', 'argandmax'].includes(conditionalAggregateBase(underlyingName) ?? underlyingName))) {
+  if (parsed?.[2] !== undefined && (isTimeSeriesGridFunction(conditionalAggregateBase(underlyingName) ?? underlyingName) || ['grouparrayinsertat', 'groupconcat', 'windowfunnel', 'sequencematch', 'sequencecount', 'sequencematchevents', 'argandmin', 'argandmax', 'groupnumericindexedvector'].includes(conditionalAggregateBase(underlyingName) ?? underlyingName))) {
     parameters = parseAggregateParameterList(parsed[2]);
     if (parameters === undefined) return undefined;
   } else if (parsed?.[2] !== undefined) {
@@ -719,9 +871,31 @@ export function aggregateFunctionDataType(
   parameters?: readonly AggregateFunctionParameter[],
   version?: 0 | 1,
 ): AggregateFunctionDataType {
+  const registered = registeredStateType(functionName, argumentTypes, parameters, version);
+  if (registered !== undefined) return registered as AggregateFunctionDataType;
   functionName = normalizeAggregateFunctionAlias(functionName);
+  if (functionName.startsWith('groupnumericindexedvector')) {
+    const vector = nestedAggregateInfo({ functionName, argumentTypes });
+    checkVectorAggregate(conditionalAggregateBase(vector.functionName) === undefined ? vector.argumentTypes : vector.argumentTypes.slice(0, -1), parameters);
+  }
+  if (/^timeseries(?:top|bottom|limit)kmasks/.test(functionName)) {
+    const masks = nestedAggregateInfo({ functionName, argumentTypes });
+    const base = conditionalAggregateBase(masks.functionName);
+    const name = base ?? masks.functionName;
+    if (isMasksFunction(name)) checkMasksArguments(name, base === undefined ? masks.argumentTypes : masks.argumentTypes.slice(0, -1));
+  }
   if (!isAggregateFunctionName(functionName) || !validAggregateFunctionParameters(functionName, parameters) ||
       !isValidAggregateFunctionSignature(functionName, argumentTypes)) {
+    const samples = ['UInt64', 'String', 'DateTime', 'Array(UInt64)', 'Array(String)', 'Tuple(UInt64, UInt64)', 'Map(String, UInt64)'] as DataType[];
+    const hasArity = samples.some((type) => isValidAggregateFunctionSignature(functionName, argumentTypes.map(() => type)));
+    if (isAggregateFunctionName(functionName) && validAggregateFunctionParameters(functionName, parameters)) {
+      const name = canonicalAggregateFunctionName(functionName);
+      if (hasArity) {
+        throw new ClickHouseError('ILLEGAL_TYPE_OF_ARGUMENT',
+          `Illegal type${argumentTypes.length === 1 ? '' : 's'} ${argumentTypes.join(', ')} of argument${argumentTypes.length === 1 ? '' : 's'} for aggregate function ${name}`);
+      }
+      throw new ClickHouseError('NUMBER_OF_ARGUMENTS_DOESNT_MATCH', `Aggregate function ${name} does not take ${argumentTypes.length} arguments`);
+    }
     throw new Error(`Unsupported AggregateFunction signature ${functionName}(${argumentTypes.join(', ')})`);
   }
   const nested = nestedAggregateInfo({ functionName, argumentTypes });
@@ -776,6 +950,11 @@ function validAggregateFunctionParameters(name: string, parameters: readonly Agg
         parameters[1] > 0n && parameters[1] <= 0xffff_ffff_ffff_ffffn);
   }
   if (base === 'argandmin' || base === 'argandmax') return true;
+  if (isMasksFunction(base)) return parameters === undefined || parameters.length === 0;
+  if (base === 'groupnumericindexedvector') {
+    return parameters === undefined || parameters.length === 0 || parameters.length === 3 && parameters[0] === 'BSI' &&
+      parameters.slice(1).every((value) => typeof value === 'bigint' || typeof value === 'number');
+  }
   if (base === 'uniqcombined' || base === 'uniqcombined64') {
     return parameters === undefined || parameters.length === 1 && typeof parameters[0] === 'bigint' &&
       parameters[0] >= 12n && parameters[0] <= 20n;
@@ -835,7 +1014,18 @@ export function normalizeExactQuantileAlias(value: string): string {
   return alias === null ? name : 'quantileexact' + (alias[1] ?? '') + alias[2];
 }
 
+const valueAliasTargets: Readonly<Record<string, string>> = {
+  first_value: 'any', any_value: 'any', last_value: 'anylast', arbitrary: 'any', bool_and: 'min', bool_or: 'max',
+  anova: 'analysisofvariance', lttb: 'largesttrianglethreebuckets', approx_top_count: 'approx_top_k',
+  regravgx: 'regr_avgx', regravgy: 'regr_avgy', regrcount: 'regr_count', regrintercept: 'regr_intercept',
+  regrr2: 'regr_r2', regrslope: 'regr_slope', regrsxx: 'regr_sxx', regrsxy: 'regr_sxy', regrsyy: 'regr_syy',
+};
+
 export function normalizeAggregateFunctionAlias(value: string): string {
+  return normalizeAggregateFunctionAliasCache(value);
+}
+
+function computeNormalizeAggregateFunctionAlias(value: string): string {
   const name = normalizeExactQuantileAlias(value).replace(/^median(tdigest|timing|deterministic|dd|gk|bfloat16)(weighted)?(?=(?:if|array|foreach|map|distinct|ornull|ordefault|state|merge|mergestate)*$)/, 'quantile$1$2')
     .replace(/^medianinterpolatedweighted(?=(?:if|array|foreach|map|distinct|ornull|ordefault|state|merge|mergestate)*$)/, 'quantileinterpolatedweighted')
     .replace(/^median(?=(?:if|array|foreach|map|distinct|ornull|ordefault|state|merge|mergestate)*$)/, 'quantile');
@@ -850,6 +1040,8 @@ export function normalizeAggregateFunctionAlias(value: string): string {
     const aliases: Record<string, string> = { array_agg: 'grouparray', min_by: 'argmin', max_by: 'argmax' };
     return aliases[aggregateAlias[1]!]! + aggregateAlias[2];
   }
+  const valueAlias = /^(first_value|any_value|last_value|arbitrary|bool_and|bool_or|anova|lttb|approx_top_count|regr(?:avg[xy]|count|intercept|r2|slope|s[xy]{2}))((?:if|array|foreach|map|distinct|ornull|ordefault|state|merge|mergestate)+)$/.exec(name);
+  if (valueAlias !== null) return valueAliasTargets[valueAlias[1]!]! + valueAlias[2];
   const alias = /^(std|stddev|stddev_pop|stddev_samp|var_pop|var_samp|covar_pop|covar_samp)((?:if|array|foreach|map|distinct|ornull|ordefault|state|merge|mergestate)*)$/.exec(name);
   if (alias === null) return name;
   const names: Record<string, string> = {
@@ -861,6 +1053,10 @@ export function normalizeAggregateFunctionAlias(value: string): string {
 }
 
 export function canonicalAggregateFunctionName(value: string): string {
+  return canonicalAggregateFunctionNameCache(value);
+}
+
+function computeCanonicalAggregateFunctionName(value: string): string {
   const name = normalizeAggregateFunctionAlias(value);
   const conditional = conditionalAggregateBase(name);
   if (conditional !== undefined) return conditional + 'if';
@@ -935,6 +1131,10 @@ export function isTimeSeriesSamplesFunction(name: string): boolean {
 }
 
 export function isTimeSeriesGridFunction(name: string): boolean {
+  return isTimeSeriesGridFunctionCache(name);
+}
+
+function computeIsTimeSeriesGridFunction(name: string): boolean {
   return /^timeseries(?:first|last|present|timestampoffirst|timestampoflast|instantrate|instantdelta|rate|delta|increase|avg|changes|count|max|min|resets|stddev|stdvar|sum|timestampofmax|timestampofmin|deriv|linearregression|predictlinear|mad|quantile)togrid$/.test(name);
 }
 
@@ -1072,17 +1272,25 @@ export function isInterpolatedExactQuantileFunction(name: string): boolean {
 }
 
 export function conditionalAggregateBase(value: string): string | undefined {
+  return conditionalAggregateBaseCache(value);
+}
+
+function computeConditionalAggregateBase(value: string): string | undefined {
   const name = normalizeAggregateFunctionAlias(value);
   if (!name.endsWith('if')) return undefined;
   const base = name.slice(0, -2);
   const canonical = base === 'array_agg' ? 'grouparray' : base === 'min_by' ? 'argmin' : base === 'max_by' ? 'argmax' : base;
   return [
-    'count', 'sum', 'sumkahan', 'sumwithoverflow', 'sumcount', 'groupbitand', 'groupbitor', 'groupbitxor', 'topk', 'topkweighted', 'summap', 'minmap', 'maxmap', 'avgmap', 'sumwithoverflowmap', 'summapwithoverflow', 'avg', 'min', 'max', 'groupconcat', 'retention', 'windowfunnel', 'sequencematch', 'sequencecount', 'sequencematchevents', 'simplelinearregression', 'timeseriesgrouparray', 'timeserieslasttwosamples', 'groupbitmap', 'groupbitmapand', 'groupbitmapor', 'groupbitmapxor', 'grouparray', 'grouparraylast', 'grouparraysorted', 'grouparrayinsertat', 'grouparraymovingavg', 'grouparraymovingsum', 'grouparrayarray', 'groupuniqarray',
+    'count', 'sum', 'sumkahan', 'sumwithoverflow', 'sumcount', 'groupbitand', 'groupbitor', 'groupbitxor', 'topk', 'topkweighted', 'summap', 'minmap', 'maxmap', 'avgmap', 'sumwithoverflowmap', 'summapwithoverflow', 'avg', 'min', 'max', 'groupconcat', 'retention', 'windowfunnel', 'sequencematch', 'sequencecount', 'sequencematchevents', 'simplelinearregression', 'timeseriesgrouparray', 'timeserieslasttwosamples', 'groupbitmap', 'groupbitmapand', 'groupbitmapor', 'groupbitmapxor', 'groupnumericindexedvector', 'grouparray', 'grouparraylast', 'grouparraysorted', 'grouparrayinsertat', 'grouparraymovingavg', 'grouparraymovingsum', 'grouparrayarray', 'groupuniqarray',
     'avgweighted', 'any', 'anylast', 'anyheavy', 'argmin', 'argmax', 'argandmin', 'argandmax', 'uniq', 'uniqhll12', 'uniqcombined', 'uniqcombined64', 'uniqupto', 'uniqexact',
-  ].includes(canonical) || isTimeSeriesGridFunction(canonical) || mapAggregateFunction(canonical) !== undefined || distinctAggregateFunction(canonical) !== undefined || isExactQuantileFunction(canonical) || isWeightedQuantileFunction(canonical) || isVarianceFunction(canonical) || isBivariateStatisticFunction(canonical) || isReservoirQuantileFunction(canonical) || isTDigestQuantileFunction(canonical) || isTimingQuantileFunction(canonical) || isDeterministicQuantileFunction(canonical) || isDDQuantileFunction(canonical) || isGKQuantileFunction(canonical) || isBFloat16QuantileFunction(canonical) || isPrometheusHistogramQuantileFunction(canonical) ? canonical : undefined;
+  ].includes(canonical) || isTimeSeriesGridFunction(canonical) || isMasksFunction(canonical) || mapAggregateFunction(canonical) !== undefined || distinctAggregateFunction(canonical) !== undefined || isExactQuantileFunction(canonical) || isWeightedQuantileFunction(canonical) || isVarianceFunction(canonical) || isBivariateStatisticFunction(canonical) || isReservoirQuantileFunction(canonical) || isTDigestQuantileFunction(canonical) || isTimingQuantileFunction(canonical) || isDeterministicQuantileFunction(canonical) || isDDQuantileFunction(canonical) || isGKQuantileFunction(canonical) || isBFloat16QuantileFunction(canonical) || isPrometheusHistogramQuantileFunction(canonical) ? canonical : undefined;
 }
 
 export function orFillAggregateFunction(value: string): { functionName: string; mode: 'null' | 'default' } | undefined {
+  return orFillAggregateFunctionCache(value);
+}
+
+function computeOrFillAggregateFunction(value: string): { functionName: string; mode: 'null' | 'default' } | undefined {
   if (!/or(?:null|default)$/i.test(value)) return undefined;
   const name = normalizeAggregateFunctionAlias(value);
   const suffix = name.endsWith('ornull') ? 'ornull' : name.endsWith('ordefault') ? 'ordefault' : undefined;
@@ -1093,6 +1301,10 @@ export function orFillAggregateFunction(value: string): { functionName: string; 
 }
 
 export function wrappedConditionalAggregateBase(value: string): string | undefined {
+  return wrappedConditionalAggregateBaseCache(value);
+}
+
+function computeWrappedConditionalAggregateBase(value: string): string | undefined {
   if (!/(?:or(?:null|default)|foreach)if$/i.test(value)) return undefined;
   const name = normalizeAggregateFunctionAlias(value);
   if (!name.endsWith('if') || conditionalAggregateBase(name) !== undefined) return undefined;
@@ -1143,6 +1355,10 @@ export function nestedAggregateInfo(info: AggregateFunctionInfo): AggregateFunct
 }
 
 export function arrayAggregateFunction(value: string): { functionName: string; conditional: boolean } | undefined {
+  return arrayAggregateFunctionCache(value);
+}
+
+function computeArrayAggregateFunction(value: string): { functionName: string; conditional: boolean } | undefined {
   if (!/array(?:if)?$/i.test(value)) return undefined;
   const name = normalizeAggregateFunctionAlias(value);
   if (name === 'grouparrayarray' || conditionalAggregateBase(name) !== undefined) return undefined;
@@ -1154,6 +1370,10 @@ export function arrayAggregateFunction(value: string): { functionName: string; c
 }
 
 export function forEachAggregateFunction(value: string): { functionName: string; conditional: false } | undefined {
+  return forEachAggregateFunctionCache(value);
+}
+
+function computeForEachAggregateFunction(value: string): { functionName: string; conditional: false } | undefined {
   if (!/foreach$/i.test(value)) return undefined;
   const name = normalizeAggregateFunctionAlias(value);
   const functionName = name.slice(0, -7);
@@ -1162,6 +1382,10 @@ export function forEachAggregateFunction(value: string): { functionName: string;
 }
 
 export function mapAggregateFunction(value: string): { functionName: string } | undefined {
+  return mapAggregateFunctionCache(value);
+}
+
+function computeMapAggregateFunction(value: string): { functionName: string } | undefined {
   if (!/map$/i.test(value)) return undefined;
   const name = normalizeAggregateFunctionAlias(value);
   const functionName = name.slice(0, -3);
@@ -1170,6 +1394,10 @@ export function mapAggregateFunction(value: string): { functionName: string } | 
 }
 
 export function distinctAggregateFunction(value: string): { functionName: string } | undefined {
+  return distinctAggregateFunctionCache(value);
+}
+
+function computeDistinctAggregateFunction(value: string): { functionName: string } | undefined {
   if (!/distinct$/i.test(value)) return undefined;
   const name = normalizeAggregateFunctionAlias(value);
   const functionName = name.slice(0, -8);
@@ -1208,6 +1436,11 @@ export function nestedArrayAggregateInfo(info: AggregateFunctionInfo): Aggregate
   }
 }
 
+/** Whether the older aggregate code implements a function under this name, without any combinator. */
+export function isBuiltInAggregateBase(name: string): boolean {
+  return isAggregateFunctionName(name) && aggregateBaseName(name) === name;
+}
+
 function aggregateBaseName(value: string): string {
   let name = value;
   for (;;) {
@@ -1229,7 +1462,7 @@ function aggregateBaseName(value: string): string {
   }
 }
 
-function aggregateFunctionDisplayName(name: string): string {
+export function aggregateFunctionDisplayName(name: string): string {
   if (isTimeSeriesGridFunction(name)) return TIME_SERIES_GRID_NAMES[name]!;
   const array = arrayAggregateFunction(name);
   if (array !== undefined) return aggregateFunctionDisplayName(array.functionName) + 'Array' + (array.conditional ? 'If' : '');
@@ -1251,7 +1484,7 @@ function aggregateFunctionDisplayName(name: string): string {
     groupbitand: 'groupBitAnd', groupbitor: 'groupBitOr', groupbitxor: 'groupBitXor',
     topk: 'topK', topkweighted: 'topKWeighted',
     summap: 'sumMap', minmap: 'minMap', maxmap: 'maxMap', avgmap: 'avgMap', sumwithoverflowmap: 'sumWithOverflowMap', summapwithoverflow: 'sumMapWithOverflow',
-    timeseriesgrouparray: 'timeSeriesGroupArray', timeserieslasttwosamples: 'timeSeriesLastTwoSamples', simplelinearregression: 'simpleLinearRegression', groupconcat: 'groupConcat', retention: 'retention', windowfunnel: 'windowFunnel', groupbitmap: 'groupBitmap', groupbitmapand: 'groupBitmapAnd', groupbitmapor: 'groupBitmapOr', groupbitmapxor: 'groupBitmapXor', sequencematch: 'sequenceMatch', sequencecount: 'sequenceCount', sequencematchevents: 'sequenceMatchEvents', grouparray: 'groupArray', grouparraylast: 'groupArrayLast', grouparraysorted: 'groupArraySorted', grouparrayinsertat: 'groupArrayInsertAt',
+    timeseriesgrouparray: 'timeSeriesGroupArray', timeserieslasttwosamples: 'timeSeriesLastTwoSamples', simplelinearregression: 'simpleLinearRegression', groupnumericindexedvector: 'groupNumericIndexedVector', timeseriestopkmasks: 'timeSeriesTopKMasks', timeseriesbottomkmasks: 'timeSeriesBottomKMasks', timeserieslimitkmasks: 'timeSeriesLimitKMasks', groupconcat: 'groupConcat', retention: 'retention', windowfunnel: 'windowFunnel', groupbitmap: 'groupBitmap', groupbitmapand: 'groupBitmapAnd', groupbitmapor: 'groupBitmapOr', groupbitmapxor: 'groupBitmapXor', sequencematch: 'sequenceMatch', sequencecount: 'sequenceCount', sequencematchevents: 'sequenceMatchEvents', grouparray: 'groupArray', grouparraylast: 'groupArrayLast', grouparraysorted: 'groupArraySorted', grouparrayinsertat: 'groupArrayInsertAt',
     grouparraymovingavg: 'groupArrayMovingAvg', grouparraymovingsum: 'groupArrayMovingSum',
     grouparrayarray: 'groupArrayArray', groupuniqarray: 'groupUniqArray', any: 'any',
     anylast: 'anyLast', anyheavy: 'anyHeavy', argmin: 'argMin', argmax: 'argMax', argandmin: 'argAndMin', argandmax: 'argAndMax', uniq: 'uniq', uniqhll12: 'uniqHLL12',
@@ -1305,9 +1538,9 @@ function isAggregateFunctionName(value: string): boolean {
   return arrayAggregateFunction(value) !== undefined || forEachAggregateFunction(value) !== undefined || mapAggregateFunction(value) !== undefined || distinctAggregateFunction(value) !== undefined || orFillAggregateFunction(value) !== undefined ||
     wrappedConditionalAggregateBase(value) !== undefined || conditionalAggregateBase(value) !== undefined || /^[A-Za-z_][A-Za-z0-9_]*$/.test(value) && [
     'count', 'sum', 'sumkahan', 'sumwithoverflow', 'sumcount', 'groupbitand', 'groupbitor', 'groupbitxor', 'topk', 'topkweighted', 'summap', 'minmap', 'maxmap', 'avgmap', 'sumwithoverflowmap', 'summapwithoverflow', 'avg', 'min', 'max', 'countif', 'sumif', 'avgif',
-    'groupconcat', 'retention', 'windowfunnel', 'sequencematch', 'sequencecount', 'sequencematchevents', 'simplelinearregression', 'timeseriesgrouparray', 'timeserieslasttwosamples', 'groupbitmap', 'groupbitmapand', 'groupbitmapor', 'groupbitmapxor', 'grouparray', 'grouparraylast', 'grouparraysorted', 'grouparrayinsertat', 'grouparraymovingavg', 'grouparraymovingsum', 'grouparrayarray', 'array_agg', 'groupuniqarray', 'any', 'anylast', 'anyheavy',
+    'groupconcat', 'retention', 'windowfunnel', 'sequencematch', 'sequencecount', 'sequencematchevents', 'simplelinearregression', 'timeseriesgrouparray', 'timeserieslasttwosamples', 'groupbitmap', 'groupbitmapand', 'groupbitmapor', 'groupbitmapxor', 'groupnumericindexedvector', 'grouparray', 'grouparraylast', 'grouparraysorted', 'grouparrayinsertat', 'grouparraymovingavg', 'grouparraymovingsum', 'grouparrayarray', 'array_agg', 'groupuniqarray', 'any', 'anylast', 'anyheavy',
     'avgweighted', 'argmin', 'argmax', 'argandmin', 'argandmax', 'min_by', 'max_by', 'uniq', 'uniqhll12', 'uniqcombined', 'uniqcombined64', 'uniqupto', 'uniqexact',
-    ].includes(value.toLowerCase()) || isTimeSeriesGridFunction(value.toLowerCase()) || isExactQuantileFunction(value.toLowerCase()) || isWeightedQuantileFunction(value.toLowerCase()) || isVarianceFunction(value.toLowerCase()) || isBivariateStatisticFunction(value.toLowerCase()) || isReservoirQuantileFunction(value.toLowerCase()) || isTDigestQuantileFunction(value.toLowerCase()) || isTimingQuantileFunction(value.toLowerCase()) || isDeterministicQuantileFunction(value.toLowerCase()) || isDDQuantileFunction(value.toLowerCase()) || isGKQuantileFunction(value.toLowerCase()) || isBFloat16QuantileFunction(value.toLowerCase()) || isPrometheusHistogramQuantileFunction(value.toLowerCase());
+    ].includes(value.toLowerCase()) || isTimeSeriesGridFunction(value.toLowerCase()) || isMasksFunction(value.toLowerCase()) || isExactQuantileFunction(value.toLowerCase()) || isWeightedQuantileFunction(value.toLowerCase()) || isVarianceFunction(value.toLowerCase()) || isBivariateStatisticFunction(value.toLowerCase()) || isReservoirQuantileFunction(value.toLowerCase()) || isTDigestQuantileFunction(value.toLowerCase()) || isTimingQuantileFunction(value.toLowerCase()) || isDeterministicQuantileFunction(value.toLowerCase()) || isDDQuantileFunction(value.toLowerCase()) || isGKQuantileFunction(value.toLowerCase()) || isBFloat16QuantileFunction(value.toLowerCase()) || isPrometheusHistogramQuantileFunction(value.toLowerCase());
 }
 
 export type WeightedAverageKind = 'signed' | 'unsigned' | 'float';
@@ -1380,6 +1613,14 @@ function isValidAggregateFunctionSignature(functionName: string, argumentTypes: 
   if (name === 'simplelinearregression') {
     return argumentTypes.length === 2 && argumentTypes.every((type) =>
       /^(?:U?Int(?:8|16|32|64|128|256|512)|Float(?:32|64)|BFloat16|Bool|Decimal(?:\(.+\)|(?:32|64|128|256)\(\d+\)))$/.test(funnelScalarType(type)));
+  }
+  if (isMasksFunction(name)) {
+    checkMasksArguments(name, argumentTypes);
+    return true;
+  }
+  if (name === 'groupnumericindexedvector') {
+    return argumentTypes.length === 2 && isVectorIndexType(funnelScalarType(argumentTypes[0]!)) &&
+      isVectorValueType(funnelScalarType(argumentTypes[1]!));
   }
   const bitmap = bitmapAggregateOperation(name);
   if (bitmap !== undefined) {
@@ -1642,16 +1883,14 @@ export function legacyMapAggregateTypes(name: string, types: readonly DataType[]
   const elements = arrays.map(arrayElementDataType);
   const keyType = elements[0]!;
   const valueTypes = elements.slice(1);
-  if (isNullableDataType(keyType) || isArrayDataType(keyType) || isTupleDataType(keyType) ||
-      isMapDataType(keyType) || !isTopKValueType(keyType)) return undefined;
+  if (!isTopKValueType(keyType)) return undefined;
   const numeric = (type: DataType): boolean => {
     const scalar = isNullableDataType(type) ? type.slice(9, -1) as DataType : type;
     if (isArrayDataType(scalar) || isTupleDataType(scalar) || isMapDataType(scalar)) return false;
     return /^(?:U?Int(?:8|16|32|64|128|256|512)|Float(?:32|64))$/.test(baseDataType(scalar)) ||
       decimalTypeInfo(scalar) !== undefined;
   };
-  if (!valueTypes.every((type) => name.startsWith('sum') ? numeric(type) :
-      !isArrayDataType(type) && !isTupleDataType(type) && !isMapDataType(type) && isTopKValueType(type))) return undefined;
+  if (!valueTypes.every((type) => name.startsWith('sum') ? numeric(type) : isTopKValueType(type))) return undefined;
   return { keyType, valueTypes };
 }
 
@@ -1681,6 +1920,10 @@ function isTopKValueType(type: DataType): boolean {
 }
 
 export function timeZoneOf(value: DataType): string | undefined {
+  return timeZoneOfCache(value);
+}
+
+function computeTimeZoneOf(value: DataType): string | undefined {
   const simpleAggregate = simpleAggregateFunctionInfo(value);
   if (simpleAggregate !== undefined) return timeZoneOf(simpleAggregate.argumentType);
   const elementType = isLowCardinalityDataType(value) ? lowCardinalityElementDataType(value) : value;
@@ -1690,6 +1933,10 @@ export function timeZoneOf(value: DataType): string | undefined {
 }
 
 export function dateTime64PrecisionOf(value: DataType): DateTime64Precision | undefined {
+  return dateTime64PrecisionOfCache(value);
+}
+
+function computeDateTime64PrecisionOf(value: DataType): DateTime64Precision | undefined {
   const simpleAggregate = simpleAggregateFunctionInfo(value);
   if (simpleAggregate !== undefined) return dateTime64PrecisionOf(simpleAggregate.argumentType);
   const elementType = isLowCardinalityDataType(value) ? lowCardinalityElementDataType(value) : value;
@@ -1700,13 +1947,39 @@ export function dateTime64PrecisionOf(value: DataType): DateTime64Precision | un
 }
 
 export function validateIdentifier(value: string): string {
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) {
-    throw new Error(`Invalid identifier: ${JSON.stringify(value)}`);
-  }
+  if (value === '' || value.includes('\0')) throw new Error(`Invalid identifier: ${JSON.stringify(value)}`);
   return value;
 }
 
+/**
+ * A value that already has the form in which its column keeps it. Without this mark a bigint for a Decimal or DateTime64
+ * column would be read as a whole number and scaled again.
+ */
+export class StoredValue {
+  constructor(readonly value: ColumnValue) {}
+}
+
+/** A file name for any identifier: all bytes except letters, digits and underscores are written as %XX, as in ClickHouse. */
+export function escapeFileName(name: string): string {
+  return /^\w*$/.test(name) ? name :
+    [...Buffer.from(name, 'utf8')].map((byte) => {
+      const character = String.fromCharCode(byte);
+      return /\w/.test(character) ? character : '%' + byte.toString(16).toUpperCase().padStart(2, '0');
+    }).join('');
+}
+
+export function unescapeFileName(name: string): string {
+  if (!name.includes('%')) return name;
+  const bytes: number[] = [];
+  for (const [, code, character] of name.matchAll(/%([0-9A-F]{2})|([\s\S])/g)) {
+    if (code !== undefined) bytes.push(Number.parseInt(code, 16));
+    else bytes.push(...Buffer.from(character!, 'utf8'));
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
 export function normalizeValue(type: DataType, value: unknown): ColumnValue {
+  if (value instanceof StoredValue) return value.value;
   if (value === undefined) {
     throw new Error(`${type} does not accept an undefined value`);
   }
@@ -1725,7 +1998,7 @@ export function normalizeValue(type: DataType, value: unknown): ColumnValue {
   }
 
   if (isAggregateFunctionDataType(type)) {
-    if (value instanceof Uint8Array) return Buffer.from(value);
+    if (value instanceof Uint8Array) return copyState(value);
     if (typeof value === 'string' && /^0x(?:[0-9a-f]{2})*$/i.test(value)) {
       return Buffer.from(value.slice(2), 'hex');
     }
@@ -2454,7 +2727,7 @@ function isLowCardinalityElementType(value: string): value is LowCardinalityElem
   return isScalarDataType(nestedType) && nestedType !== 'Nothing' && decimalTypeInfo(nestedType) === undefined;
 }
 
-function splitTupleArguments(source: string): string[] | undefined {
+export function splitTupleArguments(source: string): string[] | undefined {
   if (source.trim() === '') return [];
   const parts: string[] = [];
   let start = 0;
@@ -2501,29 +2774,10 @@ function parseNamedTupleField(source: string): TupleFieldDefinition | undefined 
   let name: string;
   let typeText: string;
   if (source.startsWith('`') || source.startsWith('"')) {
-    const quote = source[0]!;
-    let index = 1;
-    let decodedName = '';
-    let closed = false;
-    while (index < source.length) {
-      const character = source[index]!;
-      if (character === quote) {
-        if (source[index + 1] === quote) {
-          decodedName += quote;
-          index += 2;
-          continue;
-        }
-        closed = true;
-        index += 1;
-        break;
-      }
-      decodedName += character;
-      index += 1;
-    }
-    if (!closed || decodedName === '') return undefined;
-    while (/\s/.test(source[index] ?? '')) index += 1;
-    name = decodedName;
-    typeText = source.slice(index).trim();
+    const quoted = readQuotedName(source);
+    if (quoted === undefined) return undefined;
+    name = quoted.name;
+    typeText = source.slice(quoted.length).trim();
   } else {
     const match = /^([A-Za-z_][A-Za-z0-9_]*)\s+([\s\S]+)$/.exec(source);
     if (match === null) return undefined;
@@ -2533,16 +2787,10 @@ function parseNamedTupleField(source: string): TupleFieldDefinition | undefined 
   return typeText !== '' && isDataType(typeText) ? { name, type: typeText } : undefined;
 }
 
-function quoteTupleFieldName(name: string): string {
-  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)
-    ? name
-    : `\`${name.replaceAll('`', '``')}\``;
-}
-
 function isScalarDataType(value: string): value is ScalarDataType {
   if ((DATA_TYPES as readonly string[]).includes(value)) return true;
   if (isFixedStringDataType(value)) return true;
-  if (isEnumDataType(value)) return true;
+  if (isEnumDataType(value) || isIntervalDataType(value)) return true;
   const match = /^DateTime\('([^']+)'\)$/.exec(value);
   return match !== null && isSupportedTimeZone(match[1] ?? '');
 }
@@ -2634,7 +2882,13 @@ let systemZoneKey: string | undefined;
 let systemZoneValue: string | undefined;
 let systemZoneInitialized = false;
 
+let systemZoneChecked = false;
+
 export function systemTimeZone(): string | undefined {
+  // Reading an environment variable is a system call, so within one turn of the event loop it is read once.
+  if (systemZoneChecked) return systemZoneValue;
+  systemZoneChecked = true;
+  setImmediate(() => { systemZoneChecked = false; }).unref();
   if (!systemZoneInitialized || systemZoneKey !== process.env.TZ) {
     systemZoneKey = process.env.TZ;
     let localZone: string | undefined;
@@ -2870,7 +3124,7 @@ function dateTimeTextToTicks(
 ): bigint {
   const match = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}(?::?\d{2})?)?)?$/.exec(value);
   if (match === null) {
-    throw new Error(`Expected a DateTime64 value, received ${JSON.stringify(value)}`);
+    throw new ClickHouseError('CANNOT_PARSE_DATETIME', `Cannot read DateTime: ${JSON.stringify(value)} is not a date with a time`);
   }
 
   const year = Number(match[1]);

@@ -66,7 +66,7 @@ test('arrayWithConstant repeats typed values and validates its size', async () =
       null_type: 'Array(Nullable(Nothing))', empty_type: 'Array(Int16)',
     });
     await assert.rejects(engine.execute('SELECT arrayWithConstant(-1,1)'), /cannot be negative/);
-    await assert.rejects(engine.execute('SELECT arrayWithConstant(1.5,1)'), /integer length/);
+    assert.deepEqual((await engine.execute('SELECT arrayWithConstant(1.5,1) AS v')).rows, [{ v: [1] }]);
     await assert.rejects(engine.execute('SELECT arrayWithConstant(NULL,1)'), /integer length/);
     await assert.rejects(engine.execute('SELECT arrayWithConstant(toInt128(1),1)'), /integer length/);
   });

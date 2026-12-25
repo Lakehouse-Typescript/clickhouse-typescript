@@ -1,0 +1,205 @@
+# greek
+group v αεηιουω
+group v2 αεηιοω
+among 0 25: ""
+among 0 1: Ά Α ά
+among 0 5: Έ Ε έ
+among 0 7: Ή ΐ Η ή ϊ
+among 0 9: Ί Ι Ϊ ί
+among 0 15: Ό Ο ό
+among 0 20: Ύ Υ Ϋ ΰ ϋ ύ
+among 0 24: Ώ Ω ώ
+among 0 2: Β
+among 0 3: Γ
+among 0 4: Δ
+among 0 6: Ζ
+among 0 8: Θ
+among 0 10: Κ
+among 0 11: Λ
+among 0 12: Μ
+among 0 13: Ν
+among 0 14: Ξ
+among 0 16: Π
+among 0 17: Ρ
+among 0 18: Σ ς
+among 0 19: Τ
+among 0 21: Φ
+among 0 22: Χ
+among 0 23: Ψ
+among 1 2: σκαγια σκαγιων σκαγιου
+among 1 1: φαγια φαγιων φαγιου
+among 1 3: ολογια ολογιων ολογιου
+among 1 4: σογια σογιων σογιου
+among 1 5: τατογια τατογιων τατογιου
+among 1 6: κρεατα κρεατων κρεασ κρεατοσ
+among 1 7: περατα περατη περατων περασ περατοσ
+among 1 8: τερατα τερατων τερασ τερατοσ
+among 1 11: γεγονοτα γεγονοτων γεγονοσ γεγονοτοσ
+among 1 10: καθεστωτα καθεστωτων καθεστωτοσ καθεστωσ
+among 1 9: φωτα φωτων φωτοσ φωσ
+strings 1 φα|σκα|ολο|σο|τατο|κρε|περ|τερ|φω|καθεστ|γεγον
+among 2 1: πα ξαναπα επα περιπα αναμπα εμπα δανε αθρο συναθρο
+among 2 2: β βαθυρι βαρκ μαρκ λ μ κορν π ιμπ ρ μαρ αμπαρ γκρ βολβορ γλυκορ πιπερορ πρ μπρ αρρ γλυκυρ πολυρ λου
+strings 2 ι|ιζ
+among 3 1: ιζα ιζε ιζαμε ιζουμε ιζανε ιζουνε ιζατε ιζετε ιζει ιζαν ιζουν ιζεσ ιζεισ ιζω
+among 4 1: βι λι αλ εν σ χ υψ ζω
+among 5 1: ωθηκα ωθηκε ωθηκαμε ωθηκανε ωθηκατε ωθηκαν ωθηκεσ
+among 6 1: ξαναπα επα περιπα αναμπα εμπα χαρτοπα εξαρχα κλε εκλε απεκλε αποκλε εσωκλε δανε πε επε μετεπε εσε αθρο συναθρο
+among 6 2: γε γκε γκ μ πουκαμ κομ αν ολο π λαρ δημοκρατ αφ γιγαντοαφ
+strings 6 ι|ισ
+among 7 1: ισα ισαμε ισανε ισε ισατε ισαν ισεσ
+among 8 1: ξαναπα επα περιπα αναμπα εμπα χαρτοπα εξαρχα κλε εκλε απεκλε αποκλε εσωκλε δανε πε επε μετεπε εσε αθρο συναθρο
+among 9 1: ισουμε ισουνε ισετε ισει ισουν ισεισ ισω
+among 10 2: ατα φα ηφα μεγ λυγ ηδ καθ εχθ κακ μακ σκ φιλ κυλ μ γεμ αχν π απ εμπ ευπ αρ αορ γυρ χρ χωρ κτ ακτ χτ αχτ ταχ σχ ασχ
+among 10 2: υψ
+among 10 1: κλε εσωκλε πλε δανε σε ασε συναθρο
+strings 10 ι|ιστ
+among 11 1: ιστα ιστε ιστη ιστοι ιστων ιστο ιστεσ ιστησ ιστοσ ιστουσ ιστου
+among 12 1: εγκλε αποκλε σε μετασε μικροσε
+among 12 2: δανε αντιδανε
+strings 12 ισμ|ι
+among 13 2: ατομικ
+among 13 4: εθνικ
+among 13 7: τοπικ
+among 13 5: εκλεκτικ
+among 13 6: σκεπτικ
+among 13 3: γνωστικ
+among 13 1: αγνωστικ
+among 13 8: αλεξανδριν
+among 13 10: θεατριν
+among 13 9: βυζαντιν
+strings 13 αγνωστ|ατομ|γνωστ|εθν|εκλεκτ|σκεπτ|τοπ|αλεξανδρ|βυζαντ|θεατρ
+among 14 1: ισμοι ισμων ισμο ισμοσ ισμουσ ισμου
+among 15 1: σ χ
+among 16 1: ουδακια αρακια ουδακι αρακι
+among 17 2: β καρδ ζ βαλ γλ τριπολ γιαν ηγουμεν μακρυν π πατερ τοσ νυφ
+among 17 1: βαμβ σλοβ τσεχοσλοβ τζ κ καπακ σοκ σκ μαλ πλ λουλ φυλ καιμ κλιμ φαρμ σπαν κον κατραπ ρ βρ λαβρ αμβρ μερ ανθρ κορ σ
+among 17 1: ναγκασ μουστ ρυ φ σφ αλισφ χ
+strings 17 ακ|ιτσ
+among 18 1: ακια αρακια ιτσα ακι αρακι ιτσων ιτσασ ιτσεσ
+among 19 1: ψαλ αιφν ολο ιρ
+among 20 1: ε παιχν
+among 21 1: ιδια ιδιων ιδιο
+among 22 1: ιβ δ φραγκ λυκ οβελ μην ρ
+among 23 1: ισκε ισκο ισκοσ ισκου
+among 24 1: αδων αδεσ
+among 25 -1: γιαγι θει οκ μαμ μαν μπαμπ πεθερ πατερ κυρ νταντ
+among 26 1: εδων εδεσ
+among 27 1: μιλ δαπ γηπ ιπ εμπ οπ κρασπ υπ
+among 28 1: ουδων ουδεσ
+among 29 1: τραγ φε καλιακ αρκ σκ πεταλ βελ λουλ φλ χν πλεξ σπ φρ σ λιχ
+among 30 1: εων εωσ
+among 31 1: δ ιδ θ γαλ ελ ν π παρ
+among 32 1: ια ιων ιου
+among 33 1: ικα ικων ικο ικου
+among 34 1: αδ συναδ καταδ αντιδ ενδ φυλοδ υποδ πρωτοδ εξωδ ηθ ανηθ ξικ αλ αμμοχαλ συνομηλ μπολ μουλ τσαμ βρωμ αμαν μπαν καλλιν
+among 34 1: ποστελν φιλον καλπ γερ χασ μποσ πλιατσ πετσ πιτσ φυσ μπαγιατ νιτ πικαντ σερτ
+among 35 1: αγαμε ηκαμε ηθηκαμε ησαμε ουσαμε
+among 36 1: βουβ ξεθ πεθ αποθ αποκ ουλ αναπ πικρ ποτ αποστ χ σιχ
+among 37 1: τρ τσ
+among 38 1: αγανε ηκανε ηθηκανε ησανε ουσανε οντανε ιοντανε ουντανε ιουντανε οτανε ιοτανε
+among 39 1: ταβ νταβ ψηλοταβ λιβ κλιβ ξηροκλιβ γ αγ τραγ τσαγ αθιγγ τσιγγ ατσιγγ στεγ απηγ σιγ ανοργ ενοργ καλπουζ θ μωαμεθ πιθ
+among 39 1: απιθ δεκ πελεκ ικ ανικ βουλκ βασκ βραχυκ γαλ καταγαλ ολογαλ βαθυγαλ μελ καστελ πορτολ πλ διπλ λαοπλ ψυχοπλ ουλ μ
+among 39 1: ολιγοδαμ μουσουλμ δραδουμ βραχμ ν αμερικαν π αδαπ χαμηλοδαπ πολυδαπ κοπ υποκοπ τσοπ σπ ερ γερ βετερ λουθηρ κορμορ
+among 39 1: περιτρ ουρ σ βασ πολισ σαρακατσ θυσ διατ πλατ τσαρλατ τετ πουριτ σουλτ μαιντ ζωντ καστ φ διαφ στεφ φωτοστεφ περηφ
+among 39 1: υπερηφ κοιλαρφ πενταρφ ορφ χ αμηχ βιομηχ μεγλοβιομηχ καπνοβιομηχ μικροβιομηχ πολυμηχ λιχ
+among 40 1: ενδ συνδ οδ διαθ καθ ραθ ταθ τιθ εκθ ενθ συνθ ροθ υπερθ σθ ευθ αρκ ωφελ βολ αιν πον ρον συν βαρ βρ αιρ φορ ευρ πυρ
+among 40 1: χωρ νετ σχ
+among 41 1: παγ δ αδ θ αθ τοκ σκ παρακαλ σκελ απλ εμ αν βεν βαρον κοπ σερπ αβαρ εναρ αβρ μπορ θαρρ ντρ υ νιφ συρφ
+among 42 1: οντασ ωντασ
+among 43 1: ομαστε ιομαστε
+among 44 1: π απ ακαταπ συμπ ασυμπ αμεταμφ
+among 45 1: ζ αλ παρακαλ εκτελ μ ξ προ αρ νισ
+among 46 1: ηθηκα ηθηκε ηθηκεσ
+among 47 1: πιθ οθ ναρθ σκουλ σκωλ σφ
+among 48 1: θ διαθ παρακαταθ συνθ προσθ
+among 49 1: ηκα ηκε ηκεσ
+among 50 1: φαγ ληγ φρυδ μαντιλ μαλλ ομ βλεπ ποδαρ κυματ πρωτ λαχ πανταχ
+among 51 1: τσα χαδ μεδ λαμπιδ δε πλε μεσαζ δεσποζ αιθ φαρμακ αγκ ανηκ λ μ αμ βρομ υποτειν εκλιπ ρ ενδιαφερ αναρρ πατ καθαρευ
+among 51 1: δευτερευ λεχ
+among 52 1: ουσα ουσε ουσεσ
+among 53 1: πελ λλ σμην ρπ πρ φρ χορτ οφ σφ λοχ
+among 53 -1: ψοφ ναυλοχ
+among 54 1: αμαλλι λ αμαλ μ ουλαμ εν δερβεν π αειπ αρτιπ συμπ νεοπ κροκαλοπ ολοπ προσωποπ σιδηροπ δροσοπ ασπ ανυπ ρ ασπαρ χαρ
+among 54 1: αχαρ απερ τρ ουρ τ διατ επιτ συντ ομοτ νομοτ αποτ υποτ αβαστ αιμοστ προστ ανυστ ναυ αφ ξεφ αδηφ παμφ πολυφ
+among 55 1: αγα αγε αγεσ
+among 56 1: ησα ησε ησου
+among 57 1: ν δωδεκαν επταν μεγαλον ερημον χερσον
+among 58 1: σβ ασβ απλ αειμν χρ αχρ κοινοχρ δυσχρ ευχρ παλιμψ
+among 59 1: ουνε ηθουνε ησουνε
+among 60 1: σπι ν εξων ρ στραβομουτσ κακομουτσ
+among 61 1: ουμε ηθουμε ησουμε
+among 62 1: αζ ωριοπλ ασουσ παρασουσ αλλοσουσ φ χ
+among 63 1: ματα ματων ματοσ
+among 64 1: α ιουμα ομουνα ιομουνα οσουνα ιοσουνα ε αγατε ηκατε ηθηκατε ησατε ουσατε ειτε ηθειτε ιεμαστε ουμαστε ιουμαστε
+among 64 1: ιεσαστε οσαστε ιοσαστε η ι αμαι ιεμαι ομαι ουμαι ασαι εσαι ιεσαι αται εται ιεται ονται ουνται ιουνται ει αει ηθει
+among 64 1: ησει οι αν αγαν ηκαν ηθηκαν ησαν ουσαν οντουσαν ιοντουσαν ονταν ιονταν ουνταν ιουνταν οταν ιοταν ομασταν ιομασταν
+among 64 1: οσασταν ιοσασταν ουν ηθουν ομουν ιομουν ησουν οσουν ιοσουν ων ηδων ο ασ εσ ηδεσ ησεσ ησ εισ ηθεισ οσ υσ ουσ υ ου ω
+among 64 1: αω ηθω ησω
+among 65 1: οτερ εστερ υτερ ωτερ οτατ εστατ υτατ ωτατ
+tolower: loop{v1=end-c @0{ket=c x=findb(0) bra=c if x==1 set("α") else if x==2 set("β") else if x==3 set("γ") else if x==4
+  set("δ") else if x==5 set("ε") else if x==6 set("ζ") else if x==7 set("η") else if x==8 set("θ") else if x==9 set("ι") else if
+  x==10 set("κ") else if x==11 set("λ") else if x==12 set("μ") else if x==13 set("ν") else if x==14 set("ξ") else if x==15
+  set("ο") else if x==16 set("π") else if x==17 set("ρ") else if x==18 set("σ") else if x==19 set("τ") else if x==20 set("υ")
+  else if x==21 set("φ") else if x==22 set("χ") else if x==23 set("ψ") else if x==24 set("ω") else {if c<=begin @0 c=c-1} next}
+  c=end-v1 break} done
+step_1: ket=c x=findb(1) if x==0 fail bra=c pick(1) B_test1=0 done
+step_s1: ket=c if findb(3)==0 fail bra=c del() B_test1=0 ket=c bra=c x=findb(2) if x==0 fail if c>begin fail pick(2) done
+step_s2: ket=c if findb(5)==0 fail bra=c del() B_test1=0 ket=c bra=c if findb(4)==0 fail if c>begin fail set("ων") done
+step_s3: loop{v1=end-c @0{ket=c if !eqb("ισα") @0 bra=c if c>begin @0 set("ισ") break} c=end-v1 ket=c break} if findb(7)==0 fail
+  bra=c del() B_test1=0 ket=c bra=c x=findb(6) if x==0 fail if c>begin fail pick(6) done
+step_s4: ket=c if findb(9)==0 fail bra=c del() B_test1=0 ket=c bra=c if findb(8)==0 fail if c>begin fail set("ι") done
+step_s5: ket=c if findb(11)==0 fail bra=c del() B_test1=0 ket=c bra=c x=findb(10) if x==0 fail if c>begin fail pick(10) done
+step_s6: ket=c if findb(14)==0 fail bra=c del() B_test1=0 loop{v1=end-c @0{ket=c bra=c x=findb(12) if x==0 @0 if c>begin @0
+  pick(12) break} c=end-v1 ket=c x=findb(13) if x==0 fail bra=c pick(13) break} done
+step_s7: ket=c if findb(16)==0 fail bra=c del() B_test1=0 ket=c bra=c if findb(15)==0 fail if c>begin fail set("αρακ") done
+step_s8: ket=c if findb(18)==0 fail bra=c del() B_test1=0 loop{v1=end-c @0{ket=c bra=c x=findb(17) if x==0 @0 if c>begin @0
+  pick(17) break} c=end-v1 ket=c bra=c if !eqb("κορ") fail set("ιτσ") break} done
+step_s9: ket=c if findb(21)==0 fail bra=c del() B_test1=0 loop{v1=end-c @0{ket=c bra=c if findb(19)==0 @0 if c>begin @0
+  set("ιδ") break} c=end-v1 ket=c bra=c if findb(20)==0 fail set("ιδ") break} done
+step_s10: ket=c if findb(23)==0 fail bra=c del() B_test1=0 ket=c bra=c if findb(22)==0 fail if c>begin fail set("ισκ") done
+step_2a: ket=c if findb(24)==0 fail bra=c del() v1=end-c @0{if findb(25)==0 @0 fail} c=end-v1 vc=c insert(c c "αδ") c=vc done
+step_2b: ket=c if findb(26)==0 fail bra=c del() ket=c bra=c if findb(27)==0 fail set("εδ") done
+step_2c: ket=c if findb(28)==0 fail bra=c del() ket=c bra=c if findb(29)==0 fail set("ουδ") done
+step_2d: ket=c if findb(30)==0 fail bra=c del() B_test1=0 ket=c bra=c if findb(31)==0 fail if c>begin fail set("ε") done
+step_3: ket=c if findb(32)==0 fail bra=c del() B_test1=0 ket=c bra=c if !inb(v) fail set("ι") done
+step_4: ket=c if findb(33)==0 fail bra=c del() B_test1=0 loop{v1=end-c @0{ket=c bra=c if !inb(v) @0 set("ικ") break} c=end-v1
+  ket=c break} bra=c if findb(34)==0 fail if c>begin fail set("ικ") done
+step_5a: v1=end-c @0{ket=c if !eqb("αγαμε") @0 bra=c if c>begin @0 set("αγαμ")} c=end-v1 v2=end-c @0{ket=c if findb(35)==0 @0
+  bra=c del() B_test1=0} c=end-v2 ket=c if !eqb("αμε") fail bra=c del() B_test1=0 ket=c bra=c if findb(36)==0 fail if c>begin
+  fail set("αμ") done
+step_5b: v1=end-c @0{ket=c if findb(38)==0 @0 bra=c del() B_test1=0 ket=c bra=c if findb(37)==0 @0 if c>begin @0 set("αγαν")}
+  c=end-v1 ket=c if !eqb("ανε") fail bra=c del() B_test1=0 loop{v2=end-c @0{ket=c bra=c if !inb(v2) @0 set("αν") break} c=end-v2
+  ket=c break} bra=c if findb(39)==0 fail if c>begin fail set("αν") done
+step_5c: v1=end-c @0{ket=c if !eqb("ησετε") @0 bra=c del() B_test1=0} c=end-v1 ket=c if !eqb("ετε") fail bra=c del() B_test1=0
+  loop{v2=end-c @0{ket=c bra=c if !inb(v2) @0 set("ετ") break} c=end-v2 @0{ket=c bra=c if findb(40)==0 @0 set("ετ") break}
+  c=end-v2 ket=c break} bra=c if findb(41)==0 fail if c>begin fail set("ετ") done
+step_5d: ket=c if findb(42)==0 fail bra=c del() B_test1=0 loop{v1=end-c @0{ket=c bra=c if !eqb("αρχ") @0 if c>begin @0
+  set("οντ") break} c=end-v1 ket=c bra=c if !eqb("κρε") fail set("ωντ") break} done
+step_5e: ket=c if findb(43)==0 fail bra=c del() B_test1=0 ket=c bra=c if !eqb("ον") fail if c>begin fail set("ομαστ") done
+step_5f: v1=end-c @0{ket=c if !eqb("ιεστε") @0 bra=c del() B_test1=0 ket=c bra=c if findb(44)==0 @0 if c>begin @0 set("ιεστ")}
+  c=end-v1 ket=c if !eqb("εστε") fail bra=c del() B_test1=0 ket=c bra=c if findb(45)==0 fail if c>begin fail set("ιεστ") done
+step_5g: v1=end-c @0{ket=c if findb(46)==0 @0 bra=c del() B_test1=0} c=end-v1 ket=c if findb(49)==0 fail bra=c del() B_test1=0
+  loop{v2=end-c @0{ket=c bra=c if findb(47)==0 @0 set("ηκ") break} c=end-v2 ket=c bra=c if findb(48)==0 fail if c>begin fail
+  set("ηκ") break} done
+step_5h: ket=c if findb(52)==0 fail bra=c del() B_test1=0 loop{v1=end-c @0{ket=c bra=c if findb(50)==0 @0 set("ουσ") break}
+  c=end-v1 ket=c bra=c if findb(51)==0 fail if c>begin fail set("ουσ") break} done
+step_5i: ket=c if findb(55)==0 fail bra=c del() B_test1=0 loop{v1=end-c @0{ket=c bra=c if !eqb("κολλ") @0 set("αγ") break}
+  c=end-v1 loop{v2=end-c @0{ket=c bra=c x=findb(53) if x==0 @0 if x==1 set("αγ") break} c=end-v2 ket=c bra=c if findb(54)==0
+  fail if c>begin fail set("αγ") break} break} done
+step_5j: ket=c if findb(56)==0 fail bra=c del() B_test1=0 ket=c bra=c if findb(57)==0 fail if c>begin fail set("ησ") done
+step_5k: ket=c if !eqb("ηστε") fail bra=c del() B_test1=0 ket=c bra=c if findb(58)==0 fail if c>begin fail set("ηστ") done
+step_5l: ket=c if findb(59)==0 fail bra=c del() B_test1=0 ket=c bra=c if findb(60)==0 fail if c>begin fail set("ουν") done
+step_5m: ket=c if findb(61)==0 fail bra=c del() B_test1=0 ket=c bra=c if findb(62)==0 fail if c>begin fail set("ουμ") done
+step_6: v1=end-c @0{ket=c if findb(63)==0 @0 bra=c set("μα")} c=end-v1 if !B_test1 fail ket=c if findb(64)==0 fail bra=c del()
+  done
+step_7: ket=c if findb(65)==0 fail bra=c del() done
+stem: begin=c c=end v1=end-c tolower() c=end-v1 if length<3 fail B_test1=1 v2=end-c step_1() c=end-v2 v3=end-c step_s1()
+  c=end-v3 v4=end-c step_s2() c=end-v4 v5=end-c step_s3() c=end-v5 v6=end-c step_s4() c=end-v6 v7=end-c step_s5() c=end-v7
+  v8=end-c step_s6() c=end-v8 v9=end-c step_s7() c=end-v9 v10=end-c step_s8() c=end-v10 v11=end-c step_s9() c=end-v11 v12=end-c
+  step_s10() c=end-v12 v13=end-c step_2a() c=end-v13 v14=end-c step_2b() c=end-v14 v15=end-c step_2c() c=end-v15 v16=end-c
+  step_2d() c=end-v16 v17=end-c step_3() c=end-v17 v18=end-c step_4() c=end-v18 v19=end-c step_5a() c=end-v19 v20=end-c
+  step_5b() c=end-v20 v21=end-c step_5c() c=end-v21 v22=end-c step_5d() c=end-v22 v23=end-c step_5e() c=end-v23 v24=end-c
+  step_5f() c=end-v24 v25=end-c step_5g() c=end-v25 v26=end-c step_5h() c=end-v26 v27=end-c step_5j() c=end-v27 v28=end-c
+  step_5i() c=end-v28 v29=end-c step_5k() c=end-v29 v30=end-c step_5l() c=end-v30 v31=end-c step_5m() c=end-v31 v32=end-c
+  step_6() c=end-v32 v33=end-c step_7() c=end-v33 c=begin done

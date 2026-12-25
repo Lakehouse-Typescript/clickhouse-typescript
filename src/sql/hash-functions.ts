@@ -1,3 +1,4 @@
+import { ClickHouseError } from '../error-definitions.js';
 import { cityHash64, combineCityHash64, intHash32, intHash64 } from '../storage/cityhash.js';
 import { combineFarmFingerprint64, farmFingerprint64, farmHash64 } from '../storage/farmhash.js';
 import { encodeNativeValue } from '../storage/codec.js';
@@ -59,7 +60,7 @@ export function hashFunctionType(
   const known = types as readonly DataType[];
   if (known.some((type) => nullableInner(unwrap(type)) === 'Nothing')) return 'Nullable(Nothing)';
   if (isKeyed(name) && known.length > 0 && !validKeyType(unwrap(known[0]!))) {
-    throw new Error(`${name} expects a Tuple(UInt64, UInt64) key`);
+    throw new ClickHouseError('BAD_ARGUMENTS', 'The key must be of type Tuple(UInt64, UInt64)');
   }
   if (isIntegerHash(name) && nullableInner(unwrap(known[0]!)) !== 'Dynamic' &&
       !isIntegerHashType(nullableInner(unwrap(known[0]!)))) {

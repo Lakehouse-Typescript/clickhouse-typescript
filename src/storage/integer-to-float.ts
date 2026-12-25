@@ -38,3 +38,9 @@ export function integerToFloat32(value: bigint, wide: boolean): number {
   const result = roundIntegerToPrecision(wide ? extendedInteger(magnitude) : magnitude, 24);
   return Math.fround(Number(negative ? -result : result));
 }
+
+/** ClickHouse divides the stored integer by the scale, so the result is not always the nearest number to the decimal text. */
+export function decimalToFloat64(value: bigint, decimal: { readonly width: number; readonly scale: number }): number {
+  const integer = decimal.width >= 128 ? wideIntegerToFloat64(value) : Number(value);
+  return integer / Number(10n ** BigInt(decimal.scale));
+}

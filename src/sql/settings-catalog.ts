@@ -1,3 +1,9 @@
+import { editDistance } from '../edit-distance.js';
+import { readFileSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
+import { ClickHouseError } from '../error-definitions.js';
+import type { ErrorName } from '../error-codes.js';
+
 export type SettingValue = boolean | bigint | number | string;
 
 interface SettingDefinition {
@@ -522,10 +528,136 @@ export const SETTINGS_CATALOG: readonly SettingDefinition[] = [
   },
 ];
 
+interface CatalogEntry {
+  readonly name: string;
+  readonly type: string;
+  readonly default: string;
+  readonly description: string;
+  readonly min: string | null;
+  readonly max: string | null;
+  readonly disallowed_values: readonly string[];
+  readonly alias_for: string;
+  readonly readonly: number;
+  readonly is_obsolete: number;
+  readonly tier: string;
+  readonly changeable_without_restart: string;
+}
+
+interface SettingsCatalogFile {
+  readonly query: readonly CatalogEntry[];
+  readonly server: readonly CatalogEntry[];
+  readonly mergeTree: readonly CatalogEntry[];
+}
+
+let catalogFile: SettingsCatalogFile | undefined;
+const catalogMaps = new Map<keyof SettingsCatalogFile, ReadonlyMap<string, CatalogEntry>>();
 const settingsByName = new Map(SETTINGS_CATALOG.map((setting) => [setting.name, setting]));
 
+/** Every setting of the ClickHouse version that this server follows, with its documented default. */
+export function settingsCatalog(kind: keyof SettingsCatalogFile): readonly CatalogEntry[] {
+  catalogFile ??= JSON.parse(readFileSync(new URL('./settings-catalog.json', import.meta.url), 'utf8')) as SettingsCatalogFile;
+  return catalogFile[kind];
+}
+
+export function catalogSetting(kind: keyof SettingsCatalogFile, name: string): CatalogEntry | undefined {
+  let entries = catalogMaps.get(kind);
+  if (entries === undefined) {
+    entries = new Map(settingsCatalog(kind).map((entry) => [entry.name, entry]));
+    catalogMaps.set(kind, entries);
+  }
+  return entries.get(name);
+}
+
 export function settingDefinition(name: string): SettingDefinition | undefined {
-  return settingsByName.get(name);
+  const known = settingsByName.get(name);
+  if (known !== undefined) return known;
+  const entry = catalogSetting('query', name);
+  if (entry === undefined) return undefined;
+  const definition = {
+    name, type: entry.type, defaultValue: catalogValue(entry.type, entry.default), description: entry.description,
+  };
+  settingsByName.set(name, definition);
+  return definition;
+}
+
+/** Reads a documented default. Defaults such as `auto` stay text. */
+export function catalogValue(type: string, text: string): SettingValue {
+  if (type === 'Bool') return text === '1' || text === 'true';
+  if (/^(?:NonZero)?U?Int(?:32|64)$|^(?:Milliseconds|Seconds)$/.test(type) && /^-?\d+$/.test(text)) return BigInt(text);
+  if (/^(?:Float|Double)$/.test(type)) return Number(text);
+  if (type === 'MaxThreads') return text === 'auto' ? BigInt(availableParallelism()) : BigInt(text);
+  return text;
+}
+
+/** Checks a value for a setting that has no special handling in the engine. */
+export function parseCatalogSetting(name: string, value: SettingValue | null): SettingValue {
+  const definition = settingDefinition(name);
+  if (definition === undefined) throw unknownSetting(name);
+  return parseTypedSetting(name, definition.type, value);
+}
+
+/** Checks a value for a setting of a type of the catalog. */
+export function parseTypedSetting(name: string, type: string, value: SettingValue | null): SettingValue {
+  const shown = typeof value === 'string' ? `'${value}'` : typeof value === 'boolean' ? String(value) : value === null ? 'NULL' : String(value);
+  const fail = (code: ErrorName, message: string) =>
+    new ClickHouseError(code, `${message}: while setting '${name}' to value ${shown}`);
+  if (value === null) {
+    throw fail('CANNOT_CONVERT_TYPE', 'Invalid value NULL of the setting' + (type === 'Bool' ? ', which needs bool' : type === 'UInt64' ? ', which needs unsigned long' : ''));
+  }
+  if (type === 'Bool') {
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'string') {
+      const text = value.toLowerCase();
+      if (text === '1' || text === 'true') return true;
+      if (text === '0' || text === 'false') return false;
+      throw fail('CANNOT_PARSE_BOOL', `Cannot parse bool from string '${value}'`);
+    }
+    const number = Number(value);
+    if (number !== 0 && number !== 1) throw fail('CANNOT_CONVERT_TYPE', `Field value ${shown} is out of range of bool type`);
+    return number === 1;
+  }
+  if (/^(?:NonZero)?U?Int(?:32|64)$|^MaxThreads$/.test(type)) {
+    if (type === 'MaxThreads' && typeof value === 'string' && /^(?:auto(?:\(\d+\))?|)$/.test(value)) return BigInt(availableParallelism());
+    const signed = type.startsWith('Int');
+    let number: bigint;
+    if (typeof value === 'string') number = parseSizedInteger(value, fail);
+    else number = typeof value === 'number' ? BigInt(Math.trunc(value)) : BigInt(value);
+    if (!signed && number < 0n) throw fail('CANNOT_CONVERT_TYPE', `Field value ${shown} is out of range of unsigned long type`);
+    if (type === 'UInt32' && number >= 1n << 32n) throw fail('CANNOT_CONVERT_TYPE', `Field value ${shown} is out of range of unsigned int type`);
+    if (number >= 1n << 64n) throw fail('CANNOT_CONVERT_TYPE', `Field value ${shown} is out of range of ${signed ? 'long' : 'unsigned long'} type`);
+    if (type === 'NonZeroUInt64' && number === 0n) throw fail('BAD_ARGUMENTS', "A setting's value has to be greater than 0");
+    return type === 'MaxThreads' && number === 0n ? BigInt(availableParallelism()) : number;
+  }
+  if (/^(?:Float|Double|Milliseconds|Seconds)$/.test(type)) {
+    const number = typeof value === 'string' ? value.trim() === '' ? Number.NaN : Number(value) : Number(value);
+    if (Number.isNaN(number) && !(typeof value === 'string' && /^nan$/i.test(value))) {
+      throw fail('CANNOT_PARSE_NUMBER', `Cannot read floating point value here: ${String(value)}`);
+    }
+    return /^(?:Milliseconds|Seconds)$/.test(type) && Number.isInteger(number) ? BigInt(number) : number;
+  }
+  if (type === 'String' && typeof value !== 'string') {
+    throw fail('BAD_GET', `Bad get: has ${typeof value === 'bigint' ? value < 0n ? 'Int64' : 'UInt64' : typeof value === 'boolean' ? 'Bool' : 'Float64'}, requested String`);
+  }
+  return typeof value === 'string' ? value : settingValueText(value);
+}
+
+const SIZE_UNITS: Readonly<Record<string, bigint>> = {
+  '': 1n, k: 1000n, m: 1_000_000n, g: 1_000_000_000n, t: 1_000_000_000_000n,
+  ki: 1n << 10n, mi: 1n << 20n, gi: 1n << 30n, ti: 1n << 40n,
+};
+
+function parseSizedInteger(text: string, fail: (code: ErrorName, message: string) => Error): bigint {
+  const match = /^([+-]?\d+)([kmgt]i?)?$/i.exec(text);
+  if (match === null) throw fail('CANNOT_PARSE_INPUT_ASSERTION_FAILED', `Cannot parse input: expected 'eof' before: '${text}'`);
+  return BigInt(match[1]!) * SIZE_UNITS[(match[2] ?? '').toLowerCase()]!;
+}
+
+export function unknownSetting(name: string): ClickHouseError {
+  const hints = settingsCatalog('query').map((entry) => entry.name)
+    .filter((candidate) => Math.abs(candidate.length - name.length) <= 2 && editDistance(candidate, name) <= Math.min(2, name.length >> 2))
+    .slice(0, 2);
+  return new ClickHouseError('UNKNOWN_SETTING', `Unknown setting '${name}'` +
+    (hints.length === 0 ? '' : `: Maybe you meant [${hints.map((hint) => `'${hint}'`).join(',')}]`));
 }
 
 export function settingValueText(value: SettingValue): string {

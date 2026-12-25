@@ -28,7 +28,9 @@ export function timeZoneFunctionType(
   };
   if (name === 'timezoneof') return types.length === 1 && !lowCardinality ? 'String' : undefined;
   if (name === 'timezoneoffset') {
-    return types.length === 1 ? wrap('Int32') : undefined;
+    const givenZone = types[1] === undefined ? undefined : isLowCardinalityDataType(types[1]) ? types[1].slice(15, -1) : types[1];
+    const isZone = givenZone === undefined || givenZone === 'String' && typeof zone === 'string' && (zone === '' || isClickHouseTimeZone(zone));
+    return types.length <= 2 && isZone ? wrap('Int32') : undefined;
   }
   if (name !== 'totimezone' || types.length !== 2 || zoneType === undefined || isArrayDataType(zoneType) ||
       isAggregateFunctionDataType(zoneType)) return undefined;
@@ -59,5 +61,5 @@ export function evaluateTimeZoneFunction(
     const scale = 10n ** BigInt(precision);
     seconds = Number(ticks / scale - (ticks < 0n && ticks % scale !== 0n ? 1n : 0n));
   }
-  return clickHouseTimeZoneOffsetAt(seconds, timeZoneOf(input) ?? effectiveTimeZone() ?? 'UTC');
+  return clickHouseTimeZoneOffsetAt(seconds, (values[1] as string | undefined || undefined) ?? timeZoneOf(input) ?? effectiveTimeZone() ?? 'UTC');
 }

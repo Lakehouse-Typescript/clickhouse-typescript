@@ -12,7 +12,8 @@ export function isBitFunction(name: string): boolean { return names.has(name); }
 
 function unwrap(type: DataType): DataType {
   if (isLowCardinalityDataType(type)) type = lowCardinalityElementDataType(type);
-  return isNullableDataType(type) ? type.slice(9, -1) as DataType : type;
+  if (isNullableDataType(type)) type = type.slice(9, -1) as DataType;
+  return type === 'Bool' ? 'UInt8' : type;
 }
 
 function integerType(type: DataType): { width: number; signed: boolean } | undefined {

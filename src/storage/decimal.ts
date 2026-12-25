@@ -1,3 +1,7 @@
+import { memoizeByText } from './memoize.js';
+
+// Results of functions that queries call for every row with the same few types and names.
+const decimalTypeInfoCache = memoizeByText((type: string) => computeDecimalTypeInfo(type));
 export type DecimalWidth = 32 | 64 | 128 | 256 | 512;
 export type DecimalBaseDataType =
   | 'Decimal32'
@@ -23,6 +27,10 @@ const DECIMAL_PRECISION: Readonly<Record<DecimalWidth, number>> = {
 };
 
 export function decimalTypeInfo(type: string): DecimalTypeInfo | undefined {
+  return decimalTypeInfoCache(type);
+}
+
+function computeDecimalTypeInfo(type: string): DecimalTypeInfo | undefined {
   const scalar = type.startsWith('Nullable(') && type.endsWith(')')
     ? type.slice('Nullable('.length, -1)
     : type;

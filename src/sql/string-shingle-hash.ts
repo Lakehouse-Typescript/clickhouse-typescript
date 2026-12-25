@@ -1,6 +1,8 @@
+import { ClickHouseError } from '../error-definitions.js';
 import { decodeByteString } from '../storage/byte-string.js';
 import { combineCityHash64 } from '../storage/cityhash.js';
 import { crc32cByte } from '../storage/crc32c.js';
+import { plainType } from './comparison-types.js';
 import {
   baseDataType, isLowCardinalityDataType, isNullableDataType, lowCardinalityElementDataType, type DataType,
 } from '../storage/types.js';
@@ -29,20 +31,26 @@ export function stringShingleHashType(
   if (match === null) return undefined;
   if (types.includes('Nullable(Nothing)')) return 'Nullable(Nothing)';
   const sim = match[2] === 'simhash';
-  if (hasParameters || types.length < 1 || types.length > (sim ? 2 : 3)) {
-    throw new Error(name + ' received an invalid number of arguments');
+  const [first] = types;
+  if (first !== undefined && plainType(first) !== 'String') {
+    throw new ClickHouseError('ILLEGAL_TYPE_OF_ARGUMENT', `First argument of function ${name} must be String, got ${first}`);
   }
+  if (hasParameters || types.length < 1) throw new Error(name + ' received an invalid number of arguments');
   if (types.some((type) => type === undefined)) return undefined;
   const known = types as readonly DataType[];
-  if (baseDataType(known[0]!) !== 'String') throw new Error(name + ' expects a String');
-  for (let index = 1; index < known.length; index++) {
+  for (let index = 1; index < Math.min(known.length, sim ? 2 : 3); index++) {
     const base = baseDataType(known[index]!);
     if (base !== 'Bool' && !/^UInt(?:8|16|32|64|128|256)$/.test(base)) {
-      throw new Error(name + ' expects unsigned integer options');
+      throw new ClickHouseError('ILLEGAL_TYPE_OF_ARGUMENT', `${index === 1 ? 'Second argument (shingle size)' : 'Third argument (hash count)'} ` +
+        `of function ${name} must be unsigned integer, got ${known[index]}`);
     }
     if (!constants[index]) throw new Error(name + ' expects constant options');
     const value = optionValue(options[index]);
     if (value < 1n || value > 25n) throw new Error(name + ' options must be between 1 and 25');
+  }
+  if (types.length > (sim ? 2 : 3)) {
+    throw new ClickHouseError('TOO_MANY_ARGUMENTS_FOR_FUNCTION', `Function ${name} expect no more than ` +
+      `${sim ? 'two arguments (text, shingle size)' : 'three arguments (text, shingle size, hash count)'}, got ${types.length}`);
   }
   const count = known.length > 2 ? Number(optionValue(options[2])) : 6;
   const strings = Array.from({ length: count }, () => 'String').join(', ');

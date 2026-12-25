@@ -86,7 +86,7 @@ test('syntax parameters are typed and secrets are masked', async () => {
     assert.match(output, /'\[HIDDEN\]'/);
     assert.doesNotMatch(output, /password/);
     await assert.rejects(explain(engine, 'SELECT {missing:UInt64}'), /not set/);
-    await assert.rejects(explain(engine, 'SELECT {n:UInt8}', { queryParameters: { n: '999' } }));
+    await assert.rejects(explain(engine, 'SELECT {n:UInt8}', { queryParameters: { n: '9x' } }));
   });
 });
 

@@ -57,7 +57,7 @@ test('numeric conversion fallbacks preserve types and reject invalid signatures'
   await withEngine(async (execute) => {
     assert.equal(await output(execute, "SELECT toInt8OrNull('128'),toUInt8OrZero('-1'),toInt8OrDefault('bad',toInt8(7))," +
       "toDecimal32OrNull('1.234',2),toTypeName(toInt32OrNull('bad'))"), '[null, 0, 7, 1.23, "Nullable(Int32)"]\n');
-    await assert.rejects(() => execute('SELECT toInt8OrNull(12)'), /String or FixedString/);
+    await assert.rejects(() => execute('SELECT toInt8OrNull(12)'), /should take String argument/);
     await assert.rejects(() => execute("SELECT toInt8OrDefault('bad',7)"), /Default value type/);
     await assert.rejects(() => execute("SELECT toDecimal32OrNull('1',10)"), /Invalid scale/);
     await assert.rejects(() => execute("SELECT toInt8OrZero('1',2)"), /argument count/);

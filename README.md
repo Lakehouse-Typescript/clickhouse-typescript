@@ -35,6 +35,7 @@ The HTTP and Native TCP endpoints are described in [Development](#development).
   - [Join tables](#join-tables)
   - [Variant values](#variant-values)
   - [Query settings](#query-settings)
+  - [Large queries](#large-queries)
   - [Query parameters](#query-parameters)
   - [System catalog](#system-catalog)
   - [Distributed tables](#distributed-tables)
@@ -55,6 +56,7 @@ The HTTP and Native TCP endpoints are described in [Development](#development).
 - [Input tables](#input-tables)
 - [Users and access control](#users-and-access-control)
 - [Storage direction](#storage-direction)
+- [Third-party code](#third-party-code)
 
 </details>
 
@@ -126,7 +128,10 @@ node scripts/generate-clickhouse-simple-case.mjs pcre_ucd.c
 The HTTP endpoint listens on `http://127.0.0.1:8123`, and the Native TCP
 interface listens on `127.0.0.1:9000`. Set `CLICKHOUSE_HTTP_HOST`,
 `CLICKHOUSE_HTTP_PORT`, `CLICKHOUSE_TCP_HOST`, `CLICKHOUSE_TCP_PORT`, or
-`CLICKHOUSE_DATA_DIR` to change the addresses or local data directory. Set
+`CLICKHOUSE_DATA_DIR` to change the addresses or local data directory. One
+server at a time can use a data directory: the file `status` names the process
+that has it, and a file left by a process that is gone does not count. The file
+`uuid` keeps the identity of the server that `serverUUID()` returns. Set
 `CLICKHOUSE_OLD_PARTS_LIFETIME_SECONDS` to configure how many seconds inactive
 MergeTree parts are retained; it defaults to `480`. Both
 interfaces share the SQL engine and MergeTree storage. Native TCP supports
@@ -784,6 +789,18 @@ LEFT JOIN (SELECT toUInt64(1) AS number, 'matched' AS value) AS labels USING (nu
 SETTINGS join_use_nulls = 1;
 ```
 
+### Large queries
+
+Results of simple reads leave the server while the query is still running. Others
+are kept until they are complete. `INTO OUTFILE` belongs to clients, as in
+ClickHouse; the server refuses it.
+
+A Node.js process that runs out of memory ends with all its queries. The server
+therefore watches its memory and stops the query that holds the most of it with
+`MEMORY_LIMIT_EXCEEDED`. `max_memory_usage` limits a single query. Start Node.js
+with a larger `--max-old-space-size` to give queries more room. `GROUP BY` and
+`DISTINCT` hold up to 16.7 million keys.
+
 ### Query parameters
 
 Typed placeholders such as `{value: UInt64}` keep request values separate from
@@ -946,8 +963,9 @@ Native block so the destination applies their defaults.
 `ReplicatedMergeTree` uses Keeper to register replicas, reserve shared part block
 numbers, and publish inserted parts to a sequential log before activating them
 locally. Replicas replay that log and stream immutable part files over the HTTP
-endpoint. A newly added replica replays the existing log before it reaches the
-current position. Active Keeper membership authorizes each part transfer.
+endpoint. A newly added replica starts with the parts that are current and goes
+on with the log from there. Entries that every replica has read are removed from
+the log. Active Keeper membership authorizes each part transfer.
 Keeper retains recent insert block fingerprints so retrying an accepted block
 returns success without writing it again. The `insert_deduplication_token`
 setting overrides the content fingerprint when an application supplies a
@@ -1020,6 +1038,29 @@ SYSTEM SYNC REPLICA analytics.events LIGHTWEIGHT FROM 'replica_1';
 The `receive_timeout` setting controls how long synchronization waits.
 Queue entries and the log position are stored in Keeper, so a restarted
 replica can continue processing its pending work.
+
+A server starts without Keeper, too. Its replicated tables can be read, and
+writes answer `TABLE_IS_READ_ONLY` until Keeper is back. After a lost connection
+or an expired session the server registers its replicas again by itself. An
+insert whose answer from Keeper was lost is checked and neither lost nor written
+twice. A server that takes over from a killed one waits about two seconds for
+its lock when the address of that server refuses connections, and otherwise until
+the Keeper session ends.
+
+`DROP TABLE` takes the replica out of Keeper. For a server that is gone for good,
+another replica can do it. A replica that lost its metadata in Keeper can write
+it again from its own parts.
+
+```sql
+SYSTEM DROP REPLICA 'replica_2' FROM TABLE analytics.events;
+SYSTEM RESTART REPLICA analytics.events;
+SYSTEM RESTORE REPLICA analytics.events;
+```
+
+`CREATE TABLE` answers `REPLICA_ALREADY_EXISTS` when Keeper still has a replica of
+that name. Version 0.1.0 kept a different layout in Keeper: stop all replicas
+of a table, upgrade them, and start them again. Older versions cannot read the
+new layout.
 
 ### Background operations
 
@@ -1346,11 +1387,15 @@ Small
 parts merge in the background, and `OPTIMIZE TABLE` requests a merge. A table's
 `PRIMARY KEY` can be a prefix of `ORDER BY`, letting the sparse index use that
 key while parts remain sorted by the full ordering key. HTTP query results support
-tab-separated text, TSKV, CSV, Values, JSON, JSONCompact, JSONStrings, JSONCompactStrings,
-JSONEachRow, JSONObjectEachRow, JSONCompactEachRow, JSONColumns, JSONCompactColumns,
-JSONColumnsWithMetadata, revision-0 `FORMAT Native`, and
-`RowBinary`, `RowBinaryWithNames`, `RowBinaryWithNamesAndTypes`, and
-`Parquet`, `Arrow`, and `ArrowStream` binary formats. JSON envelopes include result metadata and query statistics for elapsed
+tab-separated text, TSKV, CSV, CustomSeparated, Template, Values, SQLInsert, the JSON
+formats, the Pretty formats, Vertical, Markdown, XML, HiveText, Prometheus,
+`Native`, the RowBinary formats, and the binary formats `Parquet`, `Arrow`,
+`ArrowStream`, `Avro`, `BSONEachRow`, `MsgPack`, `Npy`, and `Buffers`.
+`system.formats` lists the names that ClickHouse knows. This server answers
+`NOT_IMPLEMENTED` for `ORC`, `Protobuf` and its variants, `CapnProto`,
+`AvroConfluent`, `GeoJSON`, `SQLite`, `MySQLDump`, `MySQLWire`, `PostgreSQLWire`,
+`PNG`, `DWARF`, `Freeform`, `Puffin`, `PuffinMetadata`, and `ParquetMetadata`.
+JSON envelopes include result metadata and query statistics for elapsed
 time, rows read, and column-data bytes read. Scalar types include
 `UInt8/16/32/64`, `Int8/16/32/64`, `Float32/64`, `Date`, `Date32`, `DateTime`,
 `DateTime64(precision)`, `Time`, `Time64(precision)`, `Decimal(P[, S])`, `Decimal32/64/128/256/512(S)`,
@@ -2430,7 +2475,9 @@ the ordering, primary, partition, and engine keys.
 HTTP inserts accept `JSON` and `JSONCompact` envelopes, `JSONColumns`,
 `JSONCompactColumns`, `JSONColumnsWithMetadata`, `JSONEachRow`, `JSONObjectEachRow`,
 `JSONCompactEachRow`, its `WithNames` and `WithNamesAndTypes` variants, and
-the corresponding `JSONCompactStringsEachRow` formats.
+the corresponding `JSONCompactStringsEachRow` formats. `JSONAsString`,
+`JSONAsObject`, `LineAsString`, `RawBLOB`, `Regexp`, `Template`, `CustomSeparated`,
+`Form`, `Avro`, `BSONEachRow`, `MsgPack`, `Npy`, and `Buffers` are accepted as well.
 HTTP inserts also accept `TSKV`, `TabSeparated`/`TSV`, `TabSeparatedWithNames`, and
 `TabSeparatedWithNamesAndTypes`, plus `CSV`, `CSVWithNames`,
 `CSVWithNamesAndTypes`, `RowBinary`, `RowBinaryWithNames`, and
@@ -2667,6 +2714,12 @@ SELECT site_id, reading
 FROM analytics.measurements
 WHERE reading >= 100;
 ```
+
+## Third-party code
+
+Some algorithms and tables follow other projects, so that results are the same as
+in ClickHouse. [LICENSE.third-party.md](LICENSE.third-party.md) names them with
+their licences.
 
 [lh-pkg]: https://www.npmjs.com/package/clickhouse-typescript
 [lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs

@@ -1,3 +1,4 @@
+import { ClickHouseError } from '../error-definitions.js';
 import { decodeByteString } from '../storage/byte-string.js';
 import { isFixedStringDataType } from '../storage/fixed-string.js';
 import {
@@ -354,7 +355,8 @@ export function evaluateStringPrintf(values: readonly unknown[], types: readonly
   const leadingLiteral = parts.length > 0 && (parts[0]![0] !== 37 || parts[0]![1] === 37);
   const firstSpecifier = leadingLiteral ? 1 : 0;
   if (parts.length === 0 || parts.length - firstSpecifier !== values.length - 1) {
-    throw new Error('printf argument count does not match the format');
+    throw new ClickHouseError('NUMBER_OF_ARGUMENTS_DOESNT_MATCH',
+      `Number of arguments for function printf doesn't match: passed ${values.length}, but format is ${pattern.toString('utf8')}`);
   }
   const result: Buffer[] = [];
   if (leadingLiteral) result.push(unescapePercent(parts[0]!));

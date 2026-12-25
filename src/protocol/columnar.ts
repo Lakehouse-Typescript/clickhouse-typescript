@@ -463,7 +463,9 @@ function readArrowValue(data: arrow.Data, index: number, target?: DataType, fiel
     if (arrow.DataType.isNull(child.type)) return null;
     if (targetType !== undefined && (isVariantDataType(targetType) || targetType === 'Dynamic')) {
       const variants = isVariantDataType(targetType) ? variantDataTypes(targetType) : undefined;
-      const member = variants?.find((variant) => variant === field.name) ?? (isDataType(field.name) ? field.name : undefined);
+      const similar = variants?.filter((variant) => variant.startsWith(field.name + '(')) ?? [];
+      const member = variants?.find((variant) => variant === field.name) ?? (similar.length === 1 ? similar[0] : undefined) ??
+        (isDataType(field.name) ? field.name : undefined);
       if (member === undefined || variants !== undefined && !variants.includes(member)) {
         throw new Error('Unsupported Arrow union member ' + field.name + ' for ' + targetType);
       }
@@ -541,6 +543,11 @@ function readArrowValue(data: arrow.Data, index: number, target?: DataType, fiel
     const ticks = BigInt(data.values[index]);
     if (targetType === 'Time') return Number(ticks / (10n ** BigInt(precision)));
     return formatTimeValue(ticks, precision);
+  }
+  if (arrow.DataType.isUtf8(type) || arrow.DataType.isLargeUtf8(type)) {
+    // The library replaces invalid UTF-8 when it decodes text itself.
+    const bytes = (data.values as Uint8Array).subarray(Number(data.valueOffsets[index]), Number(data.valueOffsets[index + 1]));
+    return coerceScalar(decodeByteString(bytes), target, type);
   }
   const value: unknown = arrow.makeVector(data).get(index);
   if (value instanceof Uint8Array) {

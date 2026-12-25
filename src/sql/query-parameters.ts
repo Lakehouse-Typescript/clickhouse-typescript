@@ -1,22 +1,22 @@
+import { describeError } from '../error-classification.js';
+import { ClickHouseError } from '../error-definitions.js';
+import { ByteReader } from '../protocol/formats/input/byte-reader.js';
+import { scaledText } from '../protocol/formats/input/numbers.js';
+import { plainInputSettings } from '../protocol/formats/input/input-settings.js';
+import { createTypeReader } from '../protocol/formats/input/type-input.js';
+import { formatClickHouseText } from '../storage/clickhouse-text.js';
+import { enumTypeInfo } from '../storage/enums.js';
+import { expressionColumnName, stringLiteralName } from './column-names.js';
 import { tokenize } from './lexer.js';
-import { parseExpression } from './parser.js';
 import {
-  baseDataType,
-  exactNumericLiteral,
-  isArrayDataType,
-  isDataType,
-  isDynamicIntegerType,
-  isLowCardinalityDataType,
-  isMapDataType,
-  isNullableDataType,
-  isNullableValueType,
-  isTupleDataType,
-  lowCardinalityElementDataType,
-  normalizeValue,
-  type ColumnValue,
-  type DataType,
+  arrayElementDataType, baseDataType, dateTime64PrecisionOf, isArrayDataType, isLowCardinalityDataType, isMapDataType,
+  isNullableDataType, isTupleDataType, lowCardinalityElementDataType, mapKeyValueDataTypes, tupleFields,
+  type ColumnValue, type DataType,
 } from '../storage/types.js';
-import type { Expression } from './ast.js';
+
+export function missingQueryParameter(name: string): ClickHouseError {
+  return new ClickHouseError('UNKNOWN_QUERY_PARAMETER', `Substitution \`${name}\` is not set`);
+}
 
 export function expandIdentifierQueryParameters(
   sql: string,
@@ -37,10 +37,11 @@ export function expandIdentifierQueryParameters(
       closing.kind !== 'symbol' || closing.text !== '}'
     ) continue;
     const value = parameters.get(name.text);
-    if (value === undefined) throw new Error(`Missing value for query parameter '${name.text}'`);
-    if (value.length === 0 || value.includes('\0')) {
-      throw new Error(`Invalid identifier value for query parameter '${name.text}'`);
+    if (value === undefined) throw missingQueryParameter(name.text);
+    if (value.length === 0) {
+      throw new ClickHouseError('BAD_QUERY_PARAMETER', `Empty Identifier part after parameter \`${name.text}\` substitution`);
     }
+    if (value.includes('\0')) throw new Error(`Invalid identifier value for query parameter '${name.text}'`);
     replacements.push({
       start: opening.position,
       end: closing.position + closing.text.length,
@@ -56,143 +57,64 @@ export function expandIdentifierQueryParameters(
   return result;
 }
 
-export function parseQueryParameterValue(
-  name: string,
-  type: DataType,
-  input: string,
-): ColumnValue {
+/** Reads the value of a query parameter as ClickHouse does: as one escaped field of the TSV format. */
+export function parseQueryParameterValue(name: string, type: DataType, input: string, typeText?: string): ColumnValue {
+  const text = Buffer.from(input, 'utf8');
+  const reader = new ByteReader(text);
+  let value: unknown;
+  let position = 0;
+  const shown = typeText ?? type;
   try {
-    return normalizeValue(type, parameterValue(type, input));
+    value = createTypeReader(type, plainInputSettings(), true).escaped(reader);
+    position = reader.position;
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new Error(`Value for query parameter '${name}' cannot be parsed as ${type}: ${reason}`);
+    const { name: errorName, message } = describeError(error);
+    if (NUMBER_ERRORS.has(errorName) && !DATE_TYPE.test(type)) {
+      position = 0;
+      value = undefined;
+    } else {
+      throw new ClickHouseError(errorName === 'ATTEMPT_TO_READ_AFTER_EOF' && /Float/.test(type) ? 'CANNOT_PARSE_NUMBER' : errorName, `${message}: value ${input} cannot be parsed as ${shown} for query parameter '${name}'`);
+    }
   }
+  if (position < text.length || value === undefined) {
+    throw new ClickHouseError('BAD_QUERY_PARAMETER', `Value ${input} cannot be parsed as ${shown} for query parameter '${name}' ` +
+      `because it isn't parsed completely: only ${position} of ${text.length} bytes was parsed: ${text.subarray(0, position).toString('utf8')}`);
+  }
+  return value as ColumnValue;
 }
 
-function parameterValue(type: DataType, input: string): unknown {
-  if (input === '\\N') {
-    if (isNullableValueType(type) || type === 'Nothing') return null;
-    throw new Error(`${type} does not accept NULL`);
-  }
-  if (isNullableDataType(type)) {
-    const nestedType = type.slice('Nullable('.length, -1);
-    if (!isDataType(nestedType)) throw new Error(`Invalid nested type for ${type}`);
-    return parameterValue(nestedType, input);
-  }
-  if (isLowCardinalityDataType(type)) {
-    return parameterValue(lowCardinalityElementDataType(type), input);
-  }
-  if (isArrayDataType(type) || isMapDataType(type) || isTupleDataType(type)) {
-    const value = expressionParameterValue(parseExpression(input));
-    if (isArrayDataType(type) && !Array.isArray(value)) throw new Error(`Expected an array for ${type}`);
-    if (isMapDataType(type) && !Array.isArray(value)) throw new Error(`Expected key/value pairs for ${type}`);
-    if (isTupleDataType(type) && !Array.isArray(value)) throw new Error(`Expected a tuple for ${type}`);
-    return value;
-  }
+const NUMBER_ERRORS: ReadonlySet<string> = new Set(['CANNOT_PARSE_NUMBER', 'CANNOT_PARSE_TEXT', 'CANNOT_PARSE_INPUT_ASSERTION_FAILED']);
+const DATE_TYPE = /Float|Date|Time|Array|Tuple|Map|Enum|JSON/;
 
-  const baseType = baseDataType(type);
-  if (baseType === 'String' || baseType === 'Enum8' || baseType === 'Enum16' ||
-      baseType === 'Date' || baseType === 'Date32' || baseType === 'DateTime' || baseType === 'DateTime64' ||
-      baseType === 'UUID' || baseType === 'IPv4' || baseType === 'IPv6') {
-    return decodeEscapedText(input);
+/** The value of a parameter as ClickHouse prints it in a column name. */
+function constantName(value: unknown, type: DataType): string {
+  if (value === null) return 'NULL';
+  if (isLowCardinalityDataType(type)) return constantName(value, lowCardinalityElementDataType(type));
+  if (isNullableDataType(type)) return constantName(value, type.slice('Nullable('.length, -1) as DataType);
+  if (isArrayDataType(type) && Array.isArray(value)) {
+    return `[${value.map((item) => constantName(item, arrayElementDataType(type))).join(', ')}]`;
   }
-  if (baseType === 'Bool') {
-    const normalized = input.toLowerCase();
-    if (normalized === '1' || normalized === 'true') return true;
-    if (normalized === '0' || normalized === 'false') return false;
-    throw new Error(`Expected Bool, received ${input}`);
+  if (isTupleDataType(type) && Array.isArray(value)) {
+    const fields = tupleFields(type);
+    return `(${value.map((item, index) => constantName(item, fields[index]!.type)).join(', ')})`;
   }
-  if (baseType === 'UInt64' || baseType === 'Int64' || isDynamicIntegerType(baseType) ||
-      baseType.startsWith('Decimal')) {
-    return input;
+  if (isMapDataType(type) && Array.isArray(value)) {
+    const parts = mapKeyValueDataTypes(type);
+    return `[${(value as readonly (readonly unknown[])[]).map((entry) =>
+      `(${entry.map((item, index) => constantName(item, parts[index]!)).join(', ')})`).join(', ')}]`;
   }
-  if (type === 'Nothing') return null;
-  if (baseType === 'Float32' || baseType === 'Float64' || baseType === 'BFloat16' ||
-      baseType === 'UInt8' || baseType === 'UInt16' || baseType === 'UInt32' ||
-      baseType === 'Int8' || baseType === 'Int16' || baseType === 'Int32') {
-    const value = expressionParameterValue(parseExpression(input));
-    return value;
-  }
-  return normalizeValue(type, decodeEscapedText(input));
+  const info = enumTypeInfo(type);
+  if (info !== undefined) return String(typeof value === 'string' ? info.byName.get(value) : value);
+  const base = baseDataType(type);
+  if (typeof value === 'boolean') return `'${value}'`;
+  if (base === 'DateTime64' && typeof value === 'bigint') return `'${scaledText(value, dateTime64PrecisionOf(type) ?? 3)}'`;
+  if (typeof value === 'number') return /^(?:Float|BFloat)/.test(base) ? expressionColumnName({ kind: 'literal', value, dataType: 'Float64' }) : String(value);
+  if (typeof value === 'bigint' && /^U?Int/.test(base)) return String(value);
+  return stringLiteralName(formatClickHouseText(value, type, false).toString('utf8'));
 }
 
-function expressionParameterValue(expression: Expression): unknown {
-  switch (expression.kind) {
-    case 'literal':
-      if (expression.numericText !== undefined && /[.eE]/.test(expression.numericText)) {
-        return exactNumericLiteral(expression.numericText);
-      }
-      return expression.value;
-    case 'tuple':
-      return expression.elements.map(expressionParameterValue);
-    case 'unary': {
-      if (expression.operator !== '-' && expression.operator !== '+') {
-        throw new Error('Query parameter values only accept numeric unary operators');
-      }
-      const operand = expressionParameterValue(expression.operand);
-      if (expression.operator === '+') return operand;
-      if (typeof operand === 'bigint') return -operand;
-      if (typeof operand === 'number') return -operand;
-      if (typeof operand === 'object' && operand !== null && 'text' in operand && typeof operand.text === 'string') {
-        return exactNumericLiteral(`-${operand.text}`);
-      }
-      throw new Error('Query parameter unary sign requires a number');
-    }
-    case 'function': {
-      const name = expression.name.toLowerCase();
-      if (name === 'array' || name === 'tuple') return expression.arguments.map(expressionParameterValue);
-      if (name === 'map') {
-        if (expression.arguments.length % 2 !== 0) throw new Error('Map parameter requires key/value pairs');
-        const entries: unknown[][] = [];
-        for (let index = 0; index < expression.arguments.length; index += 2) {
-          entries.push([
-            expressionParameterValue(expression.arguments[index]!),
-            expressionParameterValue(expression.arguments[index + 1]!),
-          ]);
-        }
-        return entries;
-      }
-      throw new Error('Query parameter values accept literal, array, map, and tuple forms');
-    }
-    default:
-      throw new Error('Query parameter values accept literal, array, map, and tuple forms');
-  }
-}
-
-function decodeEscapedText(value: string): string {
-  let result = '';
-  for (let index = 0; index < value.length; index += 1) {
-    const character = value[index]!;
-    if (character !== '\\') {
-      result += character;
-      continue;
-    }
-    const escaped = value[index + 1];
-    if (escaped === undefined) throw new Error('Unterminated escaped value');
-    if (escaped === 'x') {
-      const hex = value.slice(index + 2, index + 4);
-      if (/^[0-9a-fA-F]{2}$/.test(hex)) {
-        result += String.fromCharCode(Number.parseInt(hex, 16));
-        index += 3;
-        continue;
-      }
-    }
-    const escapes: Readonly<Record<string, string>> = {
-      '0': '\0',
-      a: '\x07',
-      b: '\b',
-      e: '\x1b',
-      f: '\f',
-      n: '\n',
-      r: '\r',
-      t: '\t',
-      v: '\v',
-      '\\': '\\',
-      "'": "'",
-      '"': '"',
-    };
-    result += escapes[escaped] ?? escaped;
-    index += 1;
-  }
-  return result;
+/** The column name of a query parameter: `_CAST(value, 'type')`, with the type as it was written. */
+export function queryParameterColumnName(value: ColumnValue, type: DataType, typeText: string): string {
+  const name = constantName(value, type);
+  return type === 'String' ? name : `_CAST(${name}, ${stringLiteralName(typeText)})`;
 }

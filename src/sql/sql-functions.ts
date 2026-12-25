@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { normalizeAggregateFunctionAlias } from '../storage/types.js';
 import type { ColumnValue } from '../storage/types.js';
-import type { Expression, Statement } from './ast.js';
+import type { Expression, Statement, WithExpressionDefinition } from './ast.js';
 import { functionCatalogRows, isBuiltinFunctionName } from './function-catalog.js';
 import { parseExpression } from './parser.js';
 
@@ -173,13 +173,24 @@ function quoteFunctionName(name: string): string {
 export function expandSqlFunctions<T extends Statement | Expression>(
   statement: T,
   definitions: ReadonlyMap<string, Definition>,
-  expressionName: (expression: Expression) => string,
 ): T {
-  if (definitions.size === 0 || statement.kind === 'createFunction') return statement;
+  if (statement.kind === 'createFunction' || definitions.size === 0 && !hasLambdaAlias(statement)) return statement;
   let expansions = 0;
-  const expand = (value: unknown, stack: readonly string[]): unknown => {
-    if (Array.isArray(value)) return mapArray(value, (item) => expand(item, stack));
+  const expand = (value: unknown, stack: readonly string[], definitions: ReadonlyMap<string, Definition>): unknown => {
+    if (Array.isArray(value)) return mapArray(value, (item) => expand(item, stack, definitions));
     if (!isRecord(value)) return value;
+    if (value.kind === 'select' && Array.isArray(value.withExpressions)) {
+      const aliases = value.withExpressions as readonly WithExpressionDefinition[];
+      const scope = new Map(definitions);
+      for (const { name, expression } of aliases) {
+        if (expression.kind === 'lambda') scope.set(name, { name, sql: '', lambda: expression });
+      }
+      if (scope.size > definitions.size || aliases.some(({ expression }) => expression.kind === 'lambda')) {
+        const { withExpressions: _withExpressions, ...query } = value;
+        const remaining = aliases.filter(({ expression }) => expression.kind !== 'lambda');
+        return expand({ ...query, ...(remaining.length === 0 ? {} : { withExpressions: remaining }) }, stack, scope);
+      }
+    }
     if (value.kind === 'apply' && typeof value.functionName === 'string') {
       const name = typeof value.originalName === 'string' ? value.originalName : value.functionName;
       const definition = definitions.get(name);
@@ -187,7 +198,7 @@ export function expandSqlFunctions<T extends Statement | Expression>(
         if (stack.includes(name)) throw new Error(`Recursive lambda ${name}`);
         if (++expansions > 10_000 || stack.length >= 100) throw new Error('SQL function expansion limit exceeded');
         if (definition.lambda.parameters.length !== 1) throw new Error(`SQL function ${name} expects ${definition.lambda.parameters.length} arguments`);
-        return { ...value, lambda: expand(definition.lambda, [...stack, name]) };
+        return { ...value, lambda: expand(definition.lambda, [...stack, name], definitions), sqlFunction: name };
       }
     }
     if (value.kind === 'function' && typeof value.name === 'string' && Array.isArray(value.arguments)) {
@@ -197,12 +208,12 @@ export function expandSqlFunctions<T extends Statement | Expression>(
         if (stack.includes(name)) throw new Error(`Recursive lambda ${name}`);
         if (++expansions > 10_000 || stack.length >= 100) throw new Error('SQL function expansion limit exceeded');
         if (value.parameters !== undefined) throw new Error(`SQL function ${name} does not accept parameters`);
-        const args = value.arguments.map((argument: Expression) => expand(argument, stack) as Expression);
+        const args = value.arguments.map((argument: Expression) => expand(argument, stack, definitions) as Expression);
         if (args.length !== definition.lambda.parameters.length) {
           throw new Error(`Lambda ${formatExpression(definition.lambda)} expect ${definition.lambda.parameters.length} arguments. Actual: ${args.length}`);
         }
         const substitutions = new Map(definition.lambda.parameters.map((parameter, index) => [parameter, args[index]!]));
-        return expand(substituteSqlFunction(definition.lambda.body, substitutions), [...stack, name]);
+        return expand(substituteSqlFunction(definition.lambda.body, substitutions), [...stack, name], definitions);
       }
       const first: unknown = value.arguments[0];
       if (isHigherOrderFunction(value.name) && isRecord(first) && first.kind === 'identifier' && typeof first.name === 'string') {
@@ -210,85 +221,24 @@ export function expandSqlFunctions<T extends Statement | Expression>(
         if (referenced !== undefined) {
           if (stack.includes(first.name)) throw new Error(`Recursive lambda ${first.name}`);
           if (++expansions > 10_000 || stack.length >= 100) throw new Error('SQL function expansion limit exceeded');
-          const args = [expand(referenced.lambda, [...stack, first.name]),
-            ...value.arguments.slice(1).map((argument: unknown) => expand(argument, stack))];
+          const args = [expand(referenced.lambda, [...stack, first.name], definitions),
+            ...value.arguments.slice(1).map((argument: unknown) => expand(argument, stack, definitions))];
           return { ...value, arguments: args };
         }
       }
     }
-    const mapped = mapRecord(value, (child) => expand(child, stack));
-    if (value.kind === 'select' && Array.isArray(value.items) && mapped !== value && Array.isArray(mapped.items)) {
-      const items = mapped.items.map((item: unknown, index: number) => {
-        const original: unknown = value.items instanceof Array ? value.items[index] : undefined;
-        if (!isRecord(item) || !isRecord(original) || item.expression === original.expression ||
-            original.alias !== undefined || original.outputName !== undefined) return item;
-        return { ...item, outputName: resultExpressionName(original.expression as Expression, definitions, expressionName) };
-      });
-      return { ...mapped, items };
-    }
-    return mapped;
+    return mapRecord(value, (child) => expand(child, stack, definitions));
   };
-  return expand(statement, []) as T;
+  return expand(statement, [], definitions) as T;
 }
 
-function resultExpressionName(
-  expression: Expression,
-  definitions: ReadonlyMap<string, Definition>,
-  fallback: (expression: Expression) => string,
-): string {
-  const name = (item: Expression): string => resultExpressionName(item, definitions, fallback);
-  switch (expression.kind) {
-    case 'literal': return formatExpression(expression);
-    case 'identifier': return expression.name;
-    case 'tuple': return `(${expression.elements.map(name).join(', ')})`;
-    case 'function': {
-      if (expression.arrayLiteral) return `[${expression.arguments.map(name).join(', ')}]`;
-      const original = expression.originalName ?? expression.displayName ?? expression.name;
-      const functionName = definitions.has(original) ? original : canonicalBuiltinName(original);
-      const parameters = expression.parameters === undefined ? '' : `(${expression.parameters.map(name).join(', ')})`;
-      return `${functionName}${parameters}(${expression.arguments.map(name).join(', ')})`;
-    }
-    case 'unary': {
-      if (expression.literalSign) return `${expression.operator}${name(expression.operand)}`;
-      if (expression.operator === '+') return name(expression.operand);
-      const operator = ({ '-': 'negate', NOT: 'not', 'IS NULL': 'isNull', 'IS NOT NULL': 'isNotNull' } as Record<string, string>)[expression.operator];
-      return operator === undefined ? fallback(expression) : `${operator}(${name(expression.operand)})`;
-    }
-    case 'binary': {
-      if ((expression.operator === 'BETWEEN' || expression.operator === 'NOT BETWEEN') && expression.right.kind === 'tuple' &&
-          expression.right.elements.length === 2) {
-        const [lower, upper] = expression.right.elements;
-        const left = name(expression.left);
-        return expression.operator === 'BETWEEN'
-          ? `and(greaterOrEquals(${left}, ${name(lower!)}), lessOrEquals(${left}, ${name(upper!)}))`
-          : `or(less(${left}, ${name(lower!)}), greater(${left}, ${name(upper!)}))`;
-      }
-      const operators: Readonly<Record<string, string>> = {
-        '+': 'plus', '-': 'minus', '*': 'multiply', '/': 'divide', '%': 'modulo',
-        '=': 'equals', '==': 'equals', '!=': 'notEquals', '<>': 'notEquals', '<': 'less',
-        '<=': 'lessOrEquals', '>': 'greater', '>=': 'greaterOrEquals', AND: 'and', OR: 'or',
-        LIKE: 'like', 'NOT LIKE': 'notLike', ILIKE: 'ilike', 'NOT ILIKE': 'notILike',
-      };
-      const operator = operators[expression.operator];
-      if (operator === undefined) return fallback(expression);
-      const parts: Expression[] = [];
-      const collect = (item: Expression): void => {
-        if ((expression.operator === 'AND' || expression.operator === 'OR') && item.kind === 'binary' && item.operator === expression.operator) {
-          collect(item.left); collect(item.right);
-        } else parts.push(item);
-      };
-      if (expression.operator === 'AND' || expression.operator === 'OR') collect(expression);
-      else parts.push(expression.left, expression.right);
-      return `${operator}(${parts.map(name).join(', ')})`;
-    }
-    case 'membership': {
-      const operator = `${expression.global ? 'global' : ''}${expression.negated ? 'NotIn' : 'In'}`;
-      const canonical = expression.global ? operator : operator[0]!.toLowerCase() + operator.slice(1);
-      const values = expression.subquerySql ?? `(${expression.values.map(name).join(', ')})`;
-      return `${canonical}(${name(expression.operand)}, ${values})`;
-    }
-    default: return fallback(expression);
-  }
+function hasLambdaAlias(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasLambdaAlias);
+  if (!isRecord(value)) return false;
+  if (value.kind === 'select' && Array.isArray(value.withExpressions) &&
+      (value.withExpressions as readonly WithExpressionDefinition[]).some(({ expression }) => expression.kind === 'lambda')) return true;
+  if (value.kind === 'insert') return hasLambdaAlias(value.select);
+  return Object.values(value).some(hasLambdaAlias);
 }
 
 export function substituteSqlFunction(expression: Expression, substitutions: ReadonlyMap<string, Expression>): Expression {

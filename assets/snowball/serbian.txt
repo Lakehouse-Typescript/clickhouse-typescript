@@ -1,0 +1,412 @@
+# serbian
+group v aeiou
+group sa ćčđšž
+group ca bcdfghjklmnprstvzćčđšž
+group rg r
+among 0 1: а
+among 0 2: б
+among 0 3: в
+among 0 4: г
+among 0 5: д
+among 0 7: е
+among 0 8: ж
+among 0 9: з
+among 0 10: и
+among 0 12: к
+among 0 13: л
+among 0 15: м
+among 0 16: н
+among 0 18: о
+among 0 19: п
+among 0 20: р
+among 0 21: с
+among 0 22: т
+among 0 24: у
+among 0 25: ф
+among 0 26: х
+among 0 27: ц
+among 0 28: ч
+among 0 30: ш
+among 0 6: ђ
+among 0 11: ј
+among 0 14: љ
+among 0 17: њ
+among 0 23: ћ
+among 0 29: џ
+strings 0 a|b|v|g|d|đ|e|ž|z|i|j|k|l|lj|m|n|nj|o|p|r|s|t|ć|u|f|h|c|č|dž|š
+among 1 73: daba
+among 1 12: ajaca ajac
+among 1 14: ejaca ejac
+among 1 13: ljaca ljac
+among 1 85: njaca njac
+among 1 15: ojaca ojac
+among 1 82: alaca aoca alac
+among 1 83: elaca elac
+among 1 84: olaca olac olce
+among 1 75: maca mac
+among 1 76: naca nac
+among 1 81: raca rac
+among 1 80: saca sac
+among 1 79: vaca vac
+among 1 18: šaca šac
+among 1 55: acaka acak
+among 1 16: ajaka
+among 1 17: ojaka
+among 1 78: anaka
+among 1 58: ataka atcima atci atak
+among 1 59: etaka etak
+among 1 60: itaka itci itak
+among 1 61: otaka otak
+among 1 62: utaka utcima utci utak
+among 1 54: ačaka ačak
+among 1 67: esama
+among 1 87: izama izam
+among 1 5: jacima jaci
+among 1 23: nicima
+among 1 24: ticima
+among 1 21: teticima tetici
+among 1 25: zicima
+among 1 74: čcima čci
+among 1 2: pesima pesi
+among 1 19: inzima inzi
+among 1 1: lozima lozi
+among 1 68: metara metar
+among 1 69: centara centar
+among 1 70: istara istar
+among 1 86: ekata ekat
+among 1 53: anata
+among 1 22: nstava
+among 1 29: kustava
+among 1 11: anjac
+among 1 88: jebe
+among 1 27: kuse
+among 1 42: rave
+among 1 52: save
+among 1 51: šave
+among 1 89: baci
+among 1 20: tvenici
+among 1 26: snici
+among 1 4: bojci
+among 1 3: vojci
+among 1 66: ojsci
+among 1 57: usak
+among 1 56: ušak
+among 1 65: tican
+among 1 7: cajan
+among 1 6: čajan
+among 1 77: voljan
+among 1 63: eskan
+among 1 40: alan
+among 1 33: bilan
+among 1 37: gilan
+among 1 39: nilan
+among 1 38: rilan
+among 1 36: silan
+among 1 34: tilan
+among 1 35: avilan
+among 1 9: laran
+among 1 8: eran
+among 1 91: asan
+among 1 10: esan
+among 1 31: dusan
+among 1 28: kusan
+among 1 47: atan
+among 1 50: pletan
+among 1 49: tetan
+among 1 32: antan
+among 1 44: pravan
+among 1 43: stavan
+among 1 46: sivan
+among 1 45: tivan
+among 1 41: ozan
+among 1 64: tičan
+among 1 90: ašan
+among 1 30: dušan
+among 1 48: enat
+among 1 72: oscu
+among 1 71: ošću
+among 2 124: aca acega acoga acila acima acena ace acile acome acene acise acite aciste aceg acog acih acuh aci aceci acili
+among 2 124: aceni aciti acoj acem acim acom acen acio acilo acimo acismo aceno acis acit acemu acomu
+among 2 125: eca ecega ecoga ecima ece ecome eceg ecog ecih ecuh ecoj ecem ecim ecom ecemu ecomu
+among 2 126: uca ucega ucoga ucima uce ucome uceg ucog ucih ucuh ucoj ucem ucim ucom ucemu ucomu
+among 2 20: ga gama govima gova ge gove gi govi gom go gu
+among 2 84: anjijega anjega anjoga anjija anja anjijima anjima anjije anje anjome anjijeg anjeg anjog anjijih anjih anjiji anji
+among 2 84: anjijoj anjoj anjijem anjem anjijim anjim anjom anjo anjiju anju anjijemu anjemu anjomu
+among 2 85: enjijega enjega enjoga enjija enja enjijima enjima enjije enje enjome enjijeg enjeg enjog enjijih enjih enjiji enji
+among 2 85: enjijoj enjoj enjijem enjem enjijim enjim enjom enjo enjiju enju enjijemu enjemu enjomu
+among 2 122: snjijega snjega snjoga snjija snja snjijima snjima snjije snje snjome snjijeg snjeg snjog snjijih snjih snjiji snji
+among 2 122: snjijoj snjoj snjem snjijim snjim snjom snjo snjiju snju snjijemu snjemu snjomu
+among 2 86: šnjijega šnjega šnjoga šnjija šnja šnjijima šnjima šnjije šnje šnjome šnjijeg šnjeg šnjog šnjijih šnjih šnjiji šnji
+among 2 86: šnjijoj šnjoj šnjijem šnjem šnjijim šnjim šnjom šnjo šnjiju šnju šnjijemu šnjemu šnjomu
+among 2 95: kijega kega koga kija ka kijima kima kije ke kome kijeg keg kog kijih kih kiji ki kijoj koj kijem kem kijim kim kom
+among 2 95: ko kiju ku kijemu kemu komu kov
+among 2 1: skijega skega skoga skija ska skijima skima skije ske skome skijeg skog skijih skih skiji ski skijoj skoj skijem skem
+among 2 1: skijim skim skom sko sku skijemu skemu skomu
+among 2 2: škijega škega škoga škija ška škijima škima škije ške škome škijeg škog škijih ških škiji ški škijoj škoj škijem škem
+among 2 2: škijim škim škom ško šku škijemu škemu škomu
+among 2 83: elijega elega eloga elija ela elijima elima elije ele elome elijeg eleg elog elijih elih eliji eli elijoj eloj
+among 2 83: elijem elem elijim elim elom elo eliju elu elijemu elemu elomu
+among 2 13: nijega nega noga nija nula nijima nima na nuta nije nule nome ne nete nite nuste nijeg neg nog nijih nih niji nuli
+among 2 13: ni nuti nući nuvši nijoj noj nijem nem nijim nim nom nulo nemo nimo nusmo no nuto nuo nut niju nijemu nemu nomu nu
+among 2 13: neš
+among 2 123: osijega osega osoga osija osijima osima osa osije osome ose osijeg oseg osog osijih osih osiji osi osijoj osoj
+among 2 123: snjijem osijem osem osijim osim osom osiju osijemu osemu osomu osu
+among 2 120: atijega atega atoga atija atijima atima ata atije atome atijeg ateg atog atijih atih atiji atoj atijem atem atijim
+among 2 120: atim atom ato atiju atijemu atemu atomu atu
+among 2 92: evitijega evitega evitoga evitija evitijima evitima evita evitije evitome evite evitijeg evitog evitijih evitih
+among 2 92: evitiji eviti evitijoj evitoj evitijem evitem evitijim evitim evitom evito evitijemu evitemu evitomu evitu
+among 2 93: ovitijega ovitega ovitoga ovitija ovitijima ovitima ovita ovitije ovitome ovite ovitijeg ovitog ovitijih ovitih
+among 2 93: ovitiji oviti ovitijoj ovitoj ovitijem ovitem ovitijim ovitim ovitom ovito ovitijemu ovitemu ovitomu ovitu
+among 2 94: astijega astega astoga astija astijima astima asta astije astome aste astijeg astog astijih astih astiji asti
+among 2 94: astijoj astoj astijem astem astijim astim astom asto astijemu astemu astomu astu
+among 2 77: avijega avega avoga avija avama avijima avima ava avije avome ave avijeg aveg avog avijih avih aviji avi avijoj avoj
+among 2 77: avijem avem avijim avim avom avo aviju avijemu avemu avomu avu
+among 2 78: evijega evega evoga evija evama evijima evima eva evije evome eve evijeg eveg evog evijih evih eviji evi evijoj evoj
+among 2 78: evijem evem evijim evim evom evo eviju evijemu evemu evomu evu
+among 2 79: ivijega ivega ivoga ivija ivama ivijima ivima iva ivije ivome ive ivijeg iveg ivog ivijih ivih iviji ivi ivijoj ivoj
+among 2 79: ivijem ivem ivijim ivim ivom ivo iviju ivijemu ivemu ivomu ivu
+among 2 80: ovijega ovega ovoga ovija ovijima ovima ova ovije ovome ove ovijeg oveg ovog ovijih ovih oviji ovi ovijoj ovoj
+among 2 80: ovijem ovijim ovim ovom ovo oviju ovijemu ovemu ovomu ovu
+among 2 91: ošijega ošega ošoga ošija ošijima ošima oša ošije ošome oše ošijeg ošeg ošog ošijih oših ošiji oši ošijoj ošoj
+among 2 91: ošijem ošem ošijim ošim ošom ošiju ošijemu ošemu ošomu ošu
+among 2 10: anega anima ana anina ane anine aneg ani anem anom aninom anin anemu anu aninu
+among 2 87: enega eneg enem enemu
+among 2 159: snega sneg snem snemu
+among 2 88: šnega šneg šnem šnemu
+among 2 14: aćega aćoga aćima aća aćome aće aćeg aćog aćih aćuh aćoj aćem aćim aćom aćemu aćomu
+among 2 15: ećega ećoga ećima eća ećome eće ećeg ećog ećih ećuh ećoj ećem ećim ećom ećemu ećomu
+among 2 16: ućega ućoga ućima uća ućome uće ućeg ućog ućih ućuh ućoj ućem ućim ućom ućemu ućomu
+among 2 19: loga logama loge logom logu
+among 2 137: cinoga cinama cinima cina cinome cine cinog cinih cini cinoj cinim cinom cino cinomu cinu
+among 2 89: činoga činama činima čina činome čine činog činih čini činoj činim činom čino činomu činu
+among 2 18: uga ugama uge ugi ugom ugo ugu
+among 2 109: aja ajama ajima ajevima ajeva ajeve aji ajevi
+among 2 26: caja cajama cajima cajevima cajeva caje cajeve caji cajevi cajem caju
+among 2 30: laja lajama lajima lajevima lajeva laje lajeve laji lajevi lajem laju
+among 2 31: raja rajama rajima rajevima rajeva raje rajeve raji rajevi rajem raju
+among 2 28: ćaja ćajama ćajima ćajevima ćajeva ćaje ćajeve ćaji ćajevi ćajem ćaju
+among 2 27: čaja čajama čajima čajevima čajeva čaje čajeve čaji čajevi čajem čaju
+among 2 29: đaja đajama đajima đajevima đajeva đaje đajeve đaji đajevi đajem đaju
+among 2 32: bija bijama bijima bije biji bijom bijo biju
+among 2 33: cija cijama cijima cije ciji cijom cijo ciju
+among 2 34: dija dijama dijima dije diji dijom dijo diju
+among 2 40: fija fijama fijima fije fiji fijom fijo fiju
+among 2 39: gija gijama gijima gije giji gijom gijo giju
+among 2 24: lija lijem lio liju
+among 2 37: mija mijama mijima mije miji mijom mijo miju
+among 2 9: ganija ganijama ganijima ganije ganiji ganijom ganiju
+among 2 6: manija manijama manijima manije maniji manijom maniju
+among 2 7: panija panijama panijima panije paniji panijom paniju
+among 2 8: ranija ranijama ranijima ranije raniji ranijom raniju
+among 2 5: tanija tanijama tanijima tanije taniji tanijom taniju
+among 2 41: pija pijama pijima pije piji pijom pijo piju
+among 2 42: rija rijama rijima rije riji rijom rijo riju
+among 2 21: rarija rarijem rario rariju
+among 2 23: sija sijem sio siju
+among 2 44: tija tijama tijima tije tiji tijom tijo tiju
+among 2 22: otija otijem otio otiju
+among 2 45: zija zijama zijima zije ziji zijom zijo ziju
+among 2 38: žija žijama žijima žije žiji žijom žijo žiju
+among 2 104: ala alama alima aje ale ate ajte aše ah ali ati ajući avši aj aloj al am ajem alom an ao alo amo ajmo asmo ano at
+among 2 104: ahu aju alu aš
+among 2 128: acala acana acale acane acase acate acaste acah acali acani acavsi acati acam acan acao acalo acamo acasmo acano
+among 2 128: acas acat acahu acaju
+among 2 106: astajala astaje astajale astajete astajte astajaste astajaše astajah astajali astajati astajući astajem astajao
+among 2 106: astajalo astajemo astajmo astajasmo astajat astajahu astaju astaješ
+among 2 107: istajala istaje istajale istajete istajte istajaste istajaše istajah istajali istajati istajući istajem istajao
+among 2 107: istajalo istajemo istajmo istajasmo istajat istajahu istaju istaješ
+among 2 108: ostajala ostaje ostajale ostajete ostajte ostajaste ostajaše ostajah ostajali ostajati ostajući ostajem ostajao
+among 2 108: ostajalo ostajemo ostajmo ostajasmo ostajat ostajahu ostaju ostaješ
+among 2 47: ijala ijalama ijalima ijale ijali ijalom ijalo ijalu
+among 2 114: injala injale injete injaste injaše injah injali injati injem injao injalo injemo injasmo injat injahu inješ
+among 2 46: nala nalama nalima nale nali nalom nalo nalu
+among 2 100: irala iruje irale irate irujete irujte iraste iraše irah irali irati irajući irujući iravši iruj iral iram irujem
+among 2 100: iran irao iralo iramo irujemo irujmo irasmo irat irivat irahu iraju iruju iraš iruješ
+among 2 105: urala urana urale urane urate urajte uraste uraše urah urali urani urati urajući uraj ural uram uran urao uralo
+among 2 105: uramo urajmo urasmo urano urat urahu uraju uraš
+among 2 113: tala tana tale tane tate tajte taste tah tali tani tati tavši taj tam tan tao talo tamo tajmo tasmo tano tat taju
+among 2 113: taš
+among 2 110: astala astanila astade astale astane astadete astanete astanite astadoste astadoše astadoh astali astati astavši
+among 2 110: astadem astanem astao astalo astademo astanemo astanimo astadosmo astat astadu astanu astadeš astaneš
+among 2 111: istala istanila istade istale istane istadete istanete istanite istadoste istadoše istadoh istali istati istavši
+among 2 111: istadem istanem istao istalo istademo istanemo istanimo istadosmo istat istadu istanu istadeš istaneš
+among 2 112: ostala ostanila ostade ostale ostane ostadete ostanete ostanite ostadoste ostadoše ostadoh ostali ostati ostavši
+among 2 112: ostadem ostanem ostao ostalo ostademo ostanemo ostanimo ostadosmo ostat ostadu ostanu ostadeš ostaneš
+among 2 97: avala avana avale avane avate avajte avaste avaše avah avali avani avati avajući avaj avam avan avao avalo avamo
+among 2 97: avajmo avasmo avano avat avahu avaju avav avaš
+among 2 96: evala evana evale evane evate evajte evaste evaše evah evali evani evati evajući evaj evam evan evao evalo evamo
+among 2 96: evajmo evasmo evano evat evahu evaju evav evaš
+among 2 98: ivala ivana ivale ivane ivate ivajte ivaste ivaše ivah ivali ivani ivati ivajući ivaj ivam ivan ivao ivalo ivamo
+among 2 98: ivajmo ivasmo ivano ivat ivahu ivaju ivav ivaš
+among 2 76: ovala ovale ovaste ovaše ovah ovali ovati ovao ovalo ovasmo ovat ovahu
+among 2 99: uvala uvana uvale uvane uvate uvajte uvaste uvaše uvah uvali uvani uvati uvajući uvaj uvam uvan uvao uvalo uvamo
+among 2 99: uvajmo uvasmo uvano uvat uvahu uvaju uvav uvaš
+among 2 102: ačala ačana ačale ačane ačate ačaste ačaše ačah ačali ačani ačati ačavši ačam ačan ačao ačalo ačamo ačasmo ačano
+among 2 102: ačat ačahu ačaju ačaš
+among 2 116: ila ilama ilima ije ile ijete ite ijte ih ili iti ieći ivši ij il ijem im ilom io ilo ijemo imo ijmo ismo it iju
+among 2 116: ilu iješ iš
+among 2 121: lucila lucena luce lucuje lucile lucene lucise lucujete lucite lucujte luciste lucih lucujuci luci lucili luceni
+among 2 121: luciti lucuj lucujem lucim lucen lucio lucilo lucujemo lucimo lucujmo lucismo luceno lucujes lucis lucit lucuju
+among 2 103: nila nile niste nili niti nivši nio nilo nismo niš
+among 2 127: rosila rosile rosise rosite rosiste rosih rosili rosivsi rositi rosim rosio rosilo rosimo rosismo rosis rosit
+among 2 118: jetila jetile jetite jetiste jetiše jetih jetili jetiti jetim jetio jetilo jetimo jetismo jetit jetiš
+among 2 48: ozila ozilima ozile ozili ozilom ozilu
+among 2 101: ačila ačena ačile ačene ačite ačiste ače ačiše ačih ačili ačeni ačiti ačeći ači ačim ačen ačio ačilo ačimo ačismo
+among 2 101: ačeno ačit ačiš
+among 2 117: lučila lučena lučuje lučile lučene lučujete lučite lučujte lučiste luče lučiše lučih lučili lučeni lučiti lučujući
+among 2 117: luči lučuj lučujem lučim lučen lučio lučilo lučujemo lučimo lučujmo lučismo lučeno lučit lučuju lučuješ lučiš
+among 2 90: rošila rošile rošite rošiste rošiše roših rošili rošiti rošivši rošim rošio rošilo rošimo rošismo rošit rošiš
+among 2 50: ola olima ole oli olom olu
+among 2 115: asla asle astete astite asli astući aslo astemo astimo asteš
+among 2 35: lijama lijima lije liji lijom lijo
+among 2 36: nijama nijom nijo
+among 2 43: sijama sijima sije siji sijom sijo
+among 2 119: elama el em emo eš
+among 2 52: ramama rama rame rami ramom ramo ramu
+among 2 51: lemama lema lemima leme lemi lemom lemo lemu
+among 2 11: inama inima ina ine ini inom ino inu
+among 2 53: arama arima ara are ari arom aru
+among 2 54: drama drima dra dre dri drom dru
+among 2 55: erama erima era ere eri erom eru
+among 2 56: orama orima ora ore ori orom oru
+among 2 135: basama basima basa base basi basem basom basu
+among 2 131: gasama gasima gasa gase gasi gasem gasom gasu
+among 2 129: jasama jasima jasa jase jasi jasem jasom jasu
+among 2 133: kasama kasima kasa kase kasi kasem kasom kasu
+among 2 132: nasama nasima nasa nase nasi nasem nasom nasu
+among 2 130: tasama tasima tasa tase tasi tasem tasom tasu
+among 2 134: vasama vasima vasa vase vasi vasem vasom vasu
+among 2 152: esama esi esem
+among 2 154: isama isi isem
+among 2 70: etama etima eta ete eti etući etavši etem etom etemo etimo eto etu eteš
+among 2 71: estama estima esta este esti estom esto estu
+among 2 72: istama istima ista iste isti istom isto istu
+among 2 73: kstama kstima ksta kste ksti kstom ksto kstu
+among 2 74: ostama ostima osta oste osti ostom osto ostu
+among 2 63: bašama bašima baša baše baši bašem bašom bašu
+among 2 64: gašama gašima gaša gaše gaši gašem gašom gašu
+among 2 61: jašama jašima jaša jaše jaši jašem jašom jašu
+among 2 62: kašama kašima kaša kaše kaši kašem kašom kašu
+among 2 60: našama našima naša naše naši našem našom našu
+among 2 59: tašama tašima taša taše taši tašem tašom tašu
+among 2 65: vašama vašima vaša vaše vaši vašem vašom vašu
+among 2 66: ešama ešima eša eše eši ešem ešom ešu
+among 2 67: išama išima iša iše iši išem išom išu
+among 2 12: onima onovima ona onova one onove oni onovi onom onu
+among 2 57: esima esa ese esom esu
+among 2 58: isima isa ise isom isu
+among 2 68: ikatima ikata ikate ikati ikatom ikato ikatu
+among 2 69: latima lata late lati latom lato latu
+among 2 75: ištima išta ište ištem ištu
+among 2 17: ugovima ugova ugove ugovi
+among 2 82: lovima lova love lovi lovom lovu
+among 2 49: olovima olova olove olovi
+among 2 81: movima mova move movi movom movu
+among 2 3: stvima stva stvom stvo stvu
+among 2 4: štvima štva štvom štvo štvu
+among 2 25: uje ujete ujući ujem ujemo ujmo uju uješ
+among 2 161: ase ajuci avsi as
+among 2 138: astajase astajuci astajes
+among 2 139: istajase istajuci istajes
+among 2 140: ostajase ostajuci ostajes
+among 2 150: injase injes
+among 2 155: irase irajuci irujuci iravsi iras irujes
+among 2 156: urase urajuci uras
+among 2 144: avase avajuci avas
+among 2 145: evase evajuci evas
+among 2 146: ivase ivajuci ivas
+among 2 148: ovase
+among 2 147: uvase uvajuci uvas
+among 2 149: jetise jetis
+among 2 141: astadose astavsi astades astanes
+among 2 142: istadose istavsi istades istanes
+among 2 143: ostadose ostavsi ostades ostanes
+among 2 162: ieci ivsi ijes is
+among 2 157: ujuci ujes
+among 2 164: nuci nuvsi nes
+among 2 153: etuci etavsi etes
+among 2 136: astuci astes
+among 2 160: tavsi tas
+among 2 158: nivsi nis
+among 2 151: istem
+among 2 163: es
+among 3 1: a oga ama ima ena e og anog enog anih enih i ani eni anoj enoj anim enim om enom o ano eno ost u enu
+cyr_to_lat: v1=c @0{loop{v2=c @1{loop{v3=c @2{bra=c x=find(0) if x==0 @2 ket=c pick(0) c=v3 break} c=v3 if c>=end @1 c=c+1}
+  next} c=v2 break}} c=v1 done
+prelude: v1=c @0{loop{v2=c @1{loop{v3=c @2{if !in(ca) @2 bra=c if !eq("ije") @2 ket=c if !in(ca) @2 set("e") c=v3 break} c=v3 if
+  c>=end @1 c=c+1} next} c=v2 break}} c=v1 v4=c @0{loop{v5=c @1{loop{v6=c @2{if !in(ca) @2 bra=c if !eq("je") @2 ket=c if
+  !in(ca) @2 set("e") c=v6 break} c=v6 if c>=end @1 c=c+1} next} c=v5 break}} c=v4 v7=c @0{loop{v8=c @1{loop{v9=c @2{bra=c if
+  !eq("dj") @2 ket=c set("đ") c=v9 break} c=v9 if c>=end @1 c=c+1} next} c=v8 break}} c=v7 done
+mark_regions: B_no_diacritics=1 v1=c @0{if !goout(sa) @0 c=c+1 B_no_diacritics=0} c=v1 I_p1=end v2=c @0{if !goout(v) @0 c=c+1
+  I_p1=c if I_p1>=2 @0 if !goin(v) @0 c=c+1 I_p1=c} c=v2 v3=c @0{loop{@1{if !eq("r") @1 break} if c>=end @0 c=c+1} loop{@1{if
+  c<2 @1 break} if !goin(rg) @0 c=c+1 break} if I_p1-c<=1 @0 I_p1=c} c=v3 done
+R1: is I_p1<=c
+Step_1: ket=c x=findb(1) if x==0 fail bra=c if x==1 set("loga") else if x==2 set("peh") else if x==3 set("vojka") else if x==4
+  set("bojka") else if x==5 set("jak") else if x==6 set("čajni") else if x==7 {if !B_no_diacritics fail set("cajni")} else if
+  x==8 set("erni") else if x==9 set("larni") else if x==10 set("esni") else if x==11 set("anjca") else if x==12 set("ajca") else
+  if x==13 set("ljca") else if x==14 set("ejca") else if x==15 set("ojca") else if x==16 set("ajka") else if x==17 set("ojka")
+  else if x==18 set("šca") else if x==19 set("ing") else if x==20 set("tvenik") else if x==21 set("tetika") else if x==22
+  set("nstva") else if x==23 set("nik") else if x==24 set("tik") else if x==25 set("zik") else if x==26 set("snik") else if
+  x==27 set("kusi") else if x==28 set("kusni") else if x==29 set("kustva") else if x==30 set("dušni") else if x==31 {if
+  !B_no_diacritics fail set("dusni")} else if x==32 set("antni") else if x==33 set("bilni") else if x==34 set("tilni") else if
+  x==35 set("avilni") else if x==36 set("silni") else if x==37 set("gilni") else if x==38 set("rilni") else if x==39
+  set("nilni") else if x==40 set("alni") else if x==41 set("ozni") else if x==42 set("ravi") else if x==43 set("stavni") else if
+  x==44 set("pravni") else if x==45 set("tivni") else if x==46 set("sivni") else if x==47 set("atni") else if x==48 set("enta")
+  else if x==49 set("tetni") else if x==50 set("pletni") else if x==51 set("šavi") else if x==52 {if !B_no_diacritics fail
+  set("savi")} else if x==53 set("anta") else if x==54 set("ačka") else if x==55 {if !B_no_diacritics fail set("acka")} else if
+  x==56 set("uška") else if x==57 {if !B_no_diacritics fail set("uska")} else if x==58 set("atka") else if x==59 set("etka")
+  else if x==60 set("itka") else if x==61 set("otka") else if x==62 set("utka") else if x==63 set("eskna") else if x==64
+  set("tični") else if x==65 {if !B_no_diacritics fail set("ticni")} else if x==66 set("ojska") else if x==67 set("esma") else
+  if x==68 set("metra") else if x==69 set("centra") else if x==70 set("istra") else if x==71 set("osti") else if x==72 {if
+  !B_no_diacritics fail set("osti")} else if x==73 set("dba") else if x==74 set("čka") else if x==75 set("mca") else if x==76
+  set("nca") else if x==77 set("voljni") else if x==78 set("anki") else if x==79 set("vca") else if x==80 set("sca") else if
+  x==81 set("rca") else if x==82 set("alca") else if x==83 set("elca") else if x==84 set("olca") else if x==85 set("njca") else
+  if x==86 set("ekta") else if x==87 set("izma") else if x==88 set("jebi") else if x==89 set("baci") else if x==90 set("ašni")
+  else {if !B_no_diacritics fail set("asni")} done
+Step_2: ket=c x=findb(2) if x==0 fail bra=c if !R1() fail if x==1 set("sk") else if x==2 set("šk") else if x==3 set("stv") else
+  if x==4 set("štv") else if x==5 set("tanij") else if x==6 set("manij") else if x==7 set("panij") else if x==8 set("ranij")
+  else if x==9 set("ganij") else if x==10 set("an") else if x==11 set("in") else if x==12 set("on") else if x==13 set("n") else
+  if x==14 set("ać") else if x==15 set("eć") else if x==16 set("uć") else if x==17 set("ugov") else if x==18 set("ug") else if
+  x==19 set("log") else if x==20 set("g") else if x==21 set("rari") else if x==22 set("oti") else if x==23 set("si") else if
+  x==24 set("li") else if x==25 set("uj") else if x==26 set("caj") else if x==27 set("čaj") else if x==28 set("ćaj") else if
+  x==29 set("đaj") else if x==30 set("laj") else if x==31 set("raj") else if x==32 set("bij") else if x==33 set("cij") else if
+  x==34 set("dij") else if x==35 set("lij") else if x==36 set("nij") else if x==37 set("mij") else if x==38 set("žij") else if
+  x==39 set("gij") else if x==40 set("fij") else if x==41 set("pij") else if x==42 set("rij") else if x==43 set("sij") else if
+  x==44 set("tij") else if x==45 set("zij") else if x==46 set("nal") else if x==47 set("ijal") else if x==48 set("ozil") else if
+  x==49 set("olov") else if x==50 set("ol") else if x==51 set("lem") else if x==52 set("ram") else if x==53 set("ar") else if
+  x==54 set("dr") else if x==55 set("er") else if x==56 set("or") else if x==57 set("es") else if x==58 set("is") else if x==59
+  set("taš") else if x==60 set("naš") else if x==61 set("jaš") else if x==62 set("kaš") else if x==63 set("baš") else if x==64
+  set("gaš") else if x==65 set("vaš") else if x==66 set("eš") else if x==67 set("iš") else if x==68 set("ikat") else if x==69
+  set("lat") else if x==70 set("et") else if x==71 set("est") else if x==72 set("ist") else if x==73 set("kst") else if x==74
+  set("ost") else if x==75 set("išt") else if x==76 set("ova") else if x==77 set("av") else if x==78 set("ev") else if x==79
+  set("iv") else if x==80 set("ov") else if x==81 set("mov") else if x==82 set("lov") else if x==83 set("el") else if x==84
+  set("anj") else if x==85 set("enj") else if x==86 set("šnj") else if x==87 set("en") else if x==88 set("šn") else if x==89
+  set("čin") else if x==90 set("roši") else if x==91 set("oš") else if x==92 set("evit") else if x==93 set("ovit") else if x==94
+  set("ast") else if x==95 set("k") else if x==96 set("eva") else if x==97 set("ava") else if x==98 set("iva") else if x==99
+  set("uva") else if x==100 set("ir") else if x==101 set("ač") else if x==102 set("ača") else if x==103 set("ni") else if x==104
+  set("a") else if x==105 set("ur") else if x==106 set("astaj") else if x==107 set("istaj") else if x==108 set("ostaj") else if
+  x==109 set("aj") else if x==110 set("asta") else if x==111 set("ista") else if x==112 set("osta") else if x==113 set("ta")
+  else if x==114 set("inj") else if x==115 set("as") else if x==116 set("i") else if x==117 set("luč") else if x==118
+  set("jeti") else if x==119 set("e") else if x==120 set("at") else if x==121 {if !B_no_diacritics fail set("luc")} else if
+  x==122 {if !B_no_diacritics fail set("snj")} else if x==123 {if !B_no_diacritics fail set("os")} else if x==124 {if
+  !B_no_diacritics fail set("ac")} else if x==125 {if !B_no_diacritics fail set("ec")} else if x==126 {if !B_no_diacritics fail
+  set("uc")} else if x==127 {if !B_no_diacritics fail set("rosi")} else if x==128 {if !B_no_diacritics fail set("aca")} else if
+  x==129 {if !B_no_diacritics fail set("jas")} else if x==130 {if !B_no_diacritics fail set("tas")} else if x==131 {if
+  !B_no_diacritics fail set("gas")} else if x==132 {if !B_no_diacritics fail set("nas")} else if x==133 {if !B_no_diacritics
+  fail set("kas")} else if x==134 {if !B_no_diacritics fail set("vas")} else if x==135 {if !B_no_diacritics fail set("bas")}
+  else if x==136 {if !B_no_diacritics fail set("as")} else if x==137 {if !B_no_diacritics fail set("cin")} else if x==138 {if
+  !B_no_diacritics fail set("astaj")} else if x==139 {if !B_no_diacritics fail set("istaj")} else if x==140 {if !B_no_diacritics
+  fail set("ostaj")} else if x==141 {if !B_no_diacritics fail set("asta")} else if x==142 {if !B_no_diacritics fail set("ista")}
+  else if x==143 {if !B_no_diacritics fail set("osta")} else if x==144 {if !B_no_diacritics fail set("ava")} else if x==145 {if
+  !B_no_diacritics fail set("eva")} else if x==146 {if !B_no_diacritics fail set("iva")} else if x==147 {if !B_no_diacritics
+  fail set("uva")} else if x==148 {if !B_no_diacritics fail set("ova")} else if x==149 {if !B_no_diacritics fail set("jeti")}
+  else if x==150 {if !B_no_diacritics fail set("inj")} else if x==151 {if !B_no_diacritics fail set("ist")} else if x==152 {if
+  !B_no_diacritics fail set("es")} else if x==153 {if !B_no_diacritics fail set("et")} else if x==154 {if !B_no_diacritics fail
+  set("is")} else if x==155 {if !B_no_diacritics fail set("ir")} else if x==156 {if !B_no_diacritics fail set("ur")} else if
+  x==157 {if !B_no_diacritics fail set("uj")} else if x==158 {if !B_no_diacritics fail set("ni")} else if x==159 {if
+  !B_no_diacritics fail set("sn")} else if x==160 {if !B_no_diacritics fail set("ta")} else if x==161 {if !B_no_diacritics fail
+  set("a")} else if x==162 {if !B_no_diacritics fail set("i")} else if x==163 {if !B_no_diacritics fail set("e")} else {if
+  !B_no_diacritics fail set("n")} done
+Step_3: ket=c if findb(3)==0 fail bra=c if !R1() fail del() done
+stem: cyr_to_lat() prelude() mark_regions() begin=c c=end v1=end-c Step_1() c=end-v1 v2=end-c @0{loop{v3=end-c @1{if !Step_2()
+  @1 break} c=end-v3 if !Step_3() @0 break}} c=end-v2 c=begin done

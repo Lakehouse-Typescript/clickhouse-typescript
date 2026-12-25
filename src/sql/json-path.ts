@@ -1,6 +1,6 @@
 import {
-  arrayElementDataType, isArrayDataType, isDataType, isNullableDataType, isTupleDataType,
-  tupleDataType, tupleFields, type ColumnValue, type DataType,
+  arrayElementDataType, isArrayDataType, isDataType, isTupleDataType, tupleDataType,
+  tupleFields, type ColumnValue, type DataType,
 } from '../storage/types.js';
 import { jsonText, parseJson, type JsonNode } from './json-functions.js';
 

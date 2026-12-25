@@ -71,10 +71,12 @@ test('scalar subqueries preserve compound values and nullable types', async () =
     for (const expression of [
       '(SELECT [1] WHERE 0)', "(SELECT map('a',1) WHERE 0)",
       "(SELECT CAST('x' AS Variant(String,UInt8)) WHERE 0)", '(SELECT CAST(1 AS Dynamic) WHERE 0)',
-      '(SELECT number FROM numbers(2))', '(SELECT 1,2)',
+      '(SELECT number FROM numbers(2))',
     ]) {
       await assert.rejects(engine.execute('SELECT ' + expression), undefined, expression);
     }
+    // Several columns make a tuple.
+    assert.deepEqual((await engine.execute('SELECT (SELECT 1,2) AS t')).rows, [{ t: [1, 2] }]);
   });
 });
 
@@ -178,7 +180,7 @@ test('membership validates compound types and nested null conversions', async ()
     for (const expression of invalidMembershipCases) {
       for (const setting of [0, 1]) {
         await assert.rejects(engine.execute('SELECT ' + expression + ' SETTINGS transform_null_in=' + setting),
-          /Cannot cast/, expression);
+          /Cannot cast|Unsupported types for IN|Type mismatch in IN/, expression);
       }
     }
     await assert.rejects(engine.execute(

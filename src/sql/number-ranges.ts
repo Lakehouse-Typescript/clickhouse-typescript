@@ -110,7 +110,7 @@ export function extractNumberRanges(expression: Expression, isColumn: (name: str
     return { ranges, exact: true, bounded: isBounded(ranges) };
   }
   if (expression.kind === 'membership' && expression.operand.kind === 'identifier' &&
-      isColumn(expression.operand.name) && expression.shardValues === undefined) {
+      isColumn(expression.operand.name) && expression.shardValues === undefined && expression.preparedSet === undefined) {
     const values = expression.values.map(integerLiteral);
     if (values.some((value) => value === undefined || value < 0n || value >= UINT64_SIZE)) return unknown;
     const points = mergeRanges(values.map((value) => ({ start: value!, end: value! + 1n })));

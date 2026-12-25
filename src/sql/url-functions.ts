@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { ClickHouseError } from '../error-definitions.js';
 import { decodeByteString } from '../storage/byte-string.js';
 import { cityHash64 } from '../storage/cityhash.js';
 import { parseIPv6Address } from '../storage/address-types.js';
@@ -385,7 +386,7 @@ export function evaluateUrlFunction(
     if (name.includes('custom')) {
       const listName = Buffer.from(argument as Uint8Array).toString('utf8');
       rules = lists?.get(listName);
-      if (rules === undefined) throw new Error('TLD list ' + listName + ' does not exist');
+      if (rules === undefined) throw new ClickHouseError('TLD_LIST_NOT_FOUND', `TLD list ${listName} does not exist`);
     }
     return decode(significantDomain(s, name, rules));
   }

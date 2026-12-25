@@ -1,3 +1,4 @@
+import { ClickHouseError } from '../error-definitions.js';
 import {
   arrayElementDataType, baseDataType, isArrayDataType, isNullableDataType, isTupleDataType,
   tupleDataType, tupleFields, type DataType,
@@ -158,7 +159,10 @@ function arrayResult(spec: VectorSpec, types: readonly DataType[], values: reado
   const elements = types.slice(0, count).map((type) => {
     if (!isArrayDataType(type)) throw new Error('Vector arguments must all be arrays or all be tuples');
     const element = arrayElementDataType(type);
-    if (!arrayNumberType(element)) throw new Error(`Unsupported vector element type ${element}`);
+    if (!arrayNumberType(element)) {
+      throw new ClickHouseError('ILLEGAL_TYPE_OF_ARGUMENT', `Arguments of a vector function have the nested type ${element}. ` +
+        'Supported types: UInt8, UInt16, UInt32, UInt64, Int8, Int16, Int32, Int64, BFloat16, Float32, Float64');
+    }
     return element;
   });
   if (spec.operation === 'dot') {

@@ -24,22 +24,6 @@ const origins: Readonly<Record<string, number>> = {
   System: 0, SQLUserDefined: 1, ExecutableUserDefined: 2, WasmUserDefined: 3,
 };
 
-const textFunctions = [
-  ['hasAllToken', 'hasAllTokens', '', '', ''],
-  ['hasAllTokens', '', 'hasAllTokens(input, needles[, tokenizer])', '25.10.0', 'String Search'],
-  ['hasAnyToken', 'hasAnyTokens', '', '', ''],
-  ['hasAnyTokens', '', 'hasAnyTokens(input, needles[, tokenizer])', '25.10.0', 'String Search'],
-  ['hasPhrase', '', 'hasPhrase(input, phrase[, tokenizer])', '26.4.0', 'String Search'],
-  ['hasToken', '', 'hasToken(haystack, token)', '20.1.0', 'String Search'],
-  ['hasTokenCaseInsensitive', '', 'hasTokenCaseInsensitive(haystack, token)', '20.1.0', 'String Search'],
-  ['hasTokenCaseInsensitiveOrNull', '', 'hasTokenCaseInsensitiveOrNull(haystack, token)', '23.1.0', 'String Search'],
-  ['hasTokenOrNull', '', 'hasTokenOrNull(haystack, token)', '20.1.0', 'String Search'],
-  ['sparseGrams', '', 'sparseGrams(s[, min_ngram_length[, max_ngram_length[, min_cutoff_length]]])', '', 'String Splitting'],
-  ['sparseGramsUTF8', '', 'sparseGramsUTF8(s[, min_ngram_length[, max_ngram_length[, min_cutoff_length]]])', '', 'String Splitting'],
-  ['splitByNonAlpha', '', 'splitByNonAlpha(s[, max_substrings])', '21.9.0', 'String Splitting'],
-  ['tokens', '', 'tokens(value[, tokenizer[, options...]])', '21.11.0', 'String Splitting'],
-] as const;
-
 let cachedRows: readonly Readonly<Record<string, ColumnValue>>[] | undefined;
 let builtinNames: { readonly exact: ReadonlySet<string>; readonly insensitive: ReadonlySet<string> } | undefined;
 
@@ -53,6 +37,27 @@ export function isBuiltinFunctionName(name: string, exactOnly = false): boolean 
   return builtinNames.exact.has(name) || !exactOnly && builtinNames.insensitive.has(name.toLowerCase());
 }
 
+const COMBINATORS = ['If', 'Array', 'Distinct', 'OrDefault', 'OrNull', 'Resample', 'SimpleState', 'State', 'Merge', 'MergeState',
+  'ForEach', 'ArgMin', 'ArgMax', 'Map', 'Null'];
+let loweredNames: ReadonlySet<string> | undefined;
+
+/**
+ * True for a name such as TOSTRING that differs only in letter case from a function whose name needs the exact spelling.
+ * The parser accepts all functions in lower case, so this keeps such names from working here but not on another server.
+ */
+export function isMisspelledFunctionName(name: string): boolean {
+  const known = (item: string): boolean => isBuiltinFunctionName(item) ||
+    COMBINATORS.some((suffix) => item.length > suffix.length && item.endsWith(suffix) && known(item.slice(0, -suffix.length)));
+  if (known(name)) return false;
+  if (loweredNames === undefined) {
+    isBuiltinFunctionName('');
+    loweredNames = new Set([...builtinNames!.exact].map((item) => item.toLowerCase()));
+  }
+  const similar = (item: string): boolean => loweredNames!.has(item) || builtinNames!.insensitive.has(item) ||
+    COMBINATORS.some((suffix) => item.length > suffix.length && item.endsWith(suffix.toLowerCase()) && similar(item.slice(0, -suffix.length)));
+  return similar(name.toLowerCase());
+}
+
 export function functionCatalogRows(): readonly Readonly<Record<string, ColumnValue>>[] {
   if (cachedRows === undefined) {
     const entries = JSON.parse(readFileSync(new URL('./function-catalog.json', import.meta.url), 'utf8')) as
@@ -62,15 +67,6 @@ export function functionCatalogRows(): readonly Readonly<Record<string, ColumnVa
       if (origin === undefined) throw new Error('Invalid function catalog origin');
       return { ...entry, origin };
     });
-    const catalogNames = new Set(cachedRows.map((row) => row.name));
-    cachedRows = [...cachedRows, ...textFunctions.filter(([name]) => !catalogNames.has(name)).map(
-      ([name, alias, syntax, introduced, category]) => ({
-        name, is_aggregate: 0, case_insensitive: Number(name.startsWith('hasTokenCaseInsensitive')),
-        alias_to: alias, create_query: '', origin: 0, description: '', syntax, arguments: '', parameters: '',
-        returned_value: '', examples: '', introduced_in: introduced, categories: category,
-        deterministic: 1, higher_order: 0,
-      }),
-    )];
     const types = ['UInt8', 'UInt16', 'UInt32', 'UInt64', 'Int8', 'Int16', 'Int32', 'Int64',
       'Float32', 'Float64', 'String', 'Date', 'DateTime', 'IPv4', 'IPv6', 'UUID'];
     const hierarchy = ['dictGetHierarchy', 'dictGetRoot', 'dictIsIn', 'dictGetChildren', 'dictGetDescendants'];

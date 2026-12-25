@@ -3,10 +3,12 @@ import { copyFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 
 const source = new URL('../src/sql/function-catalog.json', import.meta.url);
 const nameSource = new URL('../src/sql/function-names.json', import.meta.url);
+const traitSource = new URL('../src/sql/function-traits.json', import.meta.url);
 
 if (process.argv[2] === 'copy') {
   copyFileSync(source, new URL('../dist/sql/function-catalog.json', import.meta.url));
   copyFileSync(nameSource, new URL('../dist/sql/function-names.json', import.meta.url));
+  copyFileSync(traitSource, new URL('../dist/sql/function-traits.json', import.meta.url));
 } else if (process.argv[2] === 'generate' && process.argv[3]) {
   const existing = existsSync(source) ? JSON.parse(readFileSync(source, 'utf8')) : [];
   const names = new Set([...existing.map((entry) => entry.name), ...process.argv.slice(4)]);

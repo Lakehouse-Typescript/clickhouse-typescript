@@ -1,3 +1,6 @@
+import { describeError } from '../error-classification.js';
+import { ClickHouseError } from '../error-definitions.js';
+import { registeredAggregate } from './aggregates/registry.js';
 import { isUtf8 } from 'node:buffer';
 import { roundBFloat16 } from './bfloat16.js';
 import { mapPreservingFloatBits } from './float-bits.js';
@@ -14,9 +17,8 @@ import {
   stat,
   writeFile,
 } from 'node:fs/promises';
-import type { FileHandle } from 'node:fs/promises';
 import { createReadStream, createWriteStream, type Dirent } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import {
@@ -29,6 +31,7 @@ import {
   type ColumnStorageFormat,
 } from './codec.js';
 import {
+  DynamicValue,
   aggregateFunctionInfo,
   aggregateFunctionDataType,
   arrayElementDataType,
@@ -55,6 +58,8 @@ import {
   secondNumberToDateTime,
   timeZoneOf,
   validateIdentifier,
+  escapeFileName,
+  unescapeFileName,
   type ColumnDefinition,
   type ColumnValue,
   type CompressionCodec,
@@ -77,10 +82,14 @@ import {
 import { decimalTypeInfo } from './decimal.js';
 import { isValidTextTokenizer, textBytes, tokenizeText } from './text-tokenizer.js';
 import { JapaneseTokenizer } from './japanese-tokenizer.js';
+import { partitionFieldValues } from './partition-value.js';
+import { TablePartitions, type ConvertValue } from './table-partitions.js';
 import { partitionKeyInfo, partitionKeyTypes, type PartitionField } from './partition-key.js';
 import { isPartVirtualColumn, partVirtualValue, type PartVirtualColumn, type PartVirtualContext } from './virtual-columns.js';
 import { decodeBoolByte, encodeBoolByte } from './bool-byte.js';
-import { aggregateFunctionValueForRows, createEmptyAggregateFunctionState, mergeAggregateFunctionStates } from './aggregate-state.js';
+import {
+  aggregateFunctionValueForRows, createEmptyAggregateFunctionState, mergeAggregateFunctionStates, mergeAggregateFunctionStateValues,
+} from './aggregate-state.js';
 import { normalizeAddressValue } from './address-types.js';
 import { fixedStringLength, isFixedStringDataType } from './fixed-string.js';
 import { enumDefaultValue } from './enums.js';
@@ -88,11 +97,29 @@ import { sipHash128 } from './siphash.js';
 import { assignJsonPathLayouts } from './json-data.js';
 import { joinTableValueKey, setTableValueKey } from './join-table.js';
 import { validateDictionaryDefinition } from './dictionary.js';
+import { sizedByNested } from './nested-columns.js';
+import { isSettingList, validateTableDescription, type TableTtl } from './table-description.js';
+import { TableArchive, type ArchivedObject, type ObjectFiles } from './table-archive.js';
+import { dependentColumns, firstValueExpiry, hasColumnTtl, hasTtl, withoutExpiredValues, type ColumnTtlTools } from './column-ttl.js';
+import { NotPublishedError } from './replication-log.js';
+import { groupedTtl, groupedUntil, groupTtls, hasRowTtl, isGroupedTtl, rowTtlText, type GroupedTtl, type SharedTtl } from './ttl-groups.js';
+import { isLogEngine, isMemoryEngine, validateBufferTable } from './plain-engines.js';
+import { TableMoves, TemporaryTables, type TableMove, type TableName } from './table-moves.js';
+import {
+  ALTERATION_JOURNAL, convertedColumns, emptyRow, expressionColumns, isStored, planRewrite, storageNameOf, withStorageNames,
+  type AlterationJournal, type PartRewrite, type RewritePlan, type StoredPart, type TableAlteration,
+} from './table-alteration.js';
 import {
   bloomIndexMayContain, buildBloomIndex, buildFixedBloomIndex, DEFAULT_BLOOM_FALSE_POSITIVE_RATE, isBloomIndexBits,
   MAX_INDEX_DISTINCT_VALUES, skippingIndexValueKey,
   type BloomIndexEntry, type SetIndexEntry, type TextIndexEntry, type TextIndexTransformer,
 } from './skipping-index.js';
+import { validateViewRefresh, type ViewRefresh } from './view-refresh.js';
+import { memoryGuard } from '../sql/memory-guard.js';
+import { currentQuery, runInBackground } from '../sql/query-control.js';
+import { type MergeCandidate, selectMerge } from './merge-selector.js';
+import { FileCache, FileWrites, type StoredFile } from './file-cache.js';
+import { makeDirectory, renamePath, statPath, writeData } from './quick-disk.js';
 
 export interface InsertRow {
   readonly [column: string]: unknown;
@@ -217,6 +244,8 @@ export interface ReplicatedTableHooks {
   ): Promise<number | void>;
   enqueueTableMutation(metadata: TableMetadata, mutation: ReplicatedTableMutation): Promise<void>;
   cancelTableMutation(metadata: TableMetadata, id: string): Promise<void>;
+  /** This replica is done with a mutation. Others can be waiting for it. */
+  tableMutationFinished?(database: string, table: string): void;
   publishTableTtl(
     metadata: TableMetadata, updated: TableMetadata, mutation?: ReplicatedTableMutation,
   ): Promise<void>;
@@ -238,12 +267,47 @@ export interface ReplicatedPartFileManifest {
   readonly size: number;
 }
 
+export interface DatabaseDefinition {
+  readonly uuid: string;
+  readonly engine?: 'Atomic' | 'Memory';
+  readonly comment?: string;
+}
+
+export interface BuiltinViews {
+  get(database: string, name: string): StoredView | undefined;
+  /** The names, or undefined for a database without such views. */
+  list(database: string): readonly string[] | undefined;
+}
+
+export interface DetachedPart {
+  readonly name: string;
+  readonly partitionId: string;
+  readonly path: string;
+  readonly bytesOnDisk: bigint;
+  readonly modificationTime: number;
+  readonly minBlockNumber: number;
+  readonly maxBlockNumber: number;
+  readonly level: number;
+}
+
+const DETACHED_PARTS_DIRECTORY = 'detached';
+const DATABASE_METADATA = '.database.json';
+const USER_FILES = 'user_files';
+/** How long UNDROP TABLE can restore a table, as `database_atomic_delay_before_drop_table_sec` sets it by default. */
+export /** Seconds between merges that delete expired rows. */
+const DEFAULT_TTL_MERGE_TIMEOUT = 14_400;
+const DROPPED_TABLE_LIFETIME_MS = 480_000;
+
 export interface StoredView {
   readonly database: string;
   readonly name: string;
   readonly query: string;
   readonly queryDatabase?: string;
-  readonly columns?: readonly Pick<ColumnDefinition, 'name' | 'type'>[];
+  readonly columns?: readonly Pick<ColumnDefinition, 'name' | 'type' | 'comment'>[];
+  readonly uuid?: string;
+  readonly comment?: string;
+  readonly security?: 'DEFINER' | 'INVOKER' | 'NONE';
+  readonly definer?: string;
 }
 
 export interface StoredMaterializedView {
@@ -254,12 +318,34 @@ export interface StoredMaterializedView {
   readonly targetDatabase: string;
   readonly targetTable: string;
   readonly ownsTarget: boolean;
+  /** A view with it has no source table: it runs its whole query from time to time. */
+  readonly refresh?: ViewRefresh;
   readonly query: string;
   readonly queryDatabase?: string;
-  readonly columns?: readonly Pick<ColumnDefinition, 'name' | 'type'>[];
+  readonly columns?: readonly Pick<ColumnDefinition, 'name' | 'type' | 'comment'>[];
+  readonly uuid?: string;
+  readonly comment?: string;
+  readonly security?: 'DEFINER' | 'INVOKER' | 'NONE';
+  readonly definer?: string;
 }
 
-function storedViewColumns(value: unknown): readonly Pick<ColumnDefinition, 'name' | 'type'>[] | undefined {
+/** The parts of a view definition that only its text shows. */
+export type ViewDescription = Pick<StoredView, 'uuid' | 'comment' | 'security' | 'definer'>;
+
+function viewDescription(view: ViewDescription, uuid?: string): ViewDescription {
+  for (const text of [view.uuid, view.comment, view.security, view.definer]) {
+    if (text !== undefined && typeof text !== 'string') throw new Error('Invalid view metadata');
+  }
+  const known = view.uuid ?? uuid;
+  return {
+    ...(known === undefined ? {} : { uuid: known }),
+    ...(view.comment === undefined ? {} : { comment: view.comment }),
+    ...(view.security === undefined ? {} : { security: view.security }),
+    ...(view.definer === undefined ? {} : { definer: view.definer }),
+  };
+}
+
+function storedViewColumns(value: unknown): readonly Pick<ColumnDefinition, 'name' | 'type' | 'comment'>[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value) || value.length === 0 || value.some((column: unknown) =>
     typeof column !== 'object' || column === null || !('name' in column) || !('type' in column) ||
@@ -267,8 +353,8 @@ function storedViewColumns(value: unknown): readonly Pick<ColumnDefinition, 'nam
     typeof column.type !== 'string' || !isDataType(column.type))) {
     throw new Error('Invalid view column metadata');
   }
-  const columns = value.map((column: { name: string; type: DataType }) => ({
-    name: column.name, type: column.type,
+  const columns = value.map((column: { name: string; type: DataType; comment?: unknown }) => ({
+    name: column.name, type: column.type, ...(typeof column.comment === 'string' ? { comment: column.comment } : {}),
   }));
   if (new Set(columns.map((column) => column.name)).size !== columns.length) {
     throw new Error('Duplicate view column metadata');
@@ -333,6 +419,8 @@ export interface EarlyReadFilter {
 
 export interface DefaultColumnResolver {
   columnsToRead(columns: readonly ColumnDefinition[], names: readonly string[]): readonly string[];
+  /** The columns that an expression reads. */
+  expressionColumns(expression: string, columns: readonly ColumnDefinition[]): readonly string[];
   resolve(
     columns: readonly ColumnDefinition[],
     row: Record<string, ColumnValue>,
@@ -353,6 +441,8 @@ export interface TableTtlRuleEvaluator {
     row: Readonly<Record<string, ColumnValue>>,
     now: number,
   ): number | undefined;
+  /** Applies the rules with GROUP BY to sorted rows. */
+  group?(metadata: TableMetadata, rows: readonly Record<string, ColumnValue>[], now: number): Record<string, ColumnValue>[];
 }
 
 export type InsertRowNormalizer = (
@@ -468,7 +558,8 @@ export interface MutationPartScope {
   readonly partitionName?: string;
   readonly legacyParts?: readonly string[];
   readonly rowMutation?: RowMutationDefinition;
-  readonly singlePart?: true;
+  /** The parts are not all rewritten at once, so that finished ones can be read early. */
+  readonly inSteps?: true;
   readonly finalizeOnly?: true;
 }
 
@@ -497,6 +588,7 @@ interface PartIdentity {
   readonly maxBlockNumber: number;
   readonly level: number;
   readonly dataVersion: number;
+  readonly groupedTtl?: GroupedTtl | undefined;
 }
 
 interface MinMaxIndexEntry {
@@ -540,6 +632,13 @@ interface MinMaxIndexBuildState {
 
 const UNPARTITIONED_PARTITION_ID = 'default';
 const INACTIVE_PARTS_DIRECTORY = '.inactive-parts';
+const MAX_KNOWN_MANIFESTS = 1_000;
+const MAX_KNOWN_PART_SIZES = 100_000;
+const MANY_PARTS = 100;
+/** A mutation of a replicated table rewrites parts together until they reach this size or number. */
+const MUTATION_BATCH_BYTES = 8 * 2 ** 20;
+const REPLICATED_INSERT_ATTEMPTS = 10;
+const MUTATION_BATCH_PARTS = 50;
 const DEFAULT_OLD_PARTS_LIFETIME_SECONDS = 480;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
@@ -548,6 +647,29 @@ export interface MergeTreeStoreOptions {
   readonly onBackgroundError?: (error: unknown) => void;
   readonly mergeAfterParts?: number;
   readonly oldPartsLifetimeSeconds?: number;
+}
+
+/** What OPTIMIZE TABLE asks for besides a merge. */
+export interface MergeOptions {
+  readonly partitionId?: string;
+  /** Of rows that are equal in these columns only one stays. */
+  readonly deduplicateBy?: readonly string[];
+  /** Removes the rows that ReplacingMergeTree keeps as deleted. */
+  readonly cleanup?: boolean;
+  /** Leaves partitions alone whose only part comes from a merge. */
+  readonly skipMerged?: boolean;
+}
+
+export interface PartCheck {
+  readonly part: string;
+  readonly error?: string;
+}
+
+interface BackgroundMerge {
+  /** Settles when the merged part is written, or could not be. */
+  readonly written: Promise<void>;
+  /** Waits until the merged part is written, and makes it active. The caller must hold the lock of the table. */
+  readonly finish: () => Promise<PartMetadata | undefined>;
 }
 
 export class MergeTreeStore {
@@ -561,6 +683,18 @@ export class MergeTreeStore {
   private readonly alterWaiters = new Map<string, Array<() => void>>();
   private readonly deleteAfterReaders = new Map<string, Set<string>>();
   private readonly scheduledMerges = new Set<string>();
+  private readonly mergeAgain = new Set<string>();
+  /** Merges that run while others may insert into the table. */
+  private readonly backgroundMerges = new Map<string, BackgroundMerge>();
+  private readonly files = new FileCache();
+  /** The checked content of the files that describe tables. */
+  private uuid: string = randomUUID();
+  private readonly tableMetadata = new WeakMap<Buffer, TableMetadata>();
+  private readonly partMetadata = new WeakMap<Buffer, PartMetadata>();
+  private readonly mergeCandidates = new WeakMap<TableMetadata, ReadonlyMap<string, MergeCandidate & { readonly partitionId: string }>>();
+  /** The lists of active parts that were read or written last, by their path. */
+  private readonly activePartsManifests = new Map<string, { readonly data: Buffer; readonly manifest: ActivePartsMetadata }>();
+  private readonly partSizes = new Map<string, number>();
   private readonly resumeScheduledMerges = new Set<string>();
   private readonly stoppedActions = new Map<string, Set<BackgroundAction>>();
   private volumeMergesStopped = false;
@@ -573,7 +707,7 @@ export class MergeTreeStore {
   private readonly ttlNextAllowed = new Map<string, Map<string, number>>();
   private readonly tableMutations = new Map<string, readonly TableMutation[]>();
   private readonly tableMutationTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly tableMutationRunning = new Map<string, { readonly id: string; readonly parts: readonly string[] }>();
+  private readonly tableMutationRunning = new Map<string, { readonly id: string; readonly parts: readonly string[]; current?: string }>();
   private readonly cancelledTableMutations = new Map<string, Set<string>>();
   private readonly droppingTables = new Set<string>();
   private readonly droppingDatabases = new Set<string>();
@@ -586,14 +720,27 @@ export class MergeTreeStore {
   private readonly oldPartsLifetimeMs: number;
   private readonly onBackgroundError: (error: unknown) => void;
   private defaultColumnResolver: DefaultColumnResolver | undefined;
+  private definitionLoader: ((metadata: TableMetadata) => Promise<void> | undefined) | undefined;
   private textIndexTransformer: TextIndexTransformer | undefined;
   private tableTtlRuleEvaluator: TableTtlRuleEvaluator | undefined;
   private tableMutationExecutor: ((database: string, table: string, scope: MutationPartScope,
     definition: RowMutationDefinition) => Promise<void>) | undefined;
   private replicatedTableHooks: ReplicatedTableHooks | undefined;
+  private readonly droppedTables: TableArchive;
+  private readonly detachedDatabases: TableArchive;
+  private readonly tableMoves: TableMoves;
+  /** The commands for partitions and parts. */
+  readonly partitions: TablePartitions;
+  private readonly temporaryTables: TemporaryTables;
+  private builtinViews: BuiltinViews | undefined;
 
   constructor(root: string, options: MergeTreeStoreOptions = {}) {
     this.root = resolve(root);
+    this.droppedTables = new TableArchive(this.root, join(this.root, '.dropped'), writeJsonAtomic);
+    this.detachedDatabases = new TableArchive(this.root, join(this.root, '.detached'), writeJsonAtomic);
+    this.partitions = this.createPartitions();
+    this.tableMoves = new TableMoves(this.root, join(this.root, '.moves'), writeJsonAtomic);
+    this.temporaryTables = new TemporaryTables(join(this.root, '.temporary-tables'), writeJsonAtomic);
     this.japaneseTokenizer = options.japaneseDictionaryPath === undefined ? null :
       new JapaneseTokenizer(options.japaneseDictionaryPath);
     this.mergeAfterParts = options.mergeAfterParts ?? 4;
@@ -609,6 +756,11 @@ export class MergeTreeStore {
     this.onBackgroundError = options.onBackgroundError ?? ((error) => {
       process.emitWarning(error instanceof Error ? error : new Error(String(error)));
     });
+  }
+
+  /** The loader gets each table definition that is read and prepares what the expressions in it need. */
+  setDefinitionLoader(loader: (metadata: TableMetadata) => Promise<void> | undefined): void {
+    this.definitionLoader = loader;
   }
 
   setDefaultColumnResolver(resolver: DefaultColumnResolver | undefined): void {
@@ -639,6 +791,11 @@ export class MergeTreeStore {
     this.replicatedTableHooks = hooks;
   }
 
+  /** Sets views that exist without metadata files, such as those of information_schema. */
+  setBuiltinViews(views: BuiltinViews): void {
+    this.builtinViews = views;
+  }
+
   setBackgroundAction(database: string, table: string, action: BackgroundAction, start: boolean): void {
     const key = tableKey(database, table);
     const actions = this.stoppedActions.get(key) ?? new Set<BackgroundAction>();
@@ -661,7 +818,8 @@ export class MergeTreeStore {
       if (start) this.scheduleTtlCheck(database, table, 0);
       else this.clearTtlTimer(key);
     }
-    if (action === 'MERGES') {
+    if (action === 'REPLICATION QUEUES' && start) this.resumeMerges(database, table);
+    if (action === 'MERGES' || action === 'REPLICATION QUEUES') {
       if (start) this.scheduleTableMutationForKey(key);
       else this.clearTableMutationTimer(key);
     }
@@ -689,13 +847,18 @@ export class MergeTreeStore {
     return this.stoppedActions.get(key)?.has(action) === true;
   }
 
+  /** Merges and mutations of a replicated table are entries of its queue, so they stop with the queue. */
+  private backgroundWorkPaused(key: string): boolean {
+    return this.volumeMergesStopped || this.actionStopped(key, 'MERGES') || this.actionStopped(key, 'REPLICATION QUEUES');
+  }
+
   isBackgroundActionStopped(database: string, table: string, action: BackgroundAction): boolean {
     return this.actionStopped(tableKey(database, table), action);
   }
 
   private resumeMerges(database: string, table: string): void {
     const key = tableKey(database, table);
-    if (this.volumeMergesStopped || this.actionStopped(key, 'MERGES') ||
+    if (this.backgroundWorkPaused(key) ||
         this.droppingTables.has(key) || this.droppingDatabases.has(database)) return;
     if (this.scheduledMerges.has(key)) {
       this.resumeScheduledMerges.add(key);
@@ -712,9 +875,30 @@ export class MergeTreeStore {
       !this.droppingTables.has(key) && !this.droppingDatabases.has(database);
   }
 
+  /** Identifies this server in Keeper and to clients. It stays the same after a restart. */
+  get serverUuid(): string {
+    return this.uuid;
+  }
+
+  private async loadServerUuid(): Promise<void> {
+    const path = join(this.root, 'uuid');
+    try {
+      const uuid = (await readFile(path, 'utf8')).trim();
+      if (/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(uuid)) {
+        this.uuid = uuid;
+        return;
+      }
+    } catch (error) {
+      if (!isNodeError(error) || error.code !== 'ENOENT') throw error;
+    }
+    await writeAtomic(path, this.uuid);
+  }
+
   async open(): Promise<void> {
     await mkdir(this.root, { recursive: true });
+    await this.loadServerUuid();
     await mkdir(this.databasePath('default'), { recursive: true });
+    await this.recoverArchives();
     const databases = await readdir(this.root, { withFileTypes: true });
     for (const database of databases) {
       if (!database.isDirectory() || database.name.startsWith('.')) continue;
@@ -729,8 +913,9 @@ export class MergeTreeStore {
         }
         if (entry.name.startsWith('.')) continue;
         await this.removeTemporaryEntries(directory);
+        await this.finishAlteration(unescapeFileName(database.name), unescapeFileName(entry.name));
         const parts = await readdir(directory, { withFileTypes: true });
-        const manifest = await this.readActivePartsManifest(database.name, entry.name);
+        const manifest = await this.readActivePartsManifest(unescapeFileName(database.name), unescapeFileName(entry.name));
         for (const part of parts) {
           if (!part.isDirectory() || !isValidPartName(part.name)) continue;
           const partPath = join(directory, part.name);
@@ -759,14 +944,34 @@ export class MergeTreeStore {
       }
     }
     this.opened = true;
+    for (const { database, name } of await this.temporaryTables.list()) await this.removeTemporaryTable(database, name);
     if (this.tableTtlRuleEvaluator?.expiresAt !== undefined) this.initializeTtlScheduling();
     for (const database of await this.listDatabases()) {
       for (const table of await this.listTables(database)) {
+        await this.removeUnrecordedParts(database, table);
         await this.loadTableMutations(database, table);
         this.scheduleTableMutationForKey(tableKey(database, table));
+        await this.partitions.recover({ database, name: table });
         if (await isDirectory(join(this.tablePath(database, table), INACTIVE_PARTS_DIRECTORY))) {
           this.scheduleInactivePartCleanup(database, table, 0);
         }
+      }
+    }
+  }
+
+  /**
+   * Removes the parts that a crash has kept from being recorded as active. A replicated table keeps them, because its queue
+   * looks for the parts that it still has to add.
+   */
+  private async removeUnrecordedParts(database: string, table: string): Promise<void> {
+    const manifest = await this.readActivePartsManifest(database, table);
+    if (manifest === undefined || (await this.describeTable(database, table)).engine === 'ReplicatedMergeTree') return;
+    const active = new Set(manifest.parts);
+    const path = this.tablePath(database, table);
+    for (const entry of await readdir(path, { withFileTypes: true })) {
+      if (entry.isDirectory() && isValidPartName(entry.name) && !active.has(entry.name) &&
+          !await isFile(this.inactivePartMarkerPath(database, table, entry.name))) {
+        await rm(join(path, entry.name), { recursive: true, force: true });
       }
     }
   }
@@ -780,14 +985,81 @@ export class MergeTreeStore {
     }
   }
 
-  async createDatabase(name: string): Promise<void> {
+  async createDatabase(name: string, definition: Omit<DatabaseDefinition, 'uuid'> = {}): Promise<void> {
     this.assertOpen();
     const database = validateIdentifier(name);
     this.assertDatabaseAvailable(database);
+    if (database === USER_FILES && await isDirectory(this.databasePath(database)) && !await this.isDatabaseFolder(database)) {
+      throw new Error(`Cannot create database ${database}: the folder with this name holds the files of the table function file()`);
+    }
     await mkdir(this.databasePath(database), { recursive: true });
+    if (await this.getDatabase(database) === undefined) {
+      await writeJsonAtomic(join(this.databasePath(database), DATABASE_METADATA), { uuid: randomUUID(), ...definition });
+    }
+  }
+
+  /** The definition of a database, or undefined for one of an older version. */
+  async getDatabase(name: string): Promise<DatabaseDefinition | undefined> {
+    this.assertOpen();
+    let definition: Partial<DatabaseDefinition>;
+    try {
+      definition = JSON.parse(await readFile(join(this.databasePath(name), DATABASE_METADATA), 'utf8')) as Partial<DatabaseDefinition>;
+    } catch (error) {
+      if (isNodeError(error) && error.code === 'ENOENT') return undefined;
+      throw error;
+    }
+    if (typeof definition.uuid !== 'string' || definition.comment !== undefined && typeof definition.comment !== 'string' ||
+        definition.engine !== undefined && definition.engine !== 'Atomic' && definition.engine !== 'Memory') {
+      throw new Error(`Invalid metadata of database ${name}`);
+    }
+    return definition as DatabaseDefinition;
+  }
+
+  async setDatabaseComment(name: string, comment: string): Promise<void> {
+    const definition = await this.getDatabase(name) ?? { uuid: randomUUID() };
+    await writeJsonAtomic(join(this.databasePath(name), DATABASE_METADATA), { ...definition, comment });
   }
 
   async dropDatabase(name: string): Promise<void> {
+    await this.removeDatabase(name, (path) => rm(path, { recursive: true }));
+  }
+
+  /** Moves a database aside until ATTACH DATABASE or the next start. */
+  async detachDatabase(name: string): Promise<void> {
+    await this.removeDatabase(name, () => this.detachedDatabases.add(escapeFileName(name), {
+      database: name, name, engine: 'Atomic', archivedAt: Date.now(),
+    }, { table: this.relativePath(this.databasePath(name)) }));
+  }
+
+  async isDatabaseDetached(name: string): Promise<boolean> {
+    return await this.detachedDatabases.get(escapeFileName(name)) !== undefined;
+  }
+
+  /** Brings a detached database back. Returns false if there is none with this name. */
+  async attachDatabase(name: string): Promise<boolean> {
+    this.assertOpen();
+    const database = validateIdentifier(name);
+    this.assertDatabaseAvailable(database);
+    if (!await this.isDatabaseDetached(database)) return false;
+    await this.detachedDatabases.restore(escapeFileName(database));
+    for (const table of await this.listTables(database)) await this.startTable(database, table);
+    return true;
+  }
+
+  /** Moves all tables to a new database in one step. After a crash one of the two databases can be left without tables. */
+  async renameDatabase(from: string, to: string): Promise<void> {
+    this.assertOpen();
+    const definition = await this.getDatabase(from);
+    const detached = await this.listDetachedTables(from);
+    for (const { name } of detached) await this.attachTable(from, name);
+    await this.createDatabase(to, definition);
+    const names = new Set([...await this.listTables(from), ...await this.listViews(from), ...await this.listMaterializedViews(from)]);
+    if (names.size > 0) await this.moveTables([...names].map((name) => ({ from: { database: from, name }, to: { database: to, name } })));
+    await this.dropDatabase(from);
+    for (const { name, permanently } of detached) await this.detachTable(to, name, permanently === true);
+  }
+
+  private async removeDatabase(name: string, remove: (path: string) => Promise<void>): Promise<void> {
     this.assertOpen();
     const database = validateIdentifier(name);
     if (database === 'system') throw new Error('The system database is read-only');
@@ -822,7 +1094,7 @@ export class MergeTreeStore {
       try {
         await withLocks(0, async () => {
           await Promise.all(keys.map((key) => this.waitForReaders(key)));
-          await rm(databasePath, { recursive: true });
+          await remove(databasePath);
           for (const key of keys) {
             const cleanupTimer = this.inactivePartCleanupTimers.get(key);
             if (cleanupTimer !== undefined) clearTimeout(cleanupTimer);
@@ -851,11 +1123,24 @@ export class MergeTreeStore {
 
   async listDatabases(): Promise<string[]> {
     this.assertOpen();
-    const entries = await readdir(this.root, { withFileTypes: true });
-    return entries
+    const entries = await this.files.list(this.root);
+    const names = entries
       .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
-      .map((entry) => entry.name)
+      .map((entry) => unescapeFileName(entry.name))
       .sort();
+    return names.includes(USER_FILES) && !await this.isDatabaseFolder(USER_FILES) ? names.filter((name) => name !== USER_FILES) : names;
+  }
+
+  /** The files of the table function file() lie next to the databases by default. */
+  private async isDatabaseFolder(name: string): Promise<boolean> {
+    if (await this.getDatabase(name) !== undefined) return true;
+    const entries = await readdir(this.databasePath(name), { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name === '.views' || entry.name === '.materialized-views') return true;
+      if (await isFile(join(this.databasePath(name), entry.name, 'metadata.json'))) return true;
+    }
+    return false;
   }
 
   async createTable(definition: Omit<TableDefinition, 'indexGranularity'> & {
@@ -873,6 +1158,7 @@ export class MergeTreeStore {
     }
     const engine = definition.engine ?? 'MergeTree';
     const mergeTable = validateMergeTableDefinition(engine, definition.mergeTable);
+    const bufferTable = validateBufferTable(engine, definition.bufferTable);
     const aliasTable = validateAliasTableDefinition(engine, definition.aliasTable);
     const randomTable = validateRandomTableDefinition(engine, definition.randomTable, true);
     const setPersistent = validateSetPersistent(engine, definition.setPersistent);
@@ -890,10 +1176,9 @@ export class MergeTreeStore {
     );
     const ttlRules = validateTableTtlRules(definition.ttlRules, engine);
     const columns = engine === 'Alias' ? validateAliasColumns(definition.columns) : validateColumns(
-      engine === 'Join' || engine === 'Set' || engine === 'GenerateRandom' ? definition.columns.map((column) =>
-        column.codec === undefined ? column : { ...column, codecExplicit: true as const }) : definition.columns,
+      definition.columns.map((column) => column.codec === undefined ? column : { ...column, codecExplicit: true as const }),
       engine === 'GenerateRandom' ? undefined :
-        engine === 'Memory' || engine === 'Dictionary' ? { method: 'NONE' } : { method: 'ZSTD', level: 3 },
+        isMemoryEngine(engine) || engine === 'Dictionary' ? { method: 'NONE' } : { method: 'ZSTD', level: 3 },
       engine === 'GenerateRandom',
     );
     const dictionary = validateDictionaryDefinition(engine, definition.dictionary, columns);
@@ -1013,6 +1298,7 @@ export class MergeTreeStore {
       engine,
       ...(joinTable === undefined ? {} : { joinTable }),
       ...(mergeTable === undefined ? {} : { mergeTable }),
+      ...(bufferTable === undefined ? {} : { bufferTable }),
       ...(aliasTable === undefined ? {} : { aliasTable }),
       ...(randomTable === undefined ? {} : { randomTable }),
       ...(setPersistent === undefined ? {} : { setPersistent }),
@@ -1043,12 +1329,13 @@ export class MergeTreeStore {
       ...(materializeTtlRecalculateOnly === undefined ? {} : { materializeTtlRecalculateOnly }),
       ...(ttlOnlyDropParts === undefined ? {} : { ttlOnlyDropParts }),
       skipIndexes,
+      description: { uuid: randomUUID(), ...definition.description },
     };
     this.ttlCache(metadata);
     try {
       await writeJsonAtomic(join(tablePath, 'metadata.json'), metadata);
       await this.writeActiveParts(database, name, []);
-      if (engine === 'Memory' || (engine === 'Join' && joinTable?.persistent === false) ||
+      if (isMemoryEngine(engine) || (engine === 'Join' && joinTable?.persistent === false) ||
           (engine === 'Set' && setPersistent === false)) {
         this.memoryRows.set(tableKey(database, name), []);
       }
@@ -1058,84 +1345,20 @@ export class MergeTreeStore {
     }
   }
 
-  async replaceDictionary(database: string, table: string, columns: readonly ColumnDefinition[], definition: NonNullable<TableDefinition['dictionary']>): Promise<void> {
+  async replaceDictionary(
+    database: string, table: string, columns: readonly ColumnDefinition[], definition: NonNullable<TableDefinition['dictionary']>,
+    description: NonNullable<TableDefinition['description']> = {},
+  ): Promise<void> {
     const key = tableKey(database, table);
     await this.withTableLock(key, async () => {
       const metadata = await this.describeTable(database, table);
       if (metadata.engine !== 'Dictionary') throw new Error(`${database}.${table} is not a dictionary`);
       const validated = validateColumns(columns, { method: 'NONE' });
       const dictionary = validateDictionaryDefinition('Dictionary', definition, validated)!;
-      const updated = validateTableMetadata({ ...metadata, columns: validated, dictionary });
+      const updated = validateTableMetadata({
+        ...metadata, columns: validated, dictionary, description: { uuid: randomUUID(), ...description },
+      });
       await writeJsonAtomic(join(this.tablePath(database, table), 'metadata.json'), updated);
-    });
-  }
-
-  async addColumn(
-    database: string,
-    table: string,
-    column: ColumnDefinition,
-    ifNotExists = false,
-  ): Promise<void> {
-    this.assertOpen();
-    const safeDatabase = validateIdentifier(database);
-    const safeTable = validateIdentifier(table);
-    const key = tableKey(safeDatabase, safeTable);
-    this.assertTableAvailable(safeDatabase, safeTable);
-    await this.withTableLock(key, async () => {
-      this.assertTableAvailable(safeDatabase, safeTable);
-      const metadata = await this.describeTable(safeDatabase, safeTable);
-      assertReplicatedMutationSupported(metadata, 'ALTER TABLE ADD COLUMN');
-      const name = validateIdentifier(column.name);
-      if (metadata.columns.some((existing) => existing.name === name)) {
-        if (ifNotExists) return;
-        throw new Error(`Column ${name} already exists in ${safeDatabase}.${safeTable}`);
-      }
-
-      const [newColumn] = validateColumns(
-        [column],
-        metadata.engine === 'Memory' ? { method: 'NONE' } : { method: 'ZSTD', level: 3 },
-      );
-      if (newColumn === undefined) throw new Error('ADD COLUMN requires a column definition');
-      const storedColumn = newColumn.defaultKind === 'ALIAS'
-        ? newColumn
-        : { ...newColumn, storageName: `@${randomUUID()}` };
-      const updated: TableMetadata = { ...metadata, columns: [...metadata.columns, storedColumn] };
-      await writeJsonAtomic(join(this.tablePath(safeDatabase, safeTable), 'metadata.json'), updated);
-      this.forgetTtlState(key);
-      this.ttlCache(updated);
-      this.scheduleTtlCheck(safeDatabase, safeTable, 0);
-    });
-  }
-
-  async addMinMaxIndex(
-    database: string,
-    table: string,
-    index: MinMaxIndexDefinition,
-    ifNotExists = false,
-  ): Promise<void> {
-    this.assertOpen();
-    const safeDatabase = validateIdentifier(database);
-    const safeTable = validateIdentifier(table);
-    const key = tableKey(safeDatabase, safeTable);
-    this.assertTableAvailable(safeDatabase, safeTable);
-    await this.withTableLock(key, async () => {
-      this.assertTableAvailable(safeDatabase, safeTable);
-      const metadata = await this.describeTable(safeDatabase, safeTable);
-      assertReplicatedMutationSupported(metadata, 'ALTER TABLE ADD INDEX');
-      if (metadata.skipIndexes.some((existing) => existing.name === index.name)) {
-        if (ifNotExists) return;
-        throw new Error(`Skipping index ${index.name} already exists in ${safeDatabase}.${safeTable}`);
-      }
-      const definitions = new Map(metadata.columns.map((column) => [column.name, column]));
-      const [validated] = validateMinMaxIndexDefinitions(
-        [...metadata.skipIndexes, index],
-        metadata.engine,
-        definitions,
-        metadata.indexGranularity,
-      ).slice(-1);
-      if (validated === undefined) throw new Error('ADD INDEX requires an index definition');
-      const updated: TableMetadata = { ...metadata, skipIndexes: [...metadata.skipIndexes, validated] };
-      await writeJsonAtomic(join(this.tablePath(safeDatabase, safeTable), 'metadata.json'), updated);
     });
   }
 
@@ -1164,9 +1387,7 @@ export class MergeTreeStore {
       const tablePath = this.tablePath(safeDatabase, safeTable);
       const parts = new Map<string, PartMetadata>();
       for (const name of await this.listActiveParts(safeDatabase, safeTable)) {
-        const part = validatePartMetadata(
-          JSON.parse(await readFile(join(tablePath, name, 'part.json'), 'utf8')) as unknown, name, metadata.columns,
-        );
+        const part = await this.partMetadataAt(join(tablePath, name, 'part.json'), name);
         if (partition !== undefined && (byId ? part.partitionName !== partition : part.partitionId !== partitionId)) continue;
         parts.set(name, part);
       }
@@ -1176,6 +1397,17 @@ export class MergeTreeStore {
       }
       const type = metadata.columns.find((column) => column.name === index.column)?.type;
       if (type === undefined) throw new Error(`Missing index column ${index.column}`);
+      // Parts get the columns of the index: with a later default their values would not fit to the index.
+      const needed = metadata.columns.filter((column) => isStored(column) &&
+        (column.name === index.column || index.expression !== undefined && this.expressionReads(metadata, index.column).includes(column.name)));
+      const incomplete = [...parts.values()].filter((part) => needed.some((column) => !part.columns.includes(storageNameOf(column))));
+      if (incomplete.length > 0) {
+        await this.rewriteParts(metadata, metadata, incomplete.map((part) => part.name), {
+          origins: new Map(metadata.columns.map((column) => [column.name, column.name])), convert: (_column, value) => value,
+          compute: new Set(), omit: new Set(), store: new Set(needed.map((column) => column.name)),
+        });
+        for (const part of incomplete) parts.delete(part.name);
+      }
       const builders = new Map<string, MinMaxIndexBuildState>();
       for await (const block of this.scanBlocks(
         safeDatabase, safeTable, [index.column], undefined, undefined, undefined, undefined, undefined, true,
@@ -1203,212 +1435,63 @@ export class MergeTreeStore {
     });
   }
 
-  async dropMinMaxIndex(
-    database: string,
-    table: string,
-    indexName: string,
-    ifExists = false,
+  /** Changes the TTL of a replicated table on all replicas. */
+  async modifyReplicatedTtl(
+    database: string, table: string, ttlRules: readonly TableTtlRule[] | undefined, ttl: readonly TableTtl[] | undefined, materialize: boolean,
+    wait: boolean | bigint,
   ): Promise<void> {
     this.assertOpen();
-    const safeDatabase = validateIdentifier(database);
-    const safeTable = validateIdentifier(table);
-    const safeIndexName = validateIdentifier(indexName);
-    const key = tableKey(safeDatabase, safeTable);
-    this.assertTableAvailable(safeDatabase, safeTable);
-    await this.withTableLock(key, async () => {
-      this.assertTableAvailable(safeDatabase, safeTable);
-      const metadata = await this.describeTable(safeDatabase, safeTable);
-      assertReplicatedMutationSupported(metadata, 'ALTER TABLE DROP INDEX');
-      if (!metadata.skipIndexes.some((index) => index.name === safeIndexName)) {
-        if (ifExists) return;
-        throw new Error(`Skipping index ${safeIndexName} does not exist in ${safeDatabase}.${safeTable}`);
-      }
-      const updated: TableMetadata = {
-        ...metadata,
-        skipIndexes: metadata.skipIndexes.filter((index) => index.name !== safeIndexName),
-      };
-      await writeJsonAtomic(join(this.tablePath(safeDatabase, safeTable), 'metadata.json'), updated);
-      await this.waitForReaders(key);
-      const tablePath = this.tablePath(safeDatabase, safeTable);
-      for (const entry of await readdir(tablePath, { withFileTypes: true })) {
-        if (!entry.isDirectory() || !isValidPartName(entry.name)) continue;
-        await rm(minMaxIndexPath(join(tablePath, entry.name), safeIndexName), { force: true });
-      }
-    });
-  }
-
-  async modifyTableTtl(
-    database: string,
-    table: string,
-    ttlRules: readonly TableTtlRule[] | undefined,
-    materialize = false,
-    wait: boolean | bigint = false,
-  ): Promise<void> {
-    this.assertOpen();
-    const safeDatabase = validateIdentifier(database);
-    const safeTable = validateIdentifier(table);
-    const key = tableKey(safeDatabase, safeTable);
-    this.assertTableAvailable(safeDatabase, safeTable);
-    const initialMetadata = await this.describeTable(safeDatabase, safeTable);
-    const hooks = initialMetadata.engine === 'ReplicatedMergeTree' ? this.replicatedTableHooks : undefined;
-    if (initialMetadata.engine === 'ReplicatedMergeTree' && hooks === undefined) {
-      throw new Error('ReplicatedMergeTree requires a configured Keeper runtime');
-    }
+    const key = tableKey(database, table);
+    this.assertTableAvailable(database, table);
+    const initialMetadata = await this.describeTable(database, table);
+    const hooks = this.replicatedTableHooks;
+    if (hooks === undefined) throw withoutKeeper();
     let mutationId: string | undefined;
-    const update = () => this.withTableLock(key, async () => {
-      this.assertTableAvailable(safeDatabase, safeTable);
-      const metadata = await this.describeTable(safeDatabase, safeTable);
-      const validatedRules = validateTableTtlRules(ttlRules, metadata.engine);
-      const { ttlRules: _previousRules, ttlUnmaterializedParts: _previousParts, ...metadataWithoutTtl } = metadata;
-      const updated: TableMetadata = validatedRules === undefined
-        ? metadataWithoutTtl
-        : { ...metadataWithoutTtl, ttlRules: validatedRules, ttlUnmaterializedParts: await this.listActiveParts(safeDatabase, safeTable) };
-      let mutation: ReplicatedTableMutation | undefined;
-      if (hooks !== undefined && materialize && validatedRules !== undefined) {
-        const cutoff = await hooks.allocateBlockNumber(metadata, '');
-        mutation = { id: `mutation_${cutoff}.txt`, command: '(MATERIALIZE TTL)', createdAt: Date.now(), cutoff };
-      }
-      if (hooks !== undefined) await hooks.publishTableTtl(metadata, updated, mutation);
-      await writeJsonAtomic(join(this.tablePath(safeDatabase, safeTable), 'metadata.json'), updated);
-      if (mutation !== undefined) {
-        const mutations = [...(this.tableMutations.get(key) ?? []), mutation];
-        await this.writeTableMutations(safeDatabase, safeTable, mutations);
-        this.tableMutations.set(key, mutations);
-        mutationId = mutation.id;
-      }
-      this.forgetTtlState(key);
-      this.ttlCache(updated);
-      this.scheduleTtlCheck(safeDatabase, safeTable, 0);
-    });
-    if (hooks === undefined) {
-      await update();
-      if (materialize && ttlRules !== undefined) {
-        await this.materializeTableTtl(safeDatabase, safeTable, '(MATERIALIZE TTL)', undefined, false, wait);
-      }
-    } else {
-      await hooks.acquireMutation(initialMetadata);
-      try {
-        await update();
-      } finally {
-        await hooks.releaseMutation(initialMetadata);
-      }
-      if (mutationId !== undefined) {
-        this.scheduleTableMutationForKey(key);
-        if (wait) await this.waitForTableMutation(key, mutationId, initialMetadata, wait);
-      }
+    await hooks.acquireMutation(initialMetadata);
+    try {
+      await this.withTableLock(key, async () => {
+        this.assertTableAvailable(database, table);
+        const metadata = await this.describeTable(database, table);
+        const updated = withTableTtl(metadata, ttlRules, ttl, await this.listActiveParts(database, table));
+        let mutation: ReplicatedTableMutation | undefined;
+        if (materialize && hasRowTtl(updated)) {
+          const cutoff = await hooks.allocateBlockNumber(metadata, '');
+          mutation = { id: `mutation_${cutoff}.txt`, command: '(MATERIALIZE TTL)', createdAt: Date.now(), cutoff };
+        }
+        await hooks.publishTableTtl(metadata, updated, mutation);
+        await writeJsonAtomic(join(this.tablePath(database, table), 'metadata.json'), updated);
+        if (mutation !== undefined) {
+          const mutations = [...(this.tableMutations.get(key) ?? []), mutation];
+          await this.writeTableMutations(database, table, mutations);
+          this.tableMutations.set(key, mutations);
+          mutationId = mutation.id;
+        }
+        this.forgetTtlState(key);
+        this.ttlCache(updated);
+        this.scheduleTtlCheck(database, table, 0);
+      });
+    } finally {
+      await hooks.releaseMutation(initialMetadata);
     }
+    if (mutationId === undefined) return;
+    this.scheduleTableMutationForKey(key);
+    if (wait) await this.waitForTableMutation(key, mutationId, initialMetadata, wait);
   }
 
-  async applyReplicatedTableTtl(database: string, table: string, ttlRules: readonly TableTtlRule[] | undefined): Promise<void> {
+  async applyReplicatedTableTtl(database: string, table: string, { rules, groups }: SharedTtl): Promise<void> {
     const key = tableKey(database, table);
     await this.withTableLock(key, async () => {
       this.assertTableAvailable(database, table);
       const metadata = await this.describeTable(database, table);
       if (metadata.engine !== 'ReplicatedMergeTree') throw new Error('Expected a replicated table');
-      const validatedRules = validateTableTtlRules(ttlRules, metadata.engine);
-      if (JSON.stringify(metadata.ttlRules) === JSON.stringify(validatedRules)) return;
-      const { ttlRules: _previousRules, ttlUnmaterializedParts: _previousParts, ...rest } = metadata;
-      const updated: TableMetadata = validatedRules === undefined ? rest : {
-        ...rest, ttlRules: validatedRules, ttlUnmaterializedParts: await this.listActiveParts(database, table),
-      };
+      const validatedRules = validateTableTtlRules(rules, metadata.engine);
+      const ttl = validatedRules === undefined && groups === undefined ? undefined : [...validatedRules ?? [], ...groups ?? []];
+      if (rowTtlText(metadata) === rowTtlText({ ttlRules: validatedRules, description: { ttl } })) return;
+      const updated = withTableTtl(metadata, validatedRules, ttl, await this.listActiveParts(database, table));
       await writeJsonAtomic(join(this.tablePath(database, table), 'metadata.json'), updated);
       this.forgetTtlState(key);
       this.ttlCache(updated);
       this.scheduleTtlCheck(database, table, 0);
-    });
-  }
-
-  async updateMergeTreeSettings(
-    database: string,
-    table: string,
-    changes: readonly { readonly name: string; readonly value?: unknown }[],
-    reset = false,
-  ): Promise<void> {
-    this.assertOpen();
-    const key = tableKey(database, table);
-    this.assertTableAvailable(database, table);
-    await this.withTableLock(key, async () => {
-      this.assertTableAvailable(database, table);
-      const metadata = await this.describeTable(database, table);
-      if (!metadata.engine.endsWith('MergeTree')) throw new Error('MergeTree settings require a MergeTree table');
-      let timeout = metadata.mergeWithTtlTimeout;
-      let recalculateOnly = metadata.materializeTtlRecalculateOnly;
-      let onlyDropParts = metadata.ttlOnlyDropParts;
-      let window = metadata.nonReplicatedDeduplicationWindow;
-      let explicitWindow = metadata.nonReplicatedDeduplicationWindowExplicit === true;
-      const seen = new Set<string>();
-      for (const change of changes) {
-        const name = change.name.toLowerCase();
-        if (seen.has(name)) throw new Error(`Setting ${name} is specified more than once`);
-        seen.add(name);
-        if (name === 'index_granularity') throw new Error(`Setting '${name}' is readonly for storage '${metadata.engine}'`);
-        const raw = change.value;
-        if (name === 'merge_with_ttl_timeout') {
-          if (reset) { timeout = undefined; continue; }
-          const value = typeof raw === 'bigint' || typeof raw === 'number' ||
-            typeof raw === 'string' && /^-?\d+$/.test(raw) ? Number(raw) : NaN;
-          if (!Number.isSafeInteger(value) || Math.abs(value) > Math.floor(Number.MAX_SAFE_INTEGER / 1000)) {
-            throw new Error(`Invalid value for setting ${name}`);
-          }
-          timeout = value;
-        } else if (name === 'materialize_ttl_recalculate_only' || name === 'ttl_only_drop_parts') {
-          if (reset) {
-            if (name === 'ttl_only_drop_parts') onlyDropParts = undefined;
-            else recalculateOnly = undefined;
-            continue;
-          }
-          if (raw !== true && raw !== false && raw !== 0 && raw !== 1 && raw !== 0n && raw !== 1n) {
-            throw new Error(`Invalid value for setting ${name}`);
-          }
-          const enabled = raw === true || raw === 1 || raw === 1n;
-          if (name === 'ttl_only_drop_parts') onlyDropParts = enabled;
-          else recalculateOnly = enabled;
-        } else if (name === 'non_replicated_deduplication_window') {
-          if (metadata.engine === 'ReplicatedMergeTree') throw new Error(`Setting ${name} requires a non-replicated MergeTree table`);
-          if (reset) { window = 0; explicitWindow = false; continue; }
-          const value = typeof raw === 'bigint' || typeof raw === 'number' ||
-            typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : NaN;
-          if (!Number.isSafeInteger(value) || value < 0) throw new Error(`Invalid value for setting ${name}`);
-          window = value;
-          explicitWindow = true;
-        } else {
-          throw new Error(`Unknown MergeTree setting '${name}'`);
-        }
-      }
-      const {
-        mergeWithTtlTimeout: _oldTimeout, materializeTtlRecalculateOnly: _oldRecalculate,
-        ttlOnlyDropParts: _oldOnlyDropParts,
-        nonReplicatedDeduplicationWindowExplicit: _oldExplicit, ...rest
-      } = metadata;
-      const updated: TableMetadata = {
-        ...rest, nonReplicatedDeduplicationWindow: window,
-        ...(timeout === undefined ? {} : { mergeWithTtlTimeout: timeout }),
-        ...(recalculateOnly === undefined ? {} : { materializeTtlRecalculateOnly: recalculateOnly }),
-        ...(onlyDropParts === undefined ? {} : { ttlOnlyDropParts: onlyDropParts }),
-        ...(explicitWindow ? { nonReplicatedDeduplicationWindowExplicit: true } : {}),
-      };
-      if (window !== metadata.nonReplicatedDeduplicationWindow) {
-        const manifest = await this.readActivePartsManifest(database, table);
-        if (manifest?.deduplicationKeys !== undefined) {
-          const { deduplicationKeys, ...other } = manifest;
-          const retained = window === 0 ? [] : deduplicationKeys.slice(-window);
-          await writeJsonAtomic(join(this.tablePath(database, table), 'active_parts.json'), {
-            ...other, ...(retained.length === 0 ? {} : { deduplicationKeys: retained }),
-          });
-        }
-      }
-      await writeJsonAtomic(join(this.tablePath(database, table), 'metadata.json'), updated);
-      const oldTimeout = metadata.mergeWithTtlTimeout ?? 14_400;
-      const newTimeout = timeout ?? 14_400;
-      if (oldTimeout !== newTimeout) {
-        const allowed = this.ttlNextAllowed.get(key);
-        if (allowed !== undefined) {
-          for (const [partition, next] of allowed) {
-            allowed.set(partition, Math.min(Number.MAX_SAFE_INTEGER, next - oldTimeout * 1000 + newTimeout * 1000));
-          }
-        }
-      }
-      if (oldTimeout !== newTimeout || metadata.ttlOnlyDropParts !== onlyDropParts) this.scheduleTtlCheck(database, table, 0);
     });
   }
 
@@ -1429,9 +1512,11 @@ export class MergeTreeStore {
     command: string,
     definition: RowMutationDefinition,
     wait: boolean | bigint = false,
+    partition?: PartitionValue,
+    byId = false,
   ): Promise<void> {
     if (!validateRowMutationDefinition(definition)) throw new Error('Invalid row mutation');
-    return this.enqueueTableMutation(database, table, command, undefined, false, wait, definition);
+    return this.enqueueTableMutation(database, table, command, partition, byId, wait, definition);
   }
 
   private async enqueueTableMutation(
@@ -1449,12 +1534,12 @@ export class MergeTreeStore {
     const initialMetadata = await this.describeTable(database, table);
     const hooks = initialMetadata.engine === 'ReplicatedMergeTree' ? this.replicatedTableHooks : undefined;
     if (initialMetadata.engine === 'ReplicatedMergeTree' && hooks === undefined) {
-      throw new Error('ReplicatedMergeTree requires a configured Keeper runtime');
+      throw withoutKeeper();
     }
     const enqueue = () => this.withTableLock(key, async () => {
       this.assertTableAvailable(database, table);
       const metadata = await this.describeTable(database, table);
-      if (rowMutation === undefined && (metadata.ttlRules?.length ?? 0) === 0) {
+      if (rowMutation === undefined && !hasTtl(metadata)) {
         throw new Error(`Cannot MATERIALIZE TTL as there is no TTL set for table ${database}.${table}`);
       }
       if (byId && typeof partition !== 'string') throw new Error('PARTITION ID must be a string');
@@ -1501,10 +1586,17 @@ export class MergeTreeStore {
     if (hooks !== undefined && mode > 3n) return;
     while (true) {
       this.assertOpen();
-      const mutation = this.tableMutations.get(key)?.find((candidate) => candidate.id === id);
-      if (mutation === undefined) throw new Error(`Mutation ${id} no longer exists`);
-      if (mutation.finishedAt !== undefined) break;
-      if (mutation.failure !== undefined) throw new Error(mutation.failure);
+      const mutations = this.tableMutations.get(key) ?? [];
+      const position = mutations.findIndex((candidate) => candidate.id === id);
+      if (position < 0) throw new Error(`Mutation ${id} no longer exists`);
+      if (mutations[position]!.finishedAt !== undefined) break;
+      // Mutations run one after the other, so one that fails also stops those after it.
+      const waiting = mutations.slice(0, position + 1).filter((candidate) => candidate.finishedAt === undefined);
+      const failed = waiting.find((candidate) => candidate.failure !== undefined);
+      if (failed !== undefined) {
+        throw new ClickHouseError('UNFINISHED', `Exception happened during execution of mutation${waiting.length > 1 ? 's' : ''} ` +
+          `'${waiting.map((candidate) => candidate.id).join(', ')}' with part '${failed.failedPart ?? ''}' reason: '${failed.failure}'`);
+      }
       await new Promise<void>((resolveWaiter) => setTimeout(resolveWaiter, 20));
     }
     if (hooks !== undefined && (mode === 2n || mode === 3n)) {
@@ -1562,7 +1654,7 @@ export class MergeTreeStore {
       if (publish) {
         const metadata = await this.describeTable(database, table);
         if (metadata.engine === 'ReplicatedMergeTree') {
-          if (this.replicatedTableHooks === undefined) throw new Error('ReplicatedMergeTree requires a configured Keeper runtime');
+          if (this.replicatedTableHooks === undefined) throw withoutKeeper();
           await this.replicatedTableHooks.cancelTableMutation(metadata, id);
         }
       }
@@ -1610,342 +1702,288 @@ export class MergeTreeStore {
     return result;
   }
 
-  async updateColumns(
-    database: string,
-    table: string,
-    columns: readonly ColumnDefinition[],
-    updates: {
-      readonly partitionBy?: PartitionExpression;
-      readonly versionColumn?: string;
-      readonly deletedColumn?: string;
-      readonly summingColumns?: readonly string[];
-      readonly signColumn?: string;
-      readonly coalescingColumns?: readonly string[];
-      readonly skipIndexes?: readonly MinMaxIndexDefinition[];
-    } = {},
-  ): Promise<void> {
+  /** Changes the definition of a table. `alter` gets the current definition and returns nothing if there is nothing to do. */
+  async alterTable(database: string, table: string, alter: (metadata: TableMetadata) => TableAlteration | undefined): Promise<void> {
     this.assertOpen();
-    const safeDatabase = validateIdentifier(database);
-    const safeTable = validateIdentifier(table);
-    const key = tableKey(safeDatabase, safeTable);
-    this.assertTableAvailable(safeDatabase, safeTable);
+    const key = tableKey(database, table);
+    this.assertTableAvailable(database, table);
     await this.withTableLock(key, async () => {
-      this.assertTableAvailable(safeDatabase, safeTable);
-      const metadata = await this.describeTable(safeDatabase, safeTable);
-      assertReplicatedMutationSupported(metadata, 'ALTER TABLE MODIFY COLUMNS');
-      const nextColumns = validateColumns(columns);
-      for (const column of metadata.columns) {
-        if (nextColumns.some((candidate) => candidate.name === column.name)) continue;
-        const renamed = nextColumns.some((candidate) => candidate.storageName === (column.storageName ?? column.name));
-        const pending = this.tableMutations.get(key)?.find((mutation) =>
-          mutation.finishedAt === undefined && mutation.rowMutation?.columns.includes(column.name));
-        if (pending !== undefined) {
-          throw new Error(`Cannot ${renamed ? 'rename' : 'drop'} column ${column.name} because it is affected by mutation ` +
-            `${pending.id} which is not finished yet. Wait for the mutation or kill it with ` +
-            `KILL MUTATION WHERE mutation_id = '${pending.id}'`);
-        }
-      }
-      if (nextColumns.every((column) => column.defaultKind === 'ALIAS')) {
-        throw new Error('A table must have at least one stored column');
-      }
-      const columnsByName = new Map(nextColumns.map((column) => [column.name, column]));
-      validateSamplingKeys(metadata.keyExpressions, metadata.samplingKey, metadata.engine, columnsByName,
-        metadata.orderBy, metadata.primaryKey, updates.partitionBy ?? metadata.partitionBy);
-      const skipIndexes = (updates.skipIndexes ?? metadata.skipIndexes).map((index) => {
-        const oldColumn = metadata.columns.find((column) => column.name === index.column);
-        const oldStorageName = oldColumn === undefined ? undefined : oldColumn.storageName ?? oldColumn.name;
-        const renamedColumn = oldStorageName === undefined
-          ? undefined
-          : nextColumns.find((column) => (column.storageName ?? column.name) === oldStorageName);
-        const nextColumn = renamedColumn ?? columnsByName.get(index.column);
-        if (nextColumn === undefined) {
-          throw new Error(`Cannot remove column ${index.column} used by skipping index ${index.name}`);
-        }
-        return {
-          ...index, column: nextColumn.name,
-          ...(index.expression === undefined ? {} : { expression: nextColumn.defaultExpression }),
-        };
-      });
-      const validatedSkipIndexes = validateMinMaxIndexDefinitions(
-        skipIndexes,
-        metadata.engine,
-        columnsByName,
-        metadata.indexGranularity,
-      );
-      const partitionBy = updates.partitionBy ?? metadata.partitionBy;
-      const versionColumn = updates.versionColumn ?? metadata.versionColumn;
-      const deletedColumn = updates.deletedColumn ?? metadata.deletedColumn;
-      const summingColumns = updates.summingColumns ?? metadata.summingColumns;
-      const signColumn = updates.signColumn ?? metadata.signColumn;
-      const coalescingColumns = updates.coalescingColumns ?? metadata.coalescingColumns;
-      if (partitionBy !== undefined) validatePartitionExpression(partitionBy, columnsByName);
-      if (metadata.engine === 'Memory' && partitionBy !== undefined) {
-        throw new Error('Memory does not support PARTITION BY');
-      }
-      for (const column of metadata.orderBy) {
-        if (!columnsByName.has(column)) throw new Error(`Cannot remove ORDER BY column ${column}`);
-      }
-      validateTableEngine(
-        metadata.engine,
-        versionColumn,
-        deletedColumn,
-        summingColumns,
-        signColumn,
-        coalescingColumns,
-        partitionBy,
-        columnsByName,
-        metadata.orderBy,
-      );
-      const updated: TableMetadata = {
-        ...metadata,
-        columns: nextColumns,
-        skipIndexes: validatedSkipIndexes,
-        ...(updates.partitionBy === undefined ? {} : { partitionBy: updates.partitionBy }),
-        ...(updates.versionColumn === undefined ? {} : { versionColumn: updates.versionColumn }),
-        ...(updates.deletedColumn === undefined ? {} : { deletedColumn: updates.deletedColumn }),
-        ...(updates.summingColumns === undefined ? {} : { summingColumns: updates.summingColumns }),
-        ...(updates.signColumn === undefined ? {} : { signColumn: updates.signColumn }),
-        ...(updates.coalescingColumns === undefined ? {} : { coalescingColumns: updates.coalescingColumns }),
-      };
-      await writeJsonAtomic(join(this.tablePath(safeDatabase, safeTable), 'metadata.json'), updated);
-      this.forgetTtlState(key);
-      this.ttlCache(updated);
-      this.scheduleTtlCheck(safeDatabase, safeTable, 0);
-    });
-  }
-
-  async modifyColumns(
-    database: string,
-    table: string,
-    columns: readonly ColumnDefinition[],
-    transformRow: (row: Readonly<Record<string, ColumnValue>>) => Readonly<Record<string, ColumnValue>>,
-    expectedColumns?: readonly ColumnDefinition[],
-  ): Promise<void> {
-    this.assertOpen();
-    const safeDatabase = validateIdentifier(database);
-    const safeTable = validateIdentifier(table);
-    const key = tableKey(safeDatabase, safeTable);
-    this.assertTableAvailable(safeDatabase, safeTable);
-    await this.withTableLock(key, async () => {
-      this.assertTableAvailable(safeDatabase, safeTable);
-      const metadata = await this.describeTable(safeDatabase, safeTable);
-      assertReplicatedMutationSupported(metadata, 'ALTER TABLE MODIFY COLUMNS');
-      if (
-        expectedColumns !== undefined &&
-        JSON.stringify(metadata.columns) !== JSON.stringify(expectedColumns)
-      ) {
-        throw new Error('Table columns changed during ALTER TABLE; retry the column modification');
-      }
-      const existingByName = new Map(metadata.columns.map((column) => [column.name, column]));
-      const validatedColumns = validateColumns(columns).map((column) => {
-        const existing = existingByName.get(column.name);
-        const wasAlias = existing?.defaultKind === 'ALIAS';
-        const isAlias = column.defaultKind === 'ALIAS';
-        if (existing !== undefined && wasAlias !== isAlias) {
-          return { ...column, storageName: '@' + randomUUID() };
-        }
-        return column;
-      });
-      if (validatedColumns.every((column) => column.defaultKind === 'ALIAS')) {
-        throw new Error('A table must have at least one stored column');
-      }
-      const columnsByName = new Map(validatedColumns.map((column) => [column.name, column]));
-      validateSamplingKeys(metadata.keyExpressions, metadata.samplingKey, metadata.engine, columnsByName,
-        metadata.orderBy, metadata.primaryKey, metadata.partitionBy);
-      validateMinMaxIndexDefinitions(
-        metadata.skipIndexes,
-        metadata.engine,
-        columnsByName,
-        metadata.indexGranularity,
-      );
-      if (metadata.partitionBy !== undefined) validatePartitionExpression(metadata.partitionBy, columnsByName);
-      for (const name of metadata.orderBy) {
-        if (!columnsByName.has(name)) throw new Error('Cannot remove ORDER BY column ' + name);
-      }
-      validateTableEngine(
-        metadata.engine,
-        metadata.versionColumn,
-        metadata.deletedColumn,
-        metadata.summingColumns,
-        metadata.signColumn,
-        metadata.coalescingColumns,
-        metadata.partitionBy,
-        columnsByName,
-        metadata.orderBy,
-      );
-      const updated: TableMetadata = { ...metadata, columns: validatedColumns };
-      const changedTypeColumns = validatedColumns.filter((column) => {
-        const existing = existingByName.get(column.name);
-        return existing !== undefined && existing.type !== column.type;
-      });
-      const changesStoredData = validatedColumns.some((column) => {
-        const existing = existingByName.get(column.name);
-        if (existing === undefined) return false;
-        if (existing.type !== column.type) return true;
-        if (column.defaultKind === 'ALIAS') return false;
-        return existing.defaultKind === 'ALIAS' ||
-          JSON.stringify(existing.codec) !== JSON.stringify(column.codec);
-      });
-      if (metadata.engine === 'Memory') {
-        const currentChunks = this.memoryRows.get(key) ?? [];
-        const updatedChunks = changesStoredData
-          ? currentChunks.map((chunk) => {
-            const rows = chunk.rows.map((storedRow, rowIndex) => {
-              const row: Record<string, ColumnValue> = {};
-              for (const column of metadata.columns) {
-                row[column.name] = column.defaultKind !== 'ALIAS' &&
-                  Object.prototype.hasOwnProperty.call(storedRow, column.name)
-                  ? storedRow[column.name]!
-                  : defaultValueForType(column.type);
-              }
-              const missingColumns = metadata.columns
-                .filter((column) => column.defaultKind === 'ALIAS' ||
-                  !Object.prototype.hasOwnProperty.call(storedRow, column.name))
-                .map((column) => column.name);
-              this.defaultColumnResolver?.resolve(metadata.columns, row, missingColumns);
-              return removeAliasValues(
-                validatedColumns,
-                normalizeRow(validatedColumns, transformRow(row), rowIndex),
-              );
-            });
-            assignJsonPathLayouts(changedTypeColumns, rows, false, true);
-            return { id: chunk.id, rows };
-          })
-          : currentChunks;
-        this.alteringTables.add(key);
-        try {
-          await this.waitForReaders(key);
-          await writeJsonAtomic(join(this.tablePath(safeDatabase, safeTable), 'metadata.json'), updated);
-          if (changesStoredData) this.memoryRows.set(key, updatedChunks);
-        } finally {
-          this.alteringTables.delete(key);
-          const waiters = this.alterWaiters.get(key) ?? [];
-          this.alterWaiters.delete(key);
-          for (const resolve of waiters) resolve();
-        }
+      this.assertTableAvailable(database, table);
+      const metadata = await this.describeTable(database, table);
+      const alteration = alter(metadata);
+      if (alteration === undefined) return;
+      const next = await this.alteredMetadata(metadata, alteration);
+      this.assertColumnsAreFree(key, metadata, alteration.origins);
+      if (this.isInMemory(metadata)) {
+        const chunks = (this.memoryRows.get(key) ?? []).map((chunk) => ({ id: chunk.id, rows: chunk.rows.map((row) => alteredMemoryRow(next, alteration, row)) }));
+        await this.whileUnread(key, async () => {
+          await writeJsonAtomic(join(this.tablePath(database, table), 'metadata.json'), next);
+          this.memoryRows.set(key, chunks);
+        });
         return;
       }
-      const activeParts = await this.listActiveParts(safeDatabase, safeTable);
-      const stagedParts: PartMetadata[] = [];
-      let committed = false;
-
-      try {
-        if (changesStoredData && activeParts.length > 0) {
-          const rowsByPart = new Map<string, {
-            readonly partitionId: string;
-            readonly rows: Record<string, ColumnValue>[];
-          }>();
-          for await (const block of this.scanBlocks(safeDatabase, safeTable)) {
-            let partRows = rowsByPart.get(block.part);
-            if (partRows === undefined) {
-              partRows = { partitionId: block.partitionId, rows: [] };
-              rowsByPart.set(block.part, partRows);
-            }
-            for (let rowIndex = 0; rowIndex < block.rowCount; rowIndex += 1) {
-              const row: Record<string, ColumnValue> = {};
-              for (const [name, values] of block.columns) {
-                const value = values[rowIndex];
-                if (value === undefined) {
-                  throw new Error('Part ' + block.part + ' is missing ' + name + ' row ' + rowIndex);
-                }
-                row[name] = value;
-              }
-              partRows.rows.push(normalizeRow(validatedColumns, transformRow(row), partRows.rows.length));
-            }
-          }
-
-          let rewriteVersion: number | undefined;
-          for (const partName of activeParts) {
-            const partRows = rowsByPart.get(partName);
-            const partPath = join(this.tablePath(safeDatabase, safeTable), partName);
-            const partMetadata = validatePartMetadata(
-              JSON.parse(await readFile(join(partPath, 'part.json'), 'utf8')) as unknown,
-              partName,
-              metadata.columns,
-            );
-            if (partRows === undefined || partRows.rows.length === 0) {
-              const activeManifest = await this.readActivePartsManifest(safeDatabase, safeTable);
-              if (partMetadata.rows > 0 && activeManifest?.deleteMasks?.[partName] === undefined) {
-                throw new Error('Active part ' + partName + ' could not be read for column modification');
-              }
-              continue;
-            }
-            partRows.rows.sort((left, right) => compareRows(left, right, tableSortingKey(metadata)));
-            assignJsonPathLayouts(changedTypeColumns, partRows.rows, false, true);
-            const identity = await this.allocateRewrittenPartIdentity(safeDatabase, safeTable, partMetadata, rewriteVersion);
-            rewriteVersion ??= identity.dataVersion;
-            stagedParts.push(await this.writePart(updated, partRows.rows, partRows.partitionId, identity, false,
-              partMetadata.appliedMutationCutoff));
-          }
-        }
-
-        this.alteringTables.add(key);
-        try {
-          await this.waitForReaders(key);
-          const metadataPath = join(this.tablePath(safeDatabase, safeTable), 'metadata.json');
-          await writeJsonAtomic(metadataPath, updated);
-          if (changesStoredData) {
-            try {
-              await this.writeActiveParts(
-                safeDatabase,
-                safeTable,
-                stagedParts.map((part) => part.name),
-              );
-            } catch (error) {
-              await writeJsonAtomic(metadataPath, metadata);
-              throw error;
-            }
-          }
-          committed = true;
-          if (changesStoredData) {
-            await this.removeParts(key, activeParts);
-          }
-        } finally {
-          this.alteringTables.delete(key);
-          const waiters = this.alterWaiters.get(key) ?? [];
-          this.alterWaiters.delete(key);
-          for (const resolve of waiters) resolve();
-        }
-      } catch (error) {
-        if (!committed) await this.removeParts(key, stagedParts.map((part) => part.name));
-        throw error;
+      const activeParts = await this.listActiveParts(database, table);
+      const converted = convertedColumns(metadata, next, alteration.origins);
+      const compute = new Set([...expressionColumns(next)].filter((name) => converted.has(name) || this.readsColumn(next, name, converted)));
+      const store = alteration.added ?? new Set();
+      if (converted.size > 0 || store.size > 0 && activeParts.length > 0 || await this.losesCodec(metadata, next, alteration.origins, activeParts)) {
+        await this.rewriteParts(metadata, next, activeParts, { ...alteration, compute, omit: new Set(), store });
+      } else {
+        await this.removeIndexFiles(database, table, metadata.skipIndexes.map((index) => index.name).filter((name) => !alteration.keptIndexes.has(name)));
+        await writeJsonAtomic(join(this.tablePath(database, table), 'metadata.json'), next);
       }
+      await this.trimDeduplicationKeys(metadata, next);
+      const oldTimeout = metadata.mergeWithTtlTimeout ?? DEFAULT_TTL_MERGE_TIMEOUT;
+      const newTimeout = next.mergeWithTtlTimeout ?? DEFAULT_TTL_MERGE_TIMEOUT;
+      if (rowTtlText(metadata) !== rowTtlText(next) || JSON.stringify(metadata.columns) !== JSON.stringify(next.columns)) this.forgetTtlState(key);
+      else if (oldTimeout !== newTimeout) {
+        const allowed = this.ttlNextAllowed.get(key);
+        for (const [partition, time] of allowed ?? []) {
+          allowed!.set(partition, Math.min(Number.MAX_SAFE_INTEGER, time - oldTimeout * 1000 + newTimeout * 1000));
+        }
+      }
+      this.ttlCache(next);
+      this.scheduleTtlCheck(database, table, 0);
     });
   }
 
-  async dropPartition(
-    database: string,
-    table: string,
-    partition: PartitionValue,
-    byId = false,
+  /**
+   * Writes parts again without some columns, so that reading gives their default values, or with the values of their default expressions.
+   * Without columns the new parts only lose their deleted rows.
+   */
+  async rewriteColumns(
+    database: string, table: string, columns: readonly string[], action: 'clear' | 'materialize', partition?: PartitionValue, byId = false,
   ): Promise<void> {
     this.assertOpen();
-    const safeDatabase = validateIdentifier(database);
-    const safeTable = validateIdentifier(table);
-    const key = tableKey(safeDatabase, safeTable);
-    this.assertTableAvailable(safeDatabase, safeTable);
+    const key = tableKey(database, table);
+    this.assertTableAvailable(database, table);
     await this.withTableLock(key, async () => {
-      this.assertTableAvailable(safeDatabase, safeTable);
-      const metadata = await this.describeTable(safeDatabase, safeTable);
-      assertReplicatedMutationSupported(metadata, 'ALTER TABLE DROP PARTITION');
-      if (byId && typeof partition !== 'string') throw new Error('PARTITION ID must be a string');
-      const partitionId = byId ? undefined : partitionIdForDropValue(metadata, partition);
-      const activeParts = await this.listActiveParts(safeDatabase, safeTable);
-      const droppedParts: string[] = [];
-      const remainingParts: string[] = [];
-      const tablePath = this.tablePath(safeDatabase, safeTable);
-      for (const partName of activeParts) {
-        const part = validatePartMetadata(
-          JSON.parse(await readFile(join(tablePath, partName, 'part.json'), 'utf8')) as unknown,
-          partName,
-          metadata.columns,
-        );
-        if (byId ? part.partitionName === partition : part.partitionId === partitionId) droppedParts.push(partName);
-        else remainingParts.push(partName);
+      this.assertTableAvailable(database, table);
+      const metadata = await this.describeTable(database, table);
+      assertReplicatedMutationSupported(metadata, `ALTER TABLE ${action.toUpperCase()} COLUMN`);
+      const changed = metadata.columns.filter((column) => columns.includes(column.name) && isStored(column));
+      if (changed.length === 0 && columns.length > 0) return;
+      const names = new Set(changed.map((column) => column.name));
+      if (this.isInMemory(metadata)) {
+        const rows = (this.memoryRows.get(key) ?? []).map((chunk) => ({ id: chunk.id, rows: chunk.rows.map((row) => {
+          if (action === 'clear') return { ...row, ...emptyRow(changed, defaultValueForType) };
+          const result = { ...row };
+          this.defaultColumnResolver?.resolve(metadata.columns, result, [...names]);
+          return result;
+        }) }));
+        await this.whileUnread(key, () => Promise.resolve(void this.memoryRows.set(key, rows)));
+        return;
       }
-      if (droppedParts.length === 0) return;
-      await this.writeActiveParts(safeDatabase, safeTable, remainingParts);
+      const parts = partition === undefined ? await this.listActiveParts(database, table) : await this.partsOfPartition(metadata, partition, byId);
+      const sized = action === 'clear' ? sizedByNested(metadata.columns, names) : new Set<string>();
+      const computed = action === 'clear' ? [...sized] :
+        changed.filter((column) => column.defaultKind === 'MATERIALIZED').map((column) => column.name);
+      await this.rewriteParts(metadata, metadata, parts, {
+        origins: new Map(metadata.columns.map((column) => [column.name, column.name])), convert: (_column, value) => value,
+        compute: new Set([...expressionColumns(metadata)].filter((name) => this.readsColumn(metadata, name, names)).concat(computed)),
+        omit: new Set(action === 'clear' ? [...names].filter((name) => !sized.has(name)) : []), store: action === 'clear' ? sized : names,
+      });
     });
+  }
+
+  /** Whether parts of the first format, whose files do not say how they are compressed, have a column that gets another codec. */
+  private async losesCodec(
+    metadata: TableMetadata, next: TableMetadata, origins: ReadonlyMap<string, string>, parts: readonly string[],
+  ): Promise<boolean> {
+    const methods = new Map(metadata.columns.map((column) => [column.name, column.codec?.method]));
+    if (next.columns.every((column) => {
+      const method = methods.get(origins.get(column.name) ?? '');
+      return method === undefined || method === column.codec?.method;
+    })) return false;
+    for (const name of parts) if ((await this.readPartMetadata(metadata, name)).formatVersion === 1) return true;
+    return false;
+  }
+
+  private isInMemory(metadata: TableMetadata): boolean {
+    return isMemoryEngine(metadata.engine) || metadata.engine === 'Join' && metadata.joinTable?.persistent === false ||
+      metadata.engine === 'Set' && metadata.setPersistent === false;
+  }
+
+  private async alteredMetadata(metadata: TableMetadata, alteration: TableAlteration): Promise<TableMetadata> {
+    const { database, name, engine } = metadata;
+    const codec: CompressionCodec = isMemoryEngine(engine) || engine === 'Dictionary' ? { method: 'NONE' } : { method: 'ZSTD', level: 3 };
+    const columns = withStorageNames(metadata, alteration, () => '@' + randomUUID())
+      .map((column) => column.codec === undefined && engine !== 'GenerateRandom' ? { ...column, codec } : column);
+    const { ttlUnmaterializedParts: _parts, ...next } = alteration.metadata;
+    const parts = !hasRowTtl(next) ? undefined :
+      alteration.changesTtl !== true ? metadata.ttlUnmaterializedParts : await this.listActiveParts(database, name);
+    return validateTableMetadata({ ...next, database, name, engine, columns, ...(parts === undefined ? {} : { ttlUnmaterializedParts: parts }) });
+  }
+
+  private assertColumnsAreFree(key: string, metadata: TableMetadata, origins: ReadonlyMap<string, string>): void {
+    for (const { name } of metadata.columns) {
+      if (origins.get(name) === name) continue;
+      const pending = this.tableMutations.get(key)?.find((mutation) =>
+        mutation.finishedAt === undefined && mutation.rowMutation?.columns.includes(name));
+      if (pending !== undefined) {
+        throw new Error(`Cannot ${[...origins.values()].includes(name) ? 'rename' : 'drop'} column ${name} because it is affected by mutation ` +
+          `${pending.id} which is not finished yet. Wait for the mutation or kill it with KILL MUTATION WHERE mutation_id = '${pending.id}'`);
+      }
+    }
+  }
+
+  /** Whether the expression of a hidden column reads one of the columns. */
+  private readsColumn(metadata: TableMetadata, name: string, columns: ReadonlySet<string>): boolean {
+    return (this.defaultColumnResolver?.columnsToRead(metadata.columns, [name]) ?? []).some((read) => columns.has(read)) ||
+      this.expressionReads(metadata, name).some((read) => columns.has(read));
+  }
+
+  private expressionReads(metadata: TableMetadata, name: string): readonly string[] {
+    const expression = metadata.columns.find((column) => column.name === name)?.defaultExpression;
+    return expression === undefined ? [] : this.defaultColumnResolver?.expressionColumns(expression, metadata.columns) ?? [];
+  }
+
+  private async partsOfPartition(metadata: TableMetadata, partition: PartitionValue, byId: boolean): Promise<string[]> {
+    const { database, name } = metadata;
+    const partitionId = byId ? undefined : partitionIdForDropValue(metadata, partition);
+    const parts: string[] = [];
+    for (const partName of await this.listActiveParts(database, name)) {
+      const part = await this.readPartMetadata(metadata, partName);
+      if (byId ? part.partitionName === partition : part.partitionId === partitionId) parts.push(partName);
+    }
+    return parts;
+  }
+
+  private async readPartMetadata(metadata: TableMetadata, partName: string): Promise<PartMetadata> {
+    const path = join(this.tablePath(metadata.database, metadata.name), partName, 'part.json');
+    return this.partMetadataAt(path, partName);
+  }
+
+  private async partMetadataAt(path: string, partName: string): Promise<PartMetadata> {
+    const data = await this.files.read(path);
+    let part = this.partMetadata.get(data);
+    if (part?.name !== partName) {
+      part = deepFreeze(validatePartMetadata(JSON.parse(data.toString('utf8')) as unknown, partName));
+      this.partMetadata.set(data, part);
+    }
+    return part;
+  }
+
+  private async removeIndexFiles(database: string, table: string, indexes: readonly string[]): Promise<void> {
+    if (indexes.length === 0) return;
+    const tablePath = this.tablePath(database, table);
+    for (const path of [tablePath, join(tablePath, DETACHED_PARTS_DIRECTORY)]) {
+      if (!await isDirectory(path)) continue;
+      for (const entry of await readdir(path, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !isValidPartName(entry.name)) continue;
+        for (const index of indexes) await rm(minMaxIndexPath(join(path, entry.name), index), { force: true });
+      }
+    }
+  }
+
+  private async trimDeduplicationKeys(metadata: TableMetadata, next: TableMetadata): Promise<void> {
+    const window = next.nonReplicatedDeduplicationWindow;
+    if (window === metadata.nonReplicatedDeduplicationWindow) return;
+    const manifest = await this.readActivePartsManifest(metadata.database, metadata.name);
+    if (manifest?.deduplicationKeys === undefined) return;
+    const { deduplicationKeys, ...other } = manifest;
+    const retained = window === 0 ? [] : deduplicationKeys.slice(-window);
+    await writeJsonAtomic(join(this.tablePath(metadata.database, metadata.name), 'active_parts.json'), {
+      ...other, ...(retained.length === 0 ? {} : { deduplicationKeys: retained }),
+    });
+  }
+
+  /** Runs a change that must not happen while queries read the table. */
+  private async whileUnread(key: string, change: () => Promise<void>): Promise<void> {
+    this.alteringTables.add(key);
+    try {
+      await this.waitForReaders(key);
+      await change();
+    } finally {
+      this.alteringTables.delete(key);
+      const waiters = this.alterWaiters.get(key) ?? [];
+      this.alterWaiters.delete(key);
+      for (const resolve of waiters) resolve();
+    }
+  }
+
+  /** Writes parts again and puts them in place together with the new definition. */
+  private async rewriteParts(metadata: TableMetadata, next: TableMetadata, names: readonly string[], rewrite: PartRewrite): Promise<void> {
+    const { database, name: table } = metadata;
+    const key = tableKey(database, table);
+    const staged = new Map<string, PartMetadata | undefined>();
+    let committed = false;
+    try {
+      let rewriteVersion: number | undefined;
+      for (const name of names) {
+        const part = await this.readPartMetadata(metadata, name);
+        const plan = planRewrite(metadata, next, part, rewrite);
+        const rows = await this.rewrittenRows(metadata, next, part, plan, rewrite);
+        // Deleted rows are not copied, and a part cannot be empty.
+        if (rows.length === 0) {
+          staged.set(name, undefined);
+          continue;
+        }
+        const identity = await this.allocateRewrittenPartIdentity(database, table, part, rewriteVersion);
+        rewriteVersion ??= identity.dataVersion;
+        staged.set(name, await this.writePart(next, rows, part.partitionId, identity, part.appliedMutationCutoff, plan.omitted));
+      }
+      await this.whileUnread(key, async () => {
+        const parts = (await this.listActiveParts(database, table)).flatMap((name) => staged.has(name) ? staged.get(name)?.name ?? [] : [name]);
+        const unmaterialized = next.ttlUnmaterializedParts?.flatMap((name) => staged.has(name) ? staged.get(name)?.name ?? [] : [name]);
+        const path = this.tablePath(database, table);
+        const journal: AlterationJournal = { metadata: { ...next, ...(unmaterialized === undefined ? {} : { ttlUnmaterializedParts: unmaterialized }) }, parts };
+        await writeJsonAtomic(join(path, ALTERATION_JOURNAL), journal);
+        committed = true;
+        await this.finishAlteration(database, table);
+        await this.removeParts(key, [...staged.keys()]);
+      });
+    } finally {
+      if (!committed) await this.removeParts(key, [...staged.values()].flatMap((part) => part === undefined ? [] : [part.name]));
+    }
+  }
+
+  private async rewrittenRows(
+    metadata: TableMetadata, next: TableMetadata, part: PartMetadata, plan: RewritePlan, rewrite: PartRewrite, stored?: StoredPart,
+  ): Promise<Record<string, ColumnValue>[]> {
+    const definitions = new Map(next.columns.map((column) => [column.name, column]));
+    const types = new Map(metadata.columns.map((column) => [column.name, column.type]));
+    const missing = next.columns.map((column) => column.name).filter((name) => !plan.read.has(name));
+    // Without a column to read, the scan still says how many rows the part has.
+    const wanted = plan.read.size > 0 ? [...new Set(plan.read.values())] :
+      metadata.columns.filter((column) => part.columns.includes(storageNameOf(column))).slice(0, 1).map((column) => column.name);
+    const rows: Record<string, ColumnValue>[] = [];
+    for await (const block of this.scanBlocks(metadata.database, metadata.name, wanted, undefined, undefined, undefined, undefined, undefined, false,
+      undefined, new Set([part.name]), stored)) {
+      for (let rowIndex = 0; rowIndex < block.rowCount; rowIndex += 1) {
+        const row = emptyRow(next.columns, defaultValueForType);
+        const pending: ColumnDefinition[] = [];
+        for (const [name, source] of plan.read) {
+          const value = block.columns.get(source)?.[rowIndex];
+          if (value === undefined) throw new Error(`Part ${part.name} is missing ${source} row ${rowIndex}`);
+          row[name] = value;
+          const column = definitions.get(name)!;
+          if (types.get(source) !== column.type) pending.push(column);
+        }
+        const converted = pending.map((column) => [column, rewrite.convert(column, row[column.name]!, row)] as const);
+        for (const [column, value] of converted) row[column.name] = value;
+        this.defaultColumnResolver?.resolve(next.columns, row, missing);
+        rows.push(row);
+      }
+    }
+    sortRows(rows, tableSortingKey(next));
+    assignJsonPathLayouts(next.columns.filter((column) => plan.read.has(column.name) && types.get(plan.read.get(column.name)!) !== column.type), rows, false, true);
+    return rows;
+  }
+
+  /** Puts a new definition and its parts in place. After a crash this happens when the server starts. */
+  private async finishAlteration(database: string, table: string): Promise<void> {
+    const path = this.tablePath(database, table);
+    let journal: AlterationJournal;
+    try {
+      journal = JSON.parse(await readFile(join(path, ALTERATION_JOURNAL), 'utf8')) as AlterationJournal;
+    } catch (error) {
+      if (isNodeError(error) && error.code === 'ENOENT') return;
+      throw error;
+    }
+    await writeJsonAtomic(join(path, 'metadata.json'), validateTableMetadata(journal.metadata));
+    await this.writeActiveParts(database, table, journal.parts);
+    await rm(join(path, ALTERATION_JOURNAL));
   }
 
   async truncateTable(
@@ -1966,7 +2004,7 @@ export class MergeTreeStore {
       ? this.replicatedTableHooks
       : undefined;
     if (initialMetadata.engine === 'ReplicatedMergeTree' && replicatedHooks === undefined) {
-      throw new Error('ReplicatedMergeTree requires a configured Keeper runtime');
+      throw withoutKeeper();
     }
     if (replicatedHooks !== undefined) await replicatedHooks.acquireMutation(initialMetadata);
     let changed = false;
@@ -1977,7 +2015,7 @@ export class MergeTreeStore {
         if (JSON.stringify(metadata) !== JSON.stringify(initialMetadata)) {
           throw new Error(`Table ${safeDatabase}.${safeTable} changed during TRUNCATE; retry the statement`);
         }
-        if (metadata.engine === 'Memory' || (metadata.engine === 'Join' && metadata.joinTable?.persistent === false) ||
+        if (isMemoryEngine(metadata.engine) || (metadata.engine === 'Join' && metadata.joinTable?.persistent === false) ||
             (metadata.engine === 'Set' && metadata.setPersistent === false)) {
           this.memoryRows.set(key, []);
           if (metadata.engine === 'Join') this.invalidateJoinTable(key);
@@ -2008,7 +2046,247 @@ export class MergeTreeStore {
     }
   }
 
-  async dropTable(database: string, table: string): Promise<void> {
+  /** Drops a table. With `undropSeconds` its files stay for UNDROP TABLE for that time. */
+  async dropTable(database: string, table: string, undropSeconds = 0): Promise<void> {
+    if (undropSeconds <= 0) return this.removeTable(database, table, (path) => rm(path, { recursive: true }));
+    const metadata = await this.describeTable(database, table);
+    const id = randomUUID();
+    await this.removeTable(database, table, () => this.droppedTables.add(id, {
+      database, name: table, engine: metadata.engine, archivedAt: Date.now(),
+      ...(metadata.description?.uuid === undefined ? {} : { uuid: metadata.description.uuid }),
+    }, { table: this.relativePath(this.tablePath(database, table)) }));
+    this.forgetDroppedTableLater(id, undropSeconds * 1000);
+  }
+
+  private forgetDroppedTableLater(id: string, milliseconds: number): void {
+    setTimeout(() => {
+      void this.droppedTables.remove(id).catch(this.onBackgroundError);
+    }, Math.max(0, milliseconds)).unref();
+  }
+
+  /** The tables that UNDROP TABLE can restore. */
+  async listDroppedTables(): Promise<readonly (ArchivedObject & { readonly id: string; readonly path: string })[]> {
+    return this.droppedTables.list();
+  }
+
+  /** Restores the table that was dropped last under a name, or the one with a UUID. Returns false if there is none. */
+  async undropTable(database: string, table: string, uuid?: string): Promise<boolean> {
+    this.assertOpen();
+    const key = tableKey(database, table);
+    return this.withTableLock(key, async () => {
+      this.assertTableAvailable(database, table);
+      const candidates = (await this.droppedTables.list()).filter((candidate) => candidate.database === database &&
+        candidate.name === table && (uuid === undefined || candidate.uuid === uuid));
+      const last = candidates.sort((left, right) => left.archivedAt - right.archivedAt).at(-1);
+      if (last === undefined) return false;
+      await this.assertNameIsFree(database, table);
+      await this.droppedTables.restore(last.id);
+      await this.startTable(database, table);
+      return true;
+    });
+  }
+
+  private async assertNameIsFree(database: string, name: string): Promise<void> {
+    if (!(await isDirectory(this.databasePath(database)))) throw new Error(`Database ${database} does not exist`);
+    if (await isDirectory(this.tablePath(database, name)) || await this.getView(database, name) !== undefined ||
+        await this.getMaterializedView(database, name) !== undefined) {
+      throw new Error(`Table or view ${database}.${name} already exists`);
+    }
+  }
+
+  private detachedTables(database: string): TableArchive {
+    return new TableArchive(this.root, join(this.databasePath(database), '.detached'), writeJsonAtomic);
+  }
+
+  /** Moves a table or view aside until ATTACH TABLE or, unless it is permanently detached, until the next start. */
+  async detachTable(database: string, name: string, permanently: boolean): Promise<void> {
+    this.assertOpen();
+    const view = await this.getView(database, name);
+    const materializedView = await this.getMaterializedView(database, name);
+    const metadata = view === undefined && (materializedView === undefined || materializedView.ownsTarget)
+      ? await this.describeTable(database, name) : undefined;
+    const uuid = (view ?? materializedView)?.uuid ?? metadata?.description?.uuid;
+    const files = await this.objectFiles(database, name) ?? {};
+    const detach = () => this.detachedTables(database).add(escapeFileName(name), {
+      database, name, archivedAt: Date.now(), engine: view !== undefined ? 'View' : materializedView !== undefined ? 'MaterializedView' : metadata!.engine,
+      ...(uuid === undefined ? {} : { uuid }), ...(permanently ? { permanently: true as const } : {}),
+    }, files);
+    if (metadata === undefined) await this.withTableLock(tableKey(database, name), detach);
+    else await this.removeTable(database, name, detach);
+  }
+
+  async attachTable(database: string, name: string): Promise<void> {
+    this.assertOpen();
+    await this.withTableLock(tableKey(database, name), async () => {
+      this.assertTableAvailable(database, name);
+      await this.assertNameIsFree(database, name);
+      await this.detachedTables(database).restore(escapeFileName(name));
+      await this.startTable(database, name);
+    });
+  }
+
+  async dropDetachedTable(database: string, name: string): Promise<void> {
+    await this.detachedTables(database).remove(escapeFileName(name));
+  }
+
+  async listDetachedTables(database: string): Promise<readonly (ArchivedObject & { readonly path: string })[]> {
+    return this.detachedTables(database).list();
+  }
+
+  /** The definitions of the detached tables of a database, with the files that hold them. */
+  async describeDetachedTables(database: string): Promise<readonly { readonly metadata: TableMetadata; readonly file: string }[]> {
+    const tables = [];
+    for (const { path } of await this.listDetachedTables(database)) {
+      const file = join(path, 'table', 'metadata.json');
+      const data = await readFile(file, 'utf8').catch(() => undefined);
+      if (data !== undefined) tables.push({ metadata: validateTableMetadata(JSON.parse(data) as unknown), file });
+    }
+    return tables;
+  }
+
+  /** The parts that DETACH PARTITION has moved to the directory `detached` of a table. */
+  async listDetachedParts(database: string, table: string): Promise<readonly DetachedPart[]> {
+    this.assertOpen();
+    const directory = join(this.tablePath(database, table), DETACHED_PARTS_DIRECTORY);
+    if (!(await isDirectory(directory))) return [];
+    const parts: DetachedPart[] = [];
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const identity = entry.isDirectory() ? parsePartNameIdentity(entry.name) : undefined;
+      if (identity === undefined) continue;
+      const path = join(directory, entry.name);
+      const [files, stats] = await Promise.all([directoryFileStatistics(path), stat(path)]);
+      parts.push({ name: entry.name, partitionId: identity.partitionName, path, bytesOnDisk: files.bytes,
+        modificationTime: Math.floor(stats.mtimeMs / 1000), minBlockNumber: identity.minBlockNumber,
+        maxBlockNumber: identity.maxBlockNumber, level: identity.level });
+    }
+    return parts.sort((left, right) => left.name < right.name ? -1 : 1);
+  }
+
+  private createPartitions(): TablePartitions {
+    return new TablePartitions({
+      root: this.root,
+      tablePath: ({ database, name }) => this.tablePath(database, name),
+      describe: ({ database, name }) => this.describeTable(database, name),
+      lock: (tables, operation) => {
+        this.assertOpen();
+        return this.withTableLocks([...new Set(tables.map(({ database, name }) => tableKey(database, name)))].sort(), async () => {
+          for (const { database, name } of tables) {
+            this.assertTableAvailable(database, name);
+            assertReplicatedMutationSupported(await this.describeTable(database, name), 'ALTER TABLE ... PARTITION');
+          }
+          return operation();
+        });
+      },
+      activeParts: async (metadata) => {
+        const { database, name } = metadata;
+        const masks = (await this.readActivePartsManifest(database, name))?.deleteMasks ?? {};
+        return Promise.all((await this.listActiveParts(database, name)).map(async (part) => {
+          const deleteMask = masks[part];
+          return { metadata: await this.readPartMetadata(metadata, part), ...(deleteMask === undefined ? {} : { deleteMask }) };
+        }));
+      },
+      partitionId: partitionIdForDropValue,
+      partitionNameOf: (part) => parsePartNameIdentity(part)?.partitionName,
+      blockNumbers: async ({ database, name }, count) => (await this.reservePartSequence(database, name, count, 0)).blockNumbers,
+      exchangeParts: async ({ database, name }, removed, added) => {
+        const parts = (await this.listActiveParts(database, name)).filter((part) => !removed.has(part));
+        const masks = Object.fromEntries(added.flatMap((part) => part.deleteMask === undefined ? [] : [[part.name, part.deleteMask]]));
+        await this.writeActiveParts(database, name, [...parts, ...added.map((part) => part.name)], undefined, masks);
+        this.forgetTtlState(tableKey(database, name));
+        this.scheduleTtlCheck(database, name, 0);
+        if (parts.length + added.length >= this.mergeAfterParts) this.scheduleMerge(database, name);
+      },
+      copyPart: (source, part, target, block) => this.copyPart(source, part, target, block),
+      convertPart: (part, target, block, convert) => this.convertPart(part, target, block, convert),
+      removeParts: ({ database, name }, parts) => this.removeParts(tableKey(database, name), parts),
+      writeJson: writeJsonAtomic,
+    });
+  }
+
+  /** The columns that a part does not store and that an UPDATE of other columns does not add to it: reading computes their values. */
+  private columnsLeftOut(metadata: TableMetadata, part: PartMetadata, assigned: ReadonlySet<string>): ReadonlySet<string> {
+    const names = [...assigned];
+    const written = new Set([...names, ...dependentColumns(metadata.columns, names, this.defaultColumnResolver)]);
+    return new Set(metadata.columns.filter((column) => isStored(column) && !part.columns.includes(storageNameOf(column)) && !written.has(column.name))
+      .map((column) => column.name));
+  }
+
+  private async copyPart(source: TableMetadata, part: PartMetadata, target: TableMetadata, block: number): Promise<string | undefined> {
+    const hidden = expressionColumns(target);
+    const names = target.columns.filter((column) => isStored(column) && !hidden.has(column.name)).map((column) => column.name);
+    const stored = new Set(source.columns.filter((column) => part.columns.includes(storageNameOf(column))).map((column) => column.name));
+    const omitted = new Set(names.filter((name) => !stored.has(name)));
+    for (const name of hidden) if (this.readsColumn(target, name, omitted)) omitted.add(name);
+    const rows: Record<string, ColumnValue>[] = [];
+    for await (const { columns, rowCount } of this.scanBlocks(source.database, source.name, names, undefined, undefined, undefined, undefined, undefined,
+      false, undefined, new Set([part.name]))) {
+      for (let index = 0; index < rowCount; index += 1) {
+        const row = emptyRow(target.columns, defaultValueForType);
+        for (const name of names) row[name] = columns.get(name)![index]!;
+        this.defaultColumnResolver?.resolve(target.columns, row, [...hidden]);
+        rows.push(row);
+      }
+    }
+    if (rows.length === 0) return undefined;
+    const identity = { minBlockNumber: block, maxBlockNumber: block, level: part.level ?? 0, dataVersion: 0,
+      groupedTtl: rowTtlText(source) === rowTtlText(target) ? part.groupedTtl : undefined };
+    return (await this.writePart(target, rows, partitionIdForRow(target, rows[0]!), identity, undefined, omitted)).name;
+  }
+
+  private async convertPart(stored: StoredPart, target: TableMetadata, block: number, convert: ConvertValue): Promise<string | undefined> {
+    const { metadata, name, path } = stored;
+    const part = await this.partMetadataAt(join(path, 'part.json'), name);
+    const types = new Map(metadata.columns.map((column) => [column.name, column.type]));
+    const origins = new Map(target.columns.map((column) => [column.name, column.name]));
+    const converted = convertedColumns(metadata, target, origins);
+    const compute = new Set([...expressionColumns(target)].filter((column) => converted.has(column) || this.readsColumn(target, column, converted)));
+    const rewrite: PartRewrite = {
+      origins, compute, omit: new Set(), store: new Set(),
+      convert: (column, value, row) => convert(column, types.get(column.name)!, value, row),
+    };
+    const plan = planRewrite(metadata, target, part, rewrite);
+    const rows = await this.rewrittenRows(metadata, target, part, plan, rewrite, stored);
+    if (rows.length === 0) return undefined;
+    const identity = { minBlockNumber: block, maxBlockNumber: block, level: part.level ?? 0, dataVersion: 0,
+      groupedTtl: rowTtlText(metadata) === rowTtlText(target) ? part.groupedTtl : undefined };
+    return (await this.writePart(target, rows, partitionIdForRow(target, rows[0]!), identity, undefined, plan.omitted)).name;
+  }
+
+  /** Starts the background work of a table that has come back. */
+  private async startTable(database: string, table: string): Promise<void> {
+    if (!await isFile(join(this.tablePath(database, table), 'metadata.json'))) return;
+    const metadata = await this.describeTable(database, table);
+    if (metadata.database !== database || metadata.name !== table) throw new Error(`Table metadata does not match ${database}.${table}`);
+    if (isMemoryEngine(metadata.engine) || metadata.joinTable?.persistent === false || metadata.setPersistent === false) {
+      this.memoryRows.set(tableKey(database, table), []);
+    }
+    await this.loadTableMutations(database, table);
+    this.scheduleTableMutationForKey(tableKey(database, table));
+    this.scheduleTtlCheck(database, table, 0);
+    if (await isDirectory(join(this.tablePath(database, table), INACTIVE_PARTS_DIRECTORY))) {
+      this.scheduleInactivePartCleanup(database, table, 0);
+    }
+  }
+
+  private async recoverArchives(): Promise<void> {
+    await this.detachedDatabases.recover();
+    for (const database of await this.detachedDatabases.list()) await this.detachedDatabases.restore(database.id);
+    await this.tableMoves.recover();
+    await this.droppedTables.recover();
+    for (const table of await this.droppedTables.list()) {
+      this.forgetDroppedTableLater(table.id, table.archivedAt + DROPPED_TABLE_LIFETIME_MS - Date.now());
+    }
+    for (const database of await readdir(this.root, { withFileTypes: true })) {
+      if (!database.isDirectory() || database.name.startsWith('.')) continue;
+      const archive = this.detachedTables(unescapeFileName(database.name));
+      await archive.recover();
+      for (const table of await archive.list()) {
+        if (table.permanently !== true) await archive.restore(table.id);
+      }
+    }
+  }
+
+  private async removeTable(database: string, table: string, remove: (path: string) => Promise<void>): Promise<void> {
     this.assertOpen();
     const safeDatabase = validateIdentifier(database);
     const safeTable = validateIdentifier(table);
@@ -2023,7 +2301,7 @@ export class MergeTreeStore {
           throw new Error(`Table ${database}.${table} does not exist`);
         }
         await this.waitForReaders(key);
-        await rm(tablePath, { recursive: true });
+        await remove(tablePath);
         const cleanupTimer = this.inactivePartCleanupTimers.get(key);
         if (cleanupTimer !== undefined) clearTimeout(cleanupTimer);
         this.inactivePartCleanupTimers.delete(key);
@@ -2041,223 +2319,188 @@ export class MergeTreeStore {
     }
   }
 
-  async renameTableLike(
-    fromDatabase: string,
-    fromName: string,
-    toDatabase: string,
-    toName: string,
-  ): Promise<void> {
-    this.assertOpen();
-    const safeFromDatabase = validateIdentifier(fromDatabase);
-    const safeFromName = validateIdentifier(fromName);
-    const safeToDatabase = validateIdentifier(toDatabase);
-    const safeToName = validateIdentifier(toName);
-    if (safeFromDatabase === safeToDatabase && safeFromName === safeToName) {
+  async renameTableLike(fromDatabase: string, fromName: string, toDatabase: string, toName: string): Promise<void> {
+    if (fromDatabase === toDatabase && fromName === toName) {
       throw new Error('The source and destination of RENAME TABLE must be different');
     }
-    const fromKey = tableKey(safeFromDatabase, safeFromName);
-    const toKey = tableKey(safeToDatabase, safeToName);
-    const lockKeys = [...new Set([fromKey, toKey])].sort();
-    const withLocks = async <T>(index: number, operation: () => Promise<T>): Promise<T> => {
-      const key = lockKeys[index];
-      if (key === undefined) return operation();
-      return this.withTableLock(key, () => withLocks(index + 1, operation));
-    };
+    await this.moveTables([{ from: { database: fromDatabase, name: fromName }, to: { database: toDatabase, name: toName } }]);
+  }
 
-    await withLocks(0, async () => {
-      this.assertTableAvailable(safeFromDatabase, safeFromName);
-      this.assertTableAvailable(safeToDatabase, safeToName);
-      const guardedKeys = [fromKey, toKey];
-      for (const key of guardedKeys) {
-        this.droppingTables.add(key);
-        this.alteringTables.add(key);
+  /** Creates a table without rows that has the definition of another one of the same database. */
+  async createEmptyCopy(database: string, name: string, copy: string): Promise<void> {
+    this.assertOpen();
+    await this.assertNameIsFree(database, copy);
+    const { ttlUnmaterializedParts: _parts, ...metadata } = await this.describeTable(database, name);
+    const path = this.tablePath(database, copy);
+    await mkdir(path);
+    try {
+      await writeJsonAtomic(join(path, 'metadata.json'), { ...metadata, name: copy, description: { ...metadata.description, uuid: randomUUID() } });
+      await this.writeActiveParts(database, copy, []);
+      if (this.memoryRows.has(tableKey(database, name))) this.memoryRows.set(tableKey(database, copy), []);
+    } catch (error) {
+      await rm(path, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
+  /** Replaces all rows of a table by the ones of its copy in one step. Fails if an ALTER has changed the table since it was copied. */
+  async replaceRows(database: string, name: string, copy: string): Promise<void> {
+    const definition = ({ ttlUnmaterializedParts: _parts, name: _name, description, ...metadata }: TableMetadata): string =>
+      JSON.stringify({ ...metadata, description: { ...description, uuid: '' } });
+    const [key, copyKey] = [tableKey(database, name), tableKey(database, copy)];
+    await this.withTableLocks([key, copyKey].sort(), async () => {
+      this.assertTableAvailable(database, name);
+      const [source, target] = [await this.describeTable(database, copy), await this.describeTable(database, name)];
+      if (definition(source) !== definition(target)) throw new Error(`Table ${database}.${name} was changed during the refresh`);
+      const rows = this.memoryRows.get(copyKey);
+      if (rows === undefined) await this.partitions.replaceAll(source, target);
+      else this.memoryRows.set(key, rows);
+    });
+    this.invalidateJoinTable(key);
+    this.invalidateSetTable(key);
+  }
+
+  /** Renames tables and views in one step. A name can become free and taken again, as in EXCHANGE TABLES. */
+  async moveTables(moves: readonly { readonly from: TableName; readonly to: TableName }[]): Promise<void> {
+    this.assertOpen();
+    for (const { database, name } of moves.flatMap((move) => [move.from, move.to])) {
+      validateIdentifier(database);
+      validateIdentifier(name);
+    }
+    const key = ({ database, name }: TableName) => tableKey(database, name);
+    const guardedKeys = [...new Set(moves.flatMap((move) => [key(move.from), key(move.to)]))].sort();
+    await this.withTableLocks(guardedKeys, async () => {
+      for (const { from, to } of moves) {
+        this.assertTableAvailable(from.database, from.name);
+        this.assertTableAvailable(to.database, to.name);
+      }
+      for (const guarded of guardedKeys) {
+        this.droppingTables.add(guarded);
+        this.alteringTables.add(guarded);
       }
       try {
-        const sourceTables = await this.listTables(safeFromDatabase);
-        await this.listTables(safeToDatabase);
-        const sourceView = await this.getView(safeFromDatabase, safeFromName);
-        const sourceMaterializedView = await this.getMaterializedView(safeFromDatabase, safeFromName);
-        const sourceIsTable = sourceTables.includes(safeFromName);
-        if (!sourceIsTable && sourceView === undefined && sourceMaterializedView === undefined) {
-          throw new Error(`Table or view ${safeFromDatabase}.${safeFromName} does not exist`);
+        const sources = new Set(moves.map((move) => key(move.from)));
+        const planned: TableMove[] = [];
+        for (const { from, to } of moves) {
+          await this.listTables(to.database);
+          const source = await this.objectFiles(from.database, from.name);
+          if (source === undefined) throw new Error(`Table or view ${from.database}.${from.name} does not exist`);
+          if (!sources.has(key(to))) await this.assertNameIsFree(to.database, to.name);
+          planned.push({ from, to, source, destination: {
+            ...(source.table === undefined ? {} : { table: this.relativePath(this.tablePath(to.database, to.name)) }),
+            ...(source.view === undefined ? {} : { view: this.relativePath(this.viewPath(to.database, to.name)) }),
+            ...(source.materializedView === undefined ? {} :
+              { materializedView: this.relativePath(this.materializedViewPath(to.database, to.name)) }),
+          } });
         }
-        if (sourceMaterializedView?.ownsTarget === true && !sourceIsTable) {
-          throw new Error(`Materialized view ${safeFromDatabase}.${safeFromName} is missing its target table`);
-        }
-
-        const destinationTables = await this.listTables(safeToDatabase);
-        const destinationIsOccupied = destinationTables.includes(safeToName) ||
-          await isDirectory(this.tablePath(safeToDatabase, safeToName)) ||
-          await isFile(this.viewPath(safeToDatabase, safeToName)) ||
-          await isFile(this.materializedViewPath(safeToDatabase, safeToName));
-        if (destinationIsOccupied) {
-          throw new Error(`Table or view ${safeToDatabase}.${safeToName} already exists`);
-        }
-
-        await Promise.all(guardedKeys.map((key) => this.waitForReaders(key)));
-        const oldTableMetadata = sourceIsTable
-          ? await this.describeTable(safeFromDatabase, safeFromName)
-          : undefined;
-        const oldTablePath = sourceIsTable ? this.tablePath(safeFromDatabase, safeFromName) : undefined;
-        const hasInactiveParts = oldTablePath === undefined
-          ? false
-          : await isDirectory(join(oldTablePath, INACTIVE_PARTS_DIRECTORY));
-        const tableTimer = this.inactivePartCleanupTimers.get(fromKey);
-        if (tableTimer !== undefined) {
-          clearTimeout(tableTimer);
-          this.inactivePartCleanupTimers.delete(fromKey);
-        }
-
-        if (sourceIsTable) {
-          const oldTablePath = this.tablePath(safeFromDatabase, safeFromName);
-          const newTablePath = this.tablePath(safeToDatabase, safeToName);
-          const newMetadata = { ...oldTableMetadata!, database: safeToDatabase, name: safeToName };
-          let tableMoved = false;
-          try {
-            await rename(oldTablePath, newTablePath);
-            tableMoved = true;
-            await writeJsonAtomic(join(newTablePath, 'metadata.json'), newMetadata);
-            if (sourceMaterializedView?.ownsTarget === true) {
-              await this.moveMaterializedViewMetadata(
-                safeFromDatabase,
-                safeFromName,
-                safeToDatabase,
-                safeToName,
-                sourceMaterializedView,
-                {
-                  ...sourceMaterializedView,
-                  database: safeToDatabase,
-                  name: safeToName,
-                  targetDatabase: safeToDatabase,
-                  targetTable: safeToName,
-                },
-              );
-            }
-          } catch (error) {
-            if (tableMoved) {
-              await rename(newTablePath, oldTablePath);
-              await writeJsonAtomic(join(oldTablePath, 'metadata.json'), oldTableMetadata);
-            }
-            if (hasInactiveParts) this.scheduleInactivePartCleanup(safeFromDatabase, safeFromName, 0);
-            throw error;
+        await Promise.all(guardedKeys.map((guarded) => this.waitForReaders(guarded)));
+        await this.tableMoves.run(planned);
+        await this.renameTableStates(planned.map((move) => ({ from: key(move.from), to: key(move.to) })));
+        for (const { to, destination } of planned) {
+          if (destination.table === undefined) continue;
+          this.ttlCache(await this.describeTable(to.database, to.name));
+          this.scheduleTtlCheck(to.database, to.name, 0);
+          this.scheduleTableMutationForKey(key(to));
+          if (await isDirectory(join(this.tablePath(to.database, to.name), INACTIVE_PARTS_DIRECTORY))) {
+            this.scheduleInactivePartCleanup(to.database, to.name, 0);
           }
-
-          const memoryRows = this.memoryRows.get(fromKey);
-          if (memoryRows !== undefined) {
-            this.memoryRows.delete(fromKey);
-            this.memoryRows.set(toKey, memoryRows);
-          }
-          const stoppedActions = this.stoppedActions.get(fromKey);
-          if (stoppedActions !== undefined) {
-            this.stoppedActions.delete(fromKey);
-            this.stoppedActions.set(toKey, stoppedActions);
-          }
-          this.forgetTtlState(fromKey);
-          const mutations = this.tableMutations.get(fromKey);
-          this.forgetTableMutations(fromKey);
-          if (mutations !== undefined) this.tableMutations.set(toKey, mutations);
-          this.ttlCache(newMetadata);
-          this.invalidateJoinTable(fromKey);
-          this.invalidateJoinTable(toKey);
-          this.invalidateSetTable(fromKey);
-          this.invalidateSetTable(toKey);
-          this.tableGenerations.set(fromKey, (this.tableGenerations.get(fromKey) ?? 0) + 1);
-          this.scheduleTtlCheck(safeToDatabase, safeToName, 0);
-          this.scheduleTableMutationForKey(toKey);
-          if (hasInactiveParts) {
-            this.scheduleInactivePartCleanup(safeToDatabase, safeToName, 0);
-          }
-        } else if (sourceView !== undefined) {
-          await this.moveViewMetadata(
-            safeFromDatabase,
-            safeFromName,
-            safeToDatabase,
-            safeToName,
-            sourceView,
-          );
-        } else if (sourceMaterializedView !== undefined) {
-          await this.moveMaterializedViewMetadata(
-            safeFromDatabase,
-            safeFromName,
-            safeToDatabase,
-            safeToName,
-            sourceMaterializedView,
-            {
-              ...sourceMaterializedView,
-              database: safeToDatabase,
-              name: safeToName,
-            },
-          );
         }
       } finally {
-        for (const key of guardedKeys) {
-          this.droppingTables.delete(key);
-          this.alteringTables.delete(key);
-          const waiters = this.alterWaiters.get(key) ?? [];
-          this.alterWaiters.delete(key);
+        for (const guarded of guardedKeys) {
+          this.droppingTables.delete(guarded);
+          this.alteringTables.delete(guarded);
+          const waiters = this.alterWaiters.get(guarded) ?? [];
+          this.alterWaiters.delete(guarded);
           for (const resolve of waiters) resolve();
         }
       }
     });
   }
 
-  private async moveViewMetadata(
-    fromDatabase: string,
-    fromName: string,
-    toDatabase: string,
-    toName: string,
-    view: StoredView,
-  ): Promise<void> {
-    await this.moveMetadataFile(
-      this.viewPath(fromDatabase, fromName),
-      this.viewPath(toDatabase, toName),
-      { formatVersion: 1, ...view },
-      {
-        formatVersion: 1,
-        ...view,
-        database: toDatabase,
-        name: toName,
-        query: view.query,
-        queryDatabase: view.queryDatabase ?? fromDatabase,
-      },
-    );
+  async readMemoryRows(database: string, table: string): Promise<readonly Readonly<Record<string, ColumnValue>>[]> {
+    return (this.memoryRows.get(tableKey(database, table)) ?? []).flatMap((chunk) => chunk.rows);
   }
 
-  private async moveMaterializedViewMetadata(
-    fromDatabase: string,
-    fromName: string,
-    toDatabase: string,
-    toName: string,
-    oldView: StoredMaterializedView,
-    newView: StoredMaterializedView,
-  ): Promise<void> {
-    await this.moveMetadataFile(
-      this.materializedViewPath(fromDatabase, fromName),
-      this.materializedViewPath(toDatabase, toName),
-      { formatVersion: 1, ...oldView },
-      { formatVersion: 1, ...newView },
-    );
+  reportBackgroundError(error: unknown): void {
+    this.onBackgroundError(error);
   }
 
-  private async moveMetadataFile(
-    fromPath: string,
-    toPath: string,
-    oldMetadata: unknown,
-    newMetadata: unknown,
-  ): Promise<void> {
-    await mkdir(dirname(toPath), { recursive: true });
-    await rename(fromPath, toPath);
-    try {
-      await writeJsonAtomic(toPath, newMetadata);
-    } catch (error) {
-      await rename(toPath, fromPath);
-      await writeJsonAtomic(fromPath, oldMetadata);
-      throw error;
+  /** Removes the rows of a table that is kept in memory and returns them. */
+  async takeMemoryRows(database: string, table: string): Promise<readonly Readonly<Record<string, ColumnValue>>[]> {
+    const key = tableKey(database, table);
+    return this.withTableLock(key, async () => {
+      this.assertTableAvailable(database, table);
+      const chunks = this.memoryRows.get(key) ?? [];
+      this.memoryRows.set(key, []);
+      return chunks.flatMap((chunk) => chunk.rows);
+    });
+  }
+
+  /** Puts rows back before those that have been written since. */
+  async restoreMemoryRows(database: string, table: string, rows: readonly Readonly<Record<string, ColumnValue>>[]): Promise<void> {
+    const key = tableKey(database, table);
+    await this.withTableLock(key, async () => {
+      this.memoryRows.set(key, [{ id: randomUUID(), rows }, ...this.memoryRows.get(key) ?? []]);
+    });
+  }
+
+  /** Gives what the store keeps in memory about tables to their new names. */
+  private async renameTableStates(keys: readonly { readonly from: string; readonly to: string }[]): Promise<void> {
+    const states = keys.map(({ from, to }) => ({ to, rows: this.memoryRows.get(from), actions: this.stoppedActions.get(from),
+      mutations: this.tableMutations.get(from) }));
+    for (const { from, to } of keys) {
+      for (const key of [from, to]) {
+        const timer = this.inactivePartCleanupTimers.get(key);
+        if (timer !== undefined) clearTimeout(timer);
+        this.inactivePartCleanupTimers.delete(key);
+        this.memoryRows.delete(key);
+        this.stoppedActions.delete(key);
+        this.forgetTtlState(key);
+        this.forgetTableMutations(key);
+        this.invalidateJoinTable(key);
+        this.invalidateSetTable(key);
+        this.tableGenerations.set(key, (this.tableGenerations.get(key) ?? 0) + 1);
+      }
+    }
+    for (const { to, rows, actions, mutations } of states) {
+      if (rows !== undefined) this.memoryRows.set(to, rows);
+      if (actions !== undefined) this.stoppedActions.set(to, actions);
+      if (mutations !== undefined) this.tableMutations.set(to, mutations);
     }
   }
 
+  /** The files of a table or view, or undefined if there is none with this name. */
+  private async objectFiles(database: string, name: string): Promise<ObjectFiles | undefined> {
+    const view = await this.getView(database, name);
+    const materializedView = await this.getMaterializedView(database, name);
+    const hasTable = view === undefined && await isDirectory(this.tablePath(database, name));
+    if (materializedView?.ownsTarget === true && !hasTable) {
+      throw new Error(`Materialized view ${database}.${name} is missing its target table`);
+    }
+    if (view === undefined && materializedView === undefined && !hasTable) return undefined;
+    return {
+      ...(view === undefined ? {} : { view: this.relativePath(this.viewPath(database, name)) }),
+      ...(hasTable ? { table: this.relativePath(this.tablePath(database, name)) } : {}),
+      ...(materializedView === undefined ? {} : { materializedView: this.relativePath(this.materializedViewPath(database, name)) }),
+    };
+  }
+
+  /** Registers a table that exists only until a statement ends, so that a crash does not leave it behind. */
+  async addTemporaryTable(database: string, name: string): Promise<void> {
+    await this.temporaryTables.add({ database, name });
+  }
+
+  /** Drops such a table, if it exists. */
+  async removeTemporaryTable(database: string, name: string): Promise<void> {
+    const files = await this.objectFiles(database, name);
+    if (files?.materializedView !== undefined) await this.dropMaterializedView(database, name);
+    if (files?.view !== undefined) await this.dropView(database, name);
+    if (files?.table !== undefined && await isDirectory(this.tablePath(database, name))) await this.dropTable(database, name);
+    await this.temporaryTables.remove({ database, name });
+  }
+
   async createView(database: string, name: string, query: string, replace = false, queryDatabase = database,
-    columns?: readonly Pick<ColumnDefinition, 'name' | 'type'>[]): Promise<void> {
+    columns?: readonly Pick<ColumnDefinition, 'name' | 'type' | 'comment'>[], description: ViewDescription = {}): Promise<void> {
     this.assertOpen();
     const safeDatabase = validateIdentifier(database);
     const safeName = validateIdentifier(name);
@@ -2285,6 +2528,19 @@ export class MergeTreeStore {
       query,
       queryDatabase: validateIdentifier(queryDatabase),
       ...(columns === undefined ? {} : { columns: storedViewColumns(columns) }),
+      ...viewDescription(description, randomUUID()),
+    });
+  }
+
+  /** Replaces the definition of an existing view. */
+  async updateView(view: StoredView | StoredMaterializedView): Promise<void> {
+    this.assertOpen();
+    const { database, name } = view;
+    this.assertTableAvailable(database, name);
+    const path = 'ownsTarget' in view ? this.materializedViewPath(database, name) : this.viewPath(database, name);
+    if (!await isFile(path)) throw new Error(`View ${database}.${name} does not exist`);
+    await writeJsonAtomic(path, {
+      formatVersion: 1, ...view, ...(view.columns === undefined ? {} : { columns: storedViewColumns(view.columns) }), ...viewDescription(view),
     });
   }
 
@@ -2298,11 +2554,12 @@ export class MergeTreeStore {
 
   async getView(database: string, name: string): Promise<StoredView | undefined> {
     this.assertOpen();
+    if (this.builtinViews?.list(database) !== undefined) return this.builtinViews.get(database, name);
     const safeDatabase = validateIdentifier(database);
     const safeName = validateIdentifier(name);
     let data: string;
     try {
-      data = await readFile(this.viewPath(safeDatabase, safeName), 'utf8');
+      data = await this.files.text(this.viewPath(safeDatabase, safeName));
     } catch (error) {
       if (isNodeError(error) && error.code === 'ENOENT') return undefined;
       throw error;
@@ -2322,11 +2579,14 @@ export class MergeTreeStore {
       query: metadata.query,
       queryDatabase: validateIdentifier(metadata.queryDatabase === undefined ? safeDatabase : metadata.queryDatabase),
       ...(columns === undefined ? {} : { columns }),
+      ...viewDescription(metadata),
     };
   }
 
   async listViews(database: string): Promise<string[]> {
     this.assertOpen();
+    const builtin = this.builtinViews?.list(database);
+    if (builtin !== undefined) return [...builtin];
     const safeDatabase = validateIdentifier(database);
     const databasePath = this.databasePath(safeDatabase);
     if (!(await isDirectory(databasePath))) {
@@ -2338,7 +2598,7 @@ export class MergeTreeStore {
     const names: string[] = [];
     for (const entry of entries) {
       if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-      const name = entry.name.slice(0, -'.json'.length);
+      const name = unescapeFileName(entry.name.slice(0, -'.json'.length));
       if (await this.getView(safeDatabase, name) !== undefined) names.push(name);
     }
     return names.sort();
@@ -2377,9 +2637,11 @@ export class MergeTreeStore {
       targetDatabase,
       targetTable,
       ownsTarget: view.ownsTarget,
+      ...(view.refresh === undefined ? {} : { refresh: view.refresh }),
       query: view.query,
       queryDatabase: view.queryDatabase ?? database,
       ...(view.columns === undefined ? {} : { columns: storedViewColumns(view.columns) }),
+      ...viewDescription(view, randomUUID()),
     });
   }
 
@@ -2397,7 +2659,7 @@ export class MergeTreeStore {
     const safeName = validateIdentifier(name);
     let data: string;
     try {
-      data = await readFile(this.materializedViewPath(safeDatabase, safeName), 'utf8');
+      data = await this.files.text(this.materializedViewPath(safeDatabase, safeName));
     } catch (error) {
       if (isNodeError(error) && error.code === 'ENOENT') return undefined;
       throw error;
@@ -2415,6 +2677,7 @@ export class MergeTreeStore {
       throw new Error(`Materialized view metadata does not match ${safeDatabase}.${safeName}`);
     }
     const columns = storedViewColumns(metadata.columns);
+    const refresh = validateViewRefresh(metadata.refresh);
     return {
       database: safeDatabase,
       name: safeName,
@@ -2424,14 +2687,17 @@ export class MergeTreeStore {
       targetDatabase: validateIdentifier(metadata.targetDatabase),
       targetTable: validateIdentifier(metadata.targetTable),
       ownsTarget: metadata.ownsTarget,
+      ...(refresh === undefined ? {} : { refresh }),
       query: metadata.query,
       queryDatabase: validateIdentifier(metadata.queryDatabase === undefined ? safeDatabase : metadata.queryDatabase),
       ...(columns === undefined ? {} : { columns }),
+      ...viewDescription(metadata),
     };
   }
 
   async listMaterializedViews(database: string): Promise<string[]> {
     this.assertOpen();
+    if (this.builtinViews?.list(database) !== undefined) return [];
     const safeDatabase = validateIdentifier(database);
     const databasePath = this.databasePath(safeDatabase);
     if (!(await isDirectory(databasePath))) {
@@ -2443,7 +2709,7 @@ export class MergeTreeStore {
     const names: string[] = [];
     for (const entry of entries) {
       if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-      const name = entry.name.slice(0, -'.json'.length);
+      const name = unescapeFileName(entry.name.slice(0, -'.json'.length));
       if (await this.getMaterializedView(safeDatabase, name) !== undefined) names.push(name);
     }
     return names.sort();
@@ -2451,6 +2717,7 @@ export class MergeTreeStore {
 
   async listTables(database: string): Promise<string[]> {
     this.assertOpen();
+    if (this.builtinViews?.list(database) !== undefined) return [];
     const safeDatabase = validateIdentifier(database);
     const databasePath = this.databasePath(safeDatabase);
     if (!(await isDirectory(databasePath))) {
@@ -2461,7 +2728,7 @@ export class MergeTreeStore {
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
       if (await isFile(join(databasePath, entry.name, 'metadata.json'))) {
-        tables.push(entry.name);
+        tables.push(unescapeFileName(entry.name));
       }
     }
     return tables.sort();
@@ -2590,7 +2857,7 @@ export class MergeTreeStore {
     if (metadata.engine === 'Join' || metadata.engine === 'Set') {
       return { rows: await this.getVisibleRowCount(database, table), bytes: 0n, parts: 0, activeParts: 0 };
     }
-    if (metadata.engine === 'Memory') {
+    if (isMemoryEngine(metadata.engine)) {
       const key = tableKey(safeDatabase, safeTable);
       await this.acquireReader(key);
       try {
@@ -2630,7 +2897,7 @@ export class MergeTreeStore {
       if (metadata.engine === 'Distributed' || metadata.engine === 'Merge' || metadata.engine === 'Alias') {
         throw new Error(`${metadata.engine} tables have no local row count`);
       }
-      if (metadata.engine === 'Memory' || (metadata.engine === 'Join' && metadata.joinTable?.persistent === false) ||
+      if (isMemoryEngine(metadata.engine) || (metadata.engine === 'Join' && metadata.joinTable?.persistent === false) ||
           (metadata.engine === 'Set' && metadata.setPersistent === false)) {
         return (this.memoryRows.get(key) ?? []).reduce((count, chunk) => count + BigInt(chunk.rows.length), 0n);
       }
@@ -2639,9 +2906,7 @@ export class MergeTreeStore {
       let count = 0n;
       for (const partName of parts) {
         const partPath = join(this.tablePath(safeDatabase, safeTable), partName);
-        const part = validatePartMetadata(
-          JSON.parse(await readFile(join(partPath, 'part.json'), 'utf8')) as unknown, partName, metadata.columns,
-        );
+        const part = await this.partMetadataAt(join(partPath, 'part.json'), partName);
         const mask = await readPartDeleteMask(partPath, part, manifest?.deleteMasks?.[partName]);
         let deleted = 0;
         if (mask !== undefined) {
@@ -2675,7 +2940,7 @@ export class MergeTreeStore {
     await this.acquireReader(key);
     try {
       const metadata = await this.describeTable(safeDatabase, safeTable);
-      if (metadata.engine === 'Memory' || metadata.engine === 'Distributed' || metadata.engine === 'Merge') {
+      if (isMemoryEngine(metadata.engine) || metadata.engine === 'Distributed' || metadata.engine === 'Merge') {
         return { hasActiveParts: false, parts: 0n, rows: 0n, marks: 0n };
       }
       const manifest = await this.readActivePartsManifest(safeDatabase, safeTable);
@@ -2685,9 +2950,7 @@ export class MergeTreeStore {
       let marks = 0n;
       if (!empty) for (const name of active) {
         const path = join(this.tablePath(safeDatabase, safeTable), name);
-        const part = validatePartMetadata(
-          JSON.parse(await readFile(join(path, 'part.json'), 'utf8')) as unknown, name, metadata.columns,
-        );
+        const part = await this.partMetadataAt(join(path, 'part.json'), name);
         if (partitionFilter !== undefined && !partitionFilter(partitionReadContext(metadata, part))) continue;
         const granuleCount = Math.ceil(part.rows / metadata.indexGranularity);
         if (primaryKeyPredicate === undefined && minMaxIndexPredicates.length === 0) {
@@ -2723,7 +2986,7 @@ export class MergeTreeStore {
       await this.acquireReader(key);
       try {
         const metadata = await this.describeTable(safeDatabase, safeTable);
-        if (metadata.engine === 'Memory' || metadata.engine === 'Join' || metadata.engine === 'Set') return [];
+        if (isMemoryEngine(metadata.engine) || metadata.engine === 'Join' || metadata.engine === 'Set') return [];
         const activeParts = new Set(await this.listActiveParts(safeDatabase, safeTable));
         const tablePath = this.tablePath(safeDatabase, safeTable);
         const entries = await readdir(tablePath, { withFileTypes: true });
@@ -2739,11 +3002,7 @@ export class MergeTreeStore {
         }
         const partStatistics = await Promise.all(partNames.map(async (partName): Promise<PartStatistics> => {
           const partPath = join(tablePath, partName);
-          const part = validatePartMetadata(
-            JSON.parse(await readFile(join(partPath, 'part.json'), 'utf8')) as unknown,
-            partName,
-            metadata.columns,
-          );
+          const part = await this.partMetadataAt(join(partPath, 'part.json'), partName);
           const [partStats, directoryStats] = await Promise.all([
             directoryFileStatistics(partPath),
             stat(partPath),
@@ -2767,7 +3026,7 @@ export class MergeTreeStore {
       } finally {
         await this.releaseReader(key);
       }
-    });
+    }, true);
   }
 
   async getTablePartColumns(database: string, table: string): Promise<readonly PartColumnStatistics[]> {
@@ -2868,7 +3127,7 @@ export class MergeTreeStore {
             let columnDataCompressedBytes = BigInt(dataStats.size);
             let columnDataUncompressedBytesWithNullMap = columnDataUncompressedBytes;
             let columnModificationTime = Math.max(dataStats.mtimeMs, marksStats.mtimeMs);
-            if (isNullableDataType(column.type)) {
+            if (isNullableDataType(simpleAggregateFunctionInfo(column.type)?.argumentType ?? column.type)) {
               const nullName = `${storageName}.null.bin`;
               const nullPath = join(part.path, 'columns', nullName);
               if (!(await isFile(nullPath))) {
@@ -2908,7 +3167,7 @@ export class MergeTreeStore {
         } finally {
           await this.releaseReader(key);
         }
-      });
+      }, true);
       output.push(...partColumns);
     }
     return output;
@@ -2917,19 +3176,26 @@ export class MergeTreeStore {
   async describeTable(database: string, table: string): Promise<TableMetadata> {
     this.assertOpen();
     const metadataPath = join(this.tablePath(database, table), 'metadata.json');
-    let data: string;
+    let data: Buffer;
     try {
-      data = await readFile(metadataPath, 'utf8');
+      data = await this.files.read(metadataPath);
     } catch (error) {
       if (isNodeError(error) && error.code === 'ENOENT') {
-        throw new Error(`Table ${database}.${table} does not exist`);
+        throw new Error(await isDirectory(this.databasePath(database)) ? `Table ${database}.${table} does not exist` : `Database ${database} does not exist`);
       }
       throw error;
     }
-    const metadata = validateTableMetadata(JSON.parse(data) as unknown);
+    let metadata = this.tableMetadata.get(data);
+    if (metadata === undefined) {
+      // Many queries share the description, so nobody may change it.
+      metadata = deepFreeze(validateTableMetadata(JSON.parse(data.toString('utf8')) as unknown));
+      this.tableMetadata.set(data, metadata);
+    }
     if (metadata.database !== validateIdentifier(database) || metadata.name !== validateIdentifier(table)) {
       throw new Error(`Table metadata does not match ${database}.${table}`);
     }
+    const loading = this.definitionLoader?.(metadata);
+    if (loading !== undefined) await loading;
     return metadata;
   }
 
@@ -2987,9 +3253,32 @@ export class MergeTreeStore {
     return (await this.listActiveParts(validateIdentifier(database), validateIdentifier(table))).includes(part);
   }
 
+  async activePartNames(database: string, table: string): Promise<readonly string[]> {
+    return this.listActiveParts(validateIdentifier(database), validateIdentifier(table));
+  }
+
+  /** The numbers for the next part of a table with these parts. */
+  nextPartNumbers(parts: readonly string[]): { readonly block: number; readonly dataVersion: number } {
+    const identities = parts.flatMap((part) => parsePartNameIdentity(part) ?? []);
+    return {
+      block: identities.reduce((next, { maxBlockNumber }) => Math.max(next, maxBlockNumber + 1), 0),
+      dataVersion: identities.reduce((next, { dataVersion }) => Math.max(next, dataVersion + 1), 1),
+    };
+  }
+
   async hasStoredReplicatedPart(database: string, table: string, part: string): Promise<boolean> {
     if (!isValidPartName(part)) return false;
     return isDirectory(join(this.tablePath(validateIdentifier(database), validateIdentifier(table)), part));
+  }
+
+  /** Deletes a part that was fetched, and that the table does not need since another one has taken its place. */
+  async discardReplicatedPart(database: string, table: string, part: string): Promise<void> {
+    if (!await this.hasStoredReplicatedPart(database, table, part)) return;
+    const key = tableKey(database, table);
+    await this.withTableLock(key, async () => {
+      if ((await this.listActiveParts(database, table)).includes(part) || await isFile(this.inactivePartMarkerPath(database, table, part))) return;
+      await this.removeParts(key, [part]);
+    });
   }
 
   async installReplicatedPart(
@@ -3013,11 +3302,7 @@ export class MergeTreeStore {
     const tablePath = this.tablePath(safeDatabase, safeTable);
     const partPath = join(tablePath, part);
     if (await isDirectory(partPath)) {
-      validatePartMetadata(
-        JSON.parse(await readFile(join(partPath, 'part.json'), 'utf8')) as unknown,
-        part,
-        metadata.columns,
-      );
+      await this.partMetadataAt(join(partPath, 'part.json'), part);
       if (activate) {
         await this.withTableLock(key, async () => {
           this.assertTableAvailable(safeDatabase, safeTable);
@@ -3068,7 +3353,6 @@ export class MergeTreeStore {
       validatePartMetadata(
         JSON.parse(await readFile(join(temporaryPath, 'part.json'), 'utf8')) as unknown,
         part,
-        metadata.columns,
       );
       await this.withTableLock(key, async () => {
         this.assertTableAvailable(safeDatabase, safeTable);
@@ -3079,11 +3363,7 @@ export class MergeTreeStore {
         const activeParts = await this.listActiveParts(safeDatabase, safeTable);
         if (activeParts.includes(part)) return;
         if (await isDirectory(partPath)) {
-          validatePartMetadata(
-            JSON.parse(await readFile(join(partPath, 'part.json'), 'utf8')) as unknown,
-            part,
-            currentMetadata.columns,
-          );
+          await this.partMetadataAt(join(partPath, 'part.json'), part);
           if (activate) await this.writeActiveParts(safeDatabase, safeTable, [...activeParts, part]);
           return;
         }
@@ -3114,12 +3394,11 @@ export class MergeTreeStore {
     this.assertOpen();
     const safeDatabase = validateIdentifier(database);
     const safeTable = validateIdentifier(table);
-    if (replacedParts.length === 0 || parts.some((part) => !isValidPartName(part)) ||
-        replacedParts.some((part) => !isValidPartName(part))) {
+    if (parts.some((part) => !isValidPartName(part)) || replacedParts.some((part) => !isValidPartName(part))) {
       throw new Error('Invalid part transition in replicated log entry');
     }
-    if (new Set(parts).size !== parts.length || new Set(replacedParts).size !== replacedParts.length ||
-        parts.some((part) => replacedParts.includes(part))) {
+    const replaced = new Set(replacedParts);
+    if (new Set(parts).size !== parts.length || replaced.size !== replacedParts.length || parts.some((part) => replaced.has(part))) {
       throw new Error('Replicated part transition contains duplicate or overlapping parts');
     }
     const key = tableKey(safeDatabase, safeTable);
@@ -3130,9 +3409,8 @@ export class MergeTreeStore {
         throw new Error(`${safeDatabase}.${safeTable} is not a ReplicatedMergeTree table`);
       }
       const activeParts = await this.listActiveParts(safeDatabase, safeTable);
-      const partsAlreadyActive = parts.every((part) => activeParts.includes(part));
-      const sourcesAlreadyRemoved = replacedParts.every((part) => !activeParts.includes(part));
-      if (partsAlreadyActive && sourcesAlreadyRemoved) {
+      const active = new Set(activeParts);
+      if (parts.every((part) => active.has(part)) && replacedParts.every((part) => !active.has(part))) {
         if (ttlMutationId !== undefined && !partialMutation &&
             !await this.hasCompletedTableMutation(safeDatabase, safeTable, ttlMutationId)) {
           await this.writeActiveParts(safeDatabase, safeTable, activeParts, undefined, undefined, ttlMutationId);
@@ -3145,17 +3423,9 @@ export class MergeTreeStore {
       for (const part of parts) {
         const partPath = join(tablePath, part);
         if (!await isDirectory(partPath)) throw new Error(`Replacement part ${part} is missing locally`);
-        validatePartMetadata(
-          JSON.parse(await readFile(join(partPath, 'part.json'), 'utf8')) as unknown,
-          part,
-          metadata.columns,
-        );
+        await this.partMetadataAt(join(partPath, 'part.json'), part);
       }
-      const replaced = new Set(replacedParts);
-      const nextParts = activeParts.filter((part) => !replaced.has(part));
-      for (const part of parts) {
-        if (!nextParts.includes(part)) nextParts.push(part);
-      }
+      const nextParts = [...activeParts.filter((part) => !replaced.has(part)), ...parts.filter((part) => !active.has(part))];
       await this.writeActiveParts(safeDatabase, safeTable, nextParts, undefined, undefined,
         partialMutation ? undefined : ttlMutationId);
       if (ttl !== undefined) this.recordTtlMergeTime(key, metadata, ttl);
@@ -3194,7 +3464,7 @@ export class MergeTreeStore {
     }
     if (initialMetadata.engine === 'ReplicatedMergeTree') {
       const hooks = this.replicatedTableHooks;
-      if (hooks === undefined) throw new Error('ReplicatedMergeTree requires a configured Keeper runtime');
+      if (hooks === undefined) throw withoutKeeper();
       const part = await this.insertReplicated(
         key,
         database,
@@ -3213,9 +3483,10 @@ export class MergeTreeStore {
       if (metadata.engine !== initialMetadata.engine) {
         throw new Error(`Table ${database}.${table} changed during INSERT; retry the statement`);
       }
+      const columnNames = new Set(metadata.columns.map((column) => column.name));
       let rows = inputRows.map((input, rowIndex) => normalizeInputRow === undefined
         ? normalizeRow(metadata.columns, input, rowIndex)
-        : validateMutationRow(metadata.columns, normalizeInputRow(metadata.columns, input, rowIndex), rowIndex));
+        : validateMutationRow(metadata.columns, normalizeInputRow(metadata.columns, input, rowIndex), rowIndex, columnNames));
       assignJsonPathLayouts(metadata.columns, rows);
       if (metadata.engine === 'Null') return { inserted: true };
       let joinData: JoinTableData | undefined;
@@ -3278,7 +3549,7 @@ export class MergeTreeStore {
         }
         if (rows.length === 0) return { inserted: true };
       }
-      if (metadata.engine === 'Memory' || (metadata.engine === 'Join' && metadata.joinTable?.persistent === false) ||
+      if (isMemoryEngine(metadata.engine) || (metadata.engine === 'Join' && metadata.joinTable?.persistent === false) ||
           (metadata.engine === 'Set' && metadata.setPersistent === false)) {
         const retainedChunks: MemoryChunk[] = [
           ...(this.memoryRows.get(key) ?? []),
@@ -3302,7 +3573,13 @@ export class MergeTreeStore {
         if (setData !== undefined) this.updateSetTableCache(key, metadata, setData, rows, []);
         return { inserted: true };
       }
-      const activeManifest = await this.readActivePartsManifest(database, table);
+      let activeManifest = await this.readActivePartsManifest(database, table);
+      const merge = this.backgroundMerges.get(key);
+      if (merge !== undefined && (activeManifest?.parts.length ?? 0) >= MANY_PARTS) {
+        // Like in ClickHouse, inserts have to wait when they are faster than the merges. A merge reports its own errors.
+        await merge.finish().catch(() => {});
+        activeManifest = await this.readActivePartsManifest(database, table);
+      }
       const activeParts = activeManifest === undefined
         ? await this.listActiveParts(database, table)
         : [...activeManifest.parts];
@@ -3316,17 +3593,20 @@ export class MergeTreeStore {
         };
       }
       const rowsByPartition = new Map<string, Record<string, ColumnValue>[]>();
+      const partitionIdOf = partitionIdReader(metadata);
       for (const row of rows) {
-        const partitionId = partitionIdForRow(metadata, row);
+        const partitionId = partitionIdOf(row);
         const partitionRows = rowsByPartition.get(partitionId) ?? [];
         partitionRows.push(row);
         rowsByPartition.set(partitionId, partitionRows);
       }
+      // Without the list, all parts of a table are active. A crash between two parts of its first insert would show only one of them.
+      if (activeManifest === undefined) await this.writeActiveParts(database, table, activeParts);
       const createdParts: PartMetadata[] = [];
       const optimize = options.optimizeOnInsert !== false && isMergingEngine(metadata.engine);
       try {
         for (const [partitionId, partitionRows] of rowsByPartition) {
-          partitionRows.sort((left, right) => compareRows(left, right, tableSortingKey(metadata)));
+          sortRows(partitionRows, tableSortingKey(metadata));
           const storedRows = optimize ? optimizeInsertedRows(metadata, partitionRows) : partitionRows;
           if (storedRows.length === 0) continue;
           const identity = optimize
@@ -3355,10 +3635,21 @@ export class MergeTreeStore {
         this.scheduleMerge(database, table);
       }
       return { inserted: true, part };
-    });
+    }, true);
   }
 
-  private async insertReplicated(
+  /** Inserts rows for all replicas. Without an effect it starts again, for example when Keeper was restarted. */
+  private async insertReplicated(...insert: Parameters<MergeTreeStore['insertReplicatedOnce']>): Promise<PartMetadata | undefined> {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await this.insertReplicatedOnce(...insert);
+      } catch (error) {
+        if (!(error instanceof NotPublishedError) || attempt >= REPLICATED_INSERT_ATTEMPTS) throw error;
+      }
+    }
+  }
+
+  private async insertReplicatedOnce(
     key: string,
     database: string,
     table: string,
@@ -3396,7 +3687,7 @@ export class MergeTreeStore {
         let replicationPublishAttempted = false;
         try {
           for (const [partitionId, partitionRows] of rowsByPartition) {
-            partitionRows.sort((left, right) => compareRows(left, right, tableSortingKey(metadata)));
+            sortRows(partitionRows, tableSortingKey(metadata));
             const blockNumber = await hooks.allocateBlockNumber(metadata, partitionId);
             if (!Number.isSafeInteger(blockNumber) || blockNumber < 0) {
               throw new Error('Keeper returned an invalid replicated block number');
@@ -3420,7 +3711,7 @@ export class MergeTreeStore {
         } catch (error) {
           // A Keeper reply can be lost after the sequential event commits.
           // Retain its part files so local replay can finish activation.
-          if (!replicationPublishAttempted) {
+          if (!replicationPublishAttempted || error instanceof NotPublishedError) {
             await this.removeParts(key, createdParts.map((part) => part.name));
           }
           throw error;
@@ -3505,13 +3796,15 @@ export class MergeTreeStore {
     includeDeleted = false,
     partitionFilter?: PartitionReadFilter,
     onlyParts?: ReadonlySet<string>,
+    stored?: StoredPart,
   ): AsyncGenerator<ColumnBlock, void, void> {
+    const control = currentQuery();
     this.assertOpen();
     const key = tableKey(database, table);
     this.assertTableAvailable(database, table);
     await this.acquireReader(key);
     try {
-      const metadata = await this.describeTable(database, table);
+      const metadata = stored?.metadata ?? await this.describeTable(database, table);
       const hasSameColumnNames = columnsSnapshot !== undefined &&
         columnsSnapshot.length === metadata.columns.length &&
         columnsSnapshot.every((column, index) => column.name === metadata.columns[index]?.name);
@@ -3527,7 +3820,7 @@ export class MergeTreeStore {
         ...(earlyReadFilter?.columns ?? []),
       ])];
       const virtualNames = new Set<PartVirtualColumn>();
-      if (metadata.engine !== 'Memory' && metadata.engine !== 'Join' && metadata.engine !== 'Set') {
+      if (metadata.engine.endsWith('MergeTree')) {
         for (const name of outputNames) {
           if (!definitions.has(name) && isPartVirtualColumn(name) &&
               (name !== '_partition_value' || partitionKeyTypes(metadata).length > 0)) virtualNames.add(name);
@@ -3546,7 +3839,7 @@ export class MergeTreeStore {
         }
       }
 
-      if (metadata.engine === 'Memory' || (metadata.engine === 'Join' && metadata.joinTable?.persistent === false) ||
+      if (isMemoryEngine(metadata.engine) || (metadata.engine === 'Join' && metadata.joinTable?.persistent === false) ||
           (metadata.engine === 'Set' && metadata.setPersistent === false)) {
         const chunks = this.memoryRows.get(key) ?? [];
         const outputColumns = [...new Set([
@@ -3593,6 +3886,7 @@ export class MergeTreeStore {
                 return value;
               }));
             }
+            await control.rest();
             yield {
               part: chunk.id,
               partitionId: UNPARTITIONED_PARTITION_ID,
@@ -3606,7 +3900,8 @@ export class MergeTreeStore {
         return;
       }
 
-      const activeManifest = await this.readActivePartsManifest(database, table);
+      const activeManifest = stored === undefined ? await this.readActivePartsManifest(database, table) :
+        { parts: [stored.name], deleteMasks: stored.deleteMask === undefined ? {} : { [stored.name]: stored.deleteMask } };
       const activeParts = activeManifest === undefined
         ? await this.listActiveParts(database, table)
         : [...activeManifest.parts];
@@ -3614,25 +3909,19 @@ export class MergeTreeStore {
       const partPositions = new Map<string, { readonly index: number; readonly offset: bigint }>();
       if (virtualNames.has('_part_index') || virtualNames.has('_part_starting_offset')) {
         let offset = 0n;
-        const ordered = [...activeParts].sort(comparePartNames);
+        const ordered = sortPartNames(activeParts);
         for (const [index, name] of ordered.entries()) {
           partPositions.set(name, { index, offset });
           if (virtualNames.has('_part_starting_offset')) {
-            const part = validatePartMetadata(
-              JSON.parse(await readFile(join(tablePath, name, 'part.json'), 'utf8')) as unknown, name, columns,
-            );
+            const part = await this.partMetadataAt(join(tablePath, name, 'part.json'), name);
             offset += BigInt(part.rows);
           }
         }
       }
       for (const partName of activeParts) {
         if (onlyParts !== undefined && !onlyParts.has(partName)) continue;
-        const partPath = join(tablePath, partName);
-        const part = validatePartMetadata(
-          JSON.parse(await readFile(join(partPath, 'part.json'), 'utf8')) as unknown,
-          partName,
-          columns,
-        );
+        const partPath = stored?.path ?? join(tablePath, partName);
+        const part = await this.partMetadataAt(join(partPath, 'part.json'), partName);
         if (partitionFilter !== undefined && !partitionFilter(partitionReadContext(metadata, part))) continue;
         const deleteMask = await readPartDeleteMask(partPath, part, activeManifest?.deleteMasks?.[partName]);
         let virtualContext: PartVirtualContext | undefined;
@@ -3660,8 +3949,8 @@ export class MergeTreeStore {
 
         const markFiles = new Map<string, readonly ColumnMark[]>();
         const columnSizes = new Map<string, number>();
-        const columnFiles = new Map<string, FileHandle>();
-        const nullFiles = new Map<string, FileHandle>();
+        const columnFiles = new Map<string, StoredFile>();
+        const nullFiles = new Map<string, StoredFile>();
         try {
           for (const name of selected) {
             const definition = definitions.get(name);
@@ -3675,10 +3964,10 @@ export class MergeTreeStore {
             const dataPath = nativeLayout
               ? join(partPath, `${storageName}.bin`)
               : join(partPath, 'columns', `${storageName}.bin`);
-            const markData = await readFile(marksPath);
-            const handle = await openFile(dataPath, 'r');
-            columnFiles.set(name, handle);
-            const fileSize = (await handle.stat()).size;
+            const markData = await this.files.read(marksPath);
+            const file = await this.files.open(dataPath);
+            columnFiles.set(name, file);
+            const fileSize = file.size;
             const marks = nativeLayout
               ? validateNativeColumnMarks(markData, granuleCount, metadata.indexGranularity, part.rows, fileSize)
               : validateColumnMarks(
@@ -3690,10 +3979,10 @@ export class MergeTreeStore {
               );
             markFiles.set(name, marks);
             columnSizes.set(name, fileSize);
-            if (isNullableDataType(definition.type)) {
-              const nullHandle = await openFile(join(partPath, nativeLayout ? `${storageName}.null.bin` : `columns/${storageName}.null.bin`), 'r');
-              nullFiles.set(name, nullHandle);
-              if ((await nullHandle.stat()).size !== part.rows) {
+            if (isNullableDataType(simpleAggregateFunctionInfo(definition.type)?.argumentType ?? definition.type)) {
+              const nullFile = await this.files.open(join(partPath, nativeLayout ? `${storageName}.null.bin` : `columns/${storageName}.null.bin`));
+              nullFiles.set(name, nullFile);
+              if (nullFile.size !== part.rows) {
                 throw new Error(`Part ${part.name} has an invalid null map for ${name}`);
               }
             }
@@ -3712,19 +4001,19 @@ export class MergeTreeStore {
               }
               const marks = markFiles.get(name);
               const fileSize = columnSizes.get(name);
-              const handle = columnFiles.get(name);
-              const nullHandle = nullFiles.get(name);
+              const file = columnFiles.get(name);
+              const nullFile = nullFiles.get(name);
               const startMark = marks?.[granule];
-              if (definition === undefined || marks === undefined || fileSize === undefined || handle === undefined || startMark === undefined) {
+              if (definition === undefined || marks === undefined || fileSize === undefined || file === undefined || startMark === undefined) {
                 throw new Error(`Part ${part.name} is missing storage metadata for ${name}`);
               }
               const endMark = marks[granule + 1];
               const endOffset = endMark?.offset ?? fileSize;
-              const data = await readHandleRange(handle, startMark.offset, endOffset);
+              const data = await file.read(startMark.offset, endOffset);
               bytesRead += data.byteLength;
-              const nullMap = nullHandle === undefined
+              const nullMap = nullFile === undefined
                 ? undefined
-                : await readHandleRange(nullHandle, rowStart, rowStart + rowCount);
+                : await nullFile.read(rowStart, rowStart + rowCount);
               if (nullMap !== undefined) bytesRead += nullMap.byteLength;
               const storageFormat: ColumnStorageFormat = part.formatVersion === 1
                 ? 'legacy'
@@ -3782,6 +4071,29 @@ export class MergeTreeStore {
               ...requested,
               ...(earlyReadFilter?.columns ?? []),
             ])];
+            // Without computed columns the decoded columns are the answer, except for rows that were deleted or filtered.
+            if (missingColumns.length === 0 && virtualContext === undefined &&
+                selected.every((name) => definitions.get(name)?.defaultKind !== 'ALIAS')) {
+              const all = rowIndexes.length === rowCount;
+              const output = new Map<string, readonly ColumnValue[]>(outputColumns.map((name) => {
+                const values = decoded.get(name);
+                if (values?.length !== rowCount) {
+                  throw new Error(`Part ${part.name} granule ${granule} is missing rows of ${name}`);
+                }
+                return [name, all ? values : mapPreservingFloatBits(rowIndexes, (rowIndex) => values[rowIndex]!)];
+              }));
+              onScan?.(rowCount, bytesRead);
+              await control.rest();
+              yield {
+                part: partName,
+                partitionId: part.partitionId,
+                granule,
+                rowCount: rowIndexes.length,
+                rowOffsets: rowIndexes.map((rowIndex) => rowStart + rowIndex),
+                columns: output,
+              };
+              continue;
+            }
             const outputRows = rowIndexes.map((rowIndex) => {
               const row: Record<string, ColumnValue> = {};
               for (const name of selected) {
@@ -3808,6 +4120,7 @@ export class MergeTreeStore {
               }),
             ]));
             onScan?.(rowCount, bytesRead);
+            await control.rest();
             yield {
               part: partName,
               partitionId: part.partitionId,
@@ -3862,11 +4175,7 @@ export class MergeTreeStore {
   ): Promise<{ readonly identity: PartIdentity; readonly appliedMutationCutoff: number }> {
     const parts = await Promise.all(partNames.map(async (partName) => {
       const partPath = join(this.tablePath(database, table), partName);
-      return validatePartMetadata(
-        JSON.parse(await readFile(join(partPath, 'part.json'), 'utf8')) as unknown,
-        partName,
-        columns,
-      );
+      return this.partMetadataAt(join(partPath, 'part.json'), partName);
     }));
     const appliedMutationCutoff = parts.reduce((minimum, part) => Math.min(minimum, part.appliedMutationCutoff ?? 0),
       parts.length === 0 ? 0 : Number.MAX_SAFE_INTEGER);
@@ -3906,7 +4215,7 @@ export class MergeTreeStore {
     let nextBlockNumber = 1;
     let nextDataVersion = 1;
     try {
-      const sequence = JSON.parse(await readFile(sequencePath, 'utf8')) as Partial<PartSequenceMetadata>;
+      const sequence = JSON.parse(await this.files.text(sequencePath)) as Partial<PartSequenceMetadata>;
       if (
         sequence.formatVersion !== 1 ||
         !Number.isSafeInteger(sequence.nextBlockNumber) || sequence.nextBlockNumber! < 1 ||
@@ -3955,8 +4264,8 @@ export class MergeTreeStore {
   ): Promise<number[]> {
     let keys: Promise<ColumnValue[] | undefined> | undefined;
     const loadKeys = (): Promise<ColumnValue[] | undefined> => keys ??= (part.formatVersion === 5
-      ? readFile(join(partPath, 'primary.idx')).then((data) => decodeNativePrimaryIndex(data, metadata, granuleCount))
-      : readFile(join(partPath, 'primary.idx'), 'utf8').then((data) => {
+      ? this.files.read(join(partPath, 'primary.idx')).then((data) => decodeNativePrimaryIndex(data, metadata, granuleCount))
+      : this.files.text(join(partPath, 'primary.idx')).then((data) => {
         const parsed: unknown = JSON.parse(data, bigintJsonReviver);
         if (hasLegacyNonFinitePrimaryKey(parsed, metadata)) return undefined;
         return validatePrimaryIndex(parsed, granuleCount, metadata.indexGranularity, metadata.primaryKey.length);
@@ -4090,7 +4399,7 @@ export class MergeTreeStore {
           if (index.textBloom !== undefined) {
             let rawIndex: string;
             try {
-              rawIndex = await readFile(minMaxIndexPath(partPath, index.name), 'utf8');
+              rawIndex = await this.files.text(minMaxIndexPath(partPath, index.name));
             } catch (error) {
               if (isNodeError(error) && error.code === 'ENOENT') continue;
               throw error;
@@ -4110,7 +4419,7 @@ export class MergeTreeStore {
           if (index.type !== 'text') continue;
           let rawIndex: string;
           try {
-            rawIndex = await readFile(minMaxIndexPath(partPath, index.name), 'utf8');
+            rawIndex = await this.files.text(minMaxIndexPath(partPath, index.name));
           } catch (error) {
             if (isNodeError(error) && error.code === 'ENOENT') continue;
             throw error;
@@ -4168,7 +4477,7 @@ export class MergeTreeStore {
           if (groups.some((group) => group.length === 0)) continue;
           let rawIndex: string;
           try {
-            rawIndex = await readFile(minMaxIndexPath(partPath, index.name), 'utf8');
+            rawIndex = await this.files.text(minMaxIndexPath(partPath, index.name));
           } catch (error) {
             if (isNodeError(error) && error.code === 'ENOENT') continue;
             throw error;
@@ -4224,7 +4533,7 @@ export class MergeTreeStore {
         if (!valid) continue;
         let rawIndex: string;
         try {
-          rawIndex = await readFile(minMaxIndexPath(partPath, index.name), 'utf8');
+          rawIndex = await this.files.text(minMaxIndexPath(partPath, index.name));
         } catch (error) {
           if (isNodeError(error) && error.code === 'ENOENT') continue;
           throw error;
@@ -4284,12 +4593,72 @@ export class MergeTreeStore {
     return selected;
   }
 
+  /** Reads all rows of some active parts and says which parts are damaged. */
+  async checkParts(table: TableName, selection: { readonly partitionId?: string; readonly part?: string }): Promise<readonly PartCheck[]> {
+    const { database, name } = table;
+    const metadata = await this.describeTable(database, name);
+    const results: PartCheck[] = [];
+    for (const part of await this.listActiveParts(database, name)) {
+      if (selection.part !== undefined && part !== selection.part) continue;
+      try {
+        if (selection.partitionId !== undefined && (await this.readPartMetadata(metadata, part)).partitionId !== selection.partitionId) continue;
+        for await (const _block of this.scanBlocks(database, name, undefined, undefined, undefined, undefined, undefined, undefined,
+          true, undefined, new Set([part])));
+        results.push({ part });
+      } catch (error) {
+        results.push({ part, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    return results;
+  }
+
+  /** The ID of the partition with a value. */
+  async partitionId(table: TableName, value: PartitionValue): Promise<string> {
+    return partitionIdForDropValue(await this.describeTable(table.database, table.name), value);
+  }
+
+  /** The bytes of the columns of a part. Parts do not change, so they are only counted once. */
+  private async partSize(path: string, { uuid, formatVersion, columns }: PartMetadata): Promise<number> {
+    const known = uuid === undefined ? undefined : this.partSizes.get(uuid);
+    if (known !== undefined) return known;
+    let size = 0;
+    for (const column of columns) size += (await statPath(join(path, formatVersion === 5 ? '' : 'columns', `${column}.bin`)))?.size ?? 0;
+    if (this.partSizes.size >= MAX_KNOWN_PART_SIZES) this.partSizes.clear();
+    if (uuid !== undefined) this.partSizes.set(uuid, size);
+    return size;
+  }
+
+  /** Chooses the parts for a merge in the background. */
+  private async chooseMerge(metadata: TableMetadata, parts: readonly string[]): Promise<readonly string[]> {
+    const partitions = new Map<string, MergeCandidate[]>();
+    // The files of a part do not change, unless the table does.
+    const known = this.mergeCandidates.get(metadata);
+    const current = new Map<string, MergeCandidate & { readonly partitionId: string }>();
+    for (const name of parts) {
+      let candidate = known?.get(name);
+      if (candidate === undefined) {
+        const part = await this.readPartMetadata(metadata, name);
+        candidate = { name, partitionId: part.partitionId, rows: part.rows,
+          bytes: await this.partSize(join(this.tablePath(metadata.database, metadata.name), name), part) };
+      }
+      current.set(name, candidate);
+      const candidates = partitions.get(candidate.partitionId) ?? [];
+      partitions.set(candidate.partitionId, candidates);
+      candidates.push(candidate);
+    }
+    this.mergeCandidates.set(metadata, current);
+    return selectMerge([...partitions.values()], {
+      parts: this.mergeAfterParts, memory: memoryGuard.backgroundLimit, columns: metadata.columns.length,
+    });
+  }
+
   async mergeParts(
     database: string,
     table: string,
     final = false,
     expectedGeneration?: number,
     ttlOnly = false,
+    options: MergeOptions = {},
   ): Promise<PartMetadata | undefined> {
     this.assertOpen();
     const key = tableKey(database, table);
@@ -4300,11 +4669,11 @@ export class MergeTreeStore {
       if (expectedGeneration !== undefined) return undefined;
       if (this.volumeMergesStopped || this.actionStopped(key, 'MERGES')) throw new Error('Cancelled merging parts. (ABORTED)');
       const failure = this.tableMutations.get(key)?.find((mutation) => mutation.finishedAt === undefined)?.failure;
-      if (failure !== undefined) throw new Error(failure);
+      if (failure !== undefined) throw new ClickHouseError('UNFINISHED', failure);
       await new Promise<void>((resolveWaiter) => setTimeout(resolveWaiter, 20));
     }
     this.assertTableAvailable(database, table);
-    return this.withTableLock(key, async () => {
+    const started = await this.withTableLock(key, async (): Promise<PartMetadata | BackgroundMerge | undefined> => {
       if (expectedGeneration !== undefined && (this.tableGenerations.get(key) ?? 0) !== expectedGeneration) {
         return undefined;
       }
@@ -4322,32 +4691,37 @@ export class MergeTreeStore {
         ? this.replicatedTableHooks
         : undefined;
       if (metadata.engine === 'ReplicatedMergeTree' && replicatedHooks === undefined) {
-        throw new Error('ReplicatedMergeTree requires a configured Keeper runtime');
+        throw withoutKeeper();
       }
       const activeManifest = await this.readActivePartsManifest(database, table);
-      const currentParts = activeManifest === undefined
+      const allParts = activeManifest === undefined
         ? await this.listActiveParts(database, table)
         : [...activeManifest.parts];
+      const { partitionId: onlyPartition, deduplicateBy } = options;
+      const isChosen = expectedGeneration !== undefined && !ttlOnly && !final;
+      const currentParts: string[] = [];
+      if (isChosen) currentParts.push(...await this.chooseMerge(metadata, allParts));
+      else {
+        for (const part of allParts) {
+          if (onlyPartition === undefined || (await this.readPartMetadata(metadata, part)).partitionId === onlyPartition) currentParts.push(part);
+        }
+      }
       if (final && currentParts.length === 0) return undefined;
       if (this.actionStopped(key, 'MERGES') || expectedGeneration !== undefined && this.volumeMergesStopped) {
         if (expectedGeneration !== undefined) return undefined;
         throw new Error('Cancelled merging parts. (ABORTED)');
       }
       if (ttlOnly && this.actionStopped(key, 'TTL MERGES')) return undefined;
-      const activeDeleteMasks = activeManifest?.deleteMasks ?? {};
-      const hasDeleteMasks = Object.keys(activeDeleteMasks).length > 0;
-      const hasTableTtl = (metadata.ttlRules?.length ?? 0) > 0 && !this.actionStopped(key, 'TTL MERGES');
-      const finalizesSinglePart = final && currentParts.length === 1 &&
-        (metadata.engine === 'ReplacingMergeTree' || metadata.engine === 'SummingMergeTree' ||
-          metadata.engine === 'CollapsingMergeTree' || metadata.engine === 'VersionedCollapsingMergeTree' ||
-          metadata.engine === 'CoalescingMergeTree' || metadata.engine === 'AggregatingMergeTree' ||
-          hasTableTtl || hasDeleteMasks);
-      if (currentParts.length < 2 && !finalizesSinglePart && !ttlOnly) {
-        return undefined;
-      }
+      const activeDeleteMasks = Object.fromEntries(Object.entries(activeManifest?.deleteMasks ?? {}).filter(([part]) => currentParts.includes(part)));
+      const hasTableTtl = hasTtl(metadata) && !this.actionStopped(key, 'TTL MERGES');
+      if (currentParts.length < 2 && !final && !ttlOnly) return undefined;
       if (replicatedHooks !== undefined && !await replicatedHooks.acquireMerge(metadata)) return undefined;
 
-      try {
+      const replacedParts: string[] = [];
+      const createdParts: PartMetadata[] = [];
+      const ttlPartitions = new Set<string>();
+      let mergePublishAttempted = false;
+      const writeMergedParts = async (): Promise<void> => {
         const ttlEvaluationTime = Date.now();
         const groups = new Map<string, {
           readonly partitionId: string;
@@ -4357,11 +4731,7 @@ export class MergeTreeStore {
         const tablePath = this.tablePath(database, table);
         for (const partName of Object.keys(activeDeleteMasks)) {
           const partPath = join(tablePath, partName);
-          const part = validatePartMetadata(
-            JSON.parse(await readFile(join(partPath, 'part.json'), 'utf8')) as unknown,
-            partName,
-            metadata.columns,
-          );
+          const part = await this.partMetadataAt(join(partPath, 'part.json'), partName);
           const groupKey = ttlOnly ? partName : part.partitionId;
           let group = groups.get(groupKey);
           if (group === undefined) {
@@ -4370,7 +4740,9 @@ export class MergeTreeStore {
           }
           group.parts.add(partName);
         }
-        for await (const block of this.scanBlocks(database, table)) {
+        const onlyParts = onlyPartition === undefined && !isChosen ? undefined : new Set(currentParts);
+        for await (const block of this.scanBlocks(database, table, undefined, undefined, undefined, undefined, undefined, undefined,
+          false, undefined, onlyParts)) {
           const groupKey = ttlOnly ? block.part : block.partitionId;
           let group = groups.get(groupKey);
           if (group === undefined) {
@@ -4397,99 +4769,114 @@ export class MergeTreeStore {
           }
         }
 
-        const replacedParts: string[] = [];
-        const nextParts: string[] = [];
-        const createdParts: PartMetadata[] = [];
-        const ttlPartitions = new Set<string>();
-        let mergePublishAttempted = false;
-        try {
-          for (const group of groups.values()) {
-            const partitionId = group.partitionId;
-            const partitionParts = [...group.parts];
-            const groupHasDeleteMask = partitionParts.some((partName) => activeDeleteMasks[partName] !== undefined);
-            const rowExpired = (row: Readonly<Record<string, ColumnValue>>): boolean =>
-              (metadata.ttlRules ?? []).some((rule) =>
-                this.tableTtlRuleEvaluator!.isExpired(rule, metadata.columns, row, ttlEvaluationTime),
-              );
-            const wholePartExpiry = ttlOnly && metadata.ttlOnlyDropParts
-              ? this.ttlExpiryForRows(metadata, group.rows, ttlEvaluationTime).allExpireAt : undefined;
-            const ttlDue = ttlOnly && (this.ttlNextAllowed.get(key)?.get(partitionId) ?? 0) <= ttlEvaluationTime &&
-              (metadata.ttlOnlyDropParts ? wholePartExpiry !== undefined && wholePartExpiry <= ttlEvaluationTime : group.rows.some(rowExpired));
-            const shouldMerge = ttlOnly ? ttlDue : partitionParts.length >= 2 ||
-              (final && (metadata.engine === 'ReplacingMergeTree' || metadata.engine === 'SummingMergeTree' ||
-                metadata.engine === 'CollapsingMergeTree' || metadata.engine === 'VersionedCollapsingMergeTree' ||
-                metadata.engine === 'CoalescingMergeTree' || metadata.engine === 'AggregatingMergeTree' ||
-                hasTableTtl || groupHasDeleteMask) &&
-                partitionParts.length === 1);
-            if (!shouldMerge) {
-              nextParts.push(...partitionParts);
-              continue;
-            }
-            replacedParts.push(...partitionParts);
-            if (ttlOnly) ttlPartitions.add(partitionId);
-            const mergedRows = metadata.engine === 'ReplacingMergeTree'
-              ? deduplicateReplacingRows(metadata, group.rows)
-              : metadata.engine === 'SummingMergeTree'
-                ? sumSummingRows(metadata, group.rows, true)
-                : metadata.engine === 'CollapsingMergeTree'
-                  ? collapseCollapsingRows(metadata, group.rows)
-                  : metadata.engine === 'VersionedCollapsingMergeTree'
-                    ? collapseVersionedCollapsingRows(metadata, group.rows)
-                    : metadata.engine === 'CoalescingMergeTree'
-                      ? coalesceRows(metadata, group.rows)
-                      : metadata.engine === 'AggregatingMergeTree'
-                        ? aggregateRows(metadata, group.rows)
-                      : group.rows;
-            const ttlRules = this.actionStopped(key, 'TTL MERGES') ? [] : metadata.ttlRules ?? [];
-            if (ttlRules.length > 0 && this.tableTtlRuleEvaluator === undefined) {
-              throw new Error('A table TTL evaluator is required to merge a table with TTL rules');
-            }
-            const rows = ttlRules.length === 0
-              ? mergedRows
-              : mergedRows.filter((row) => !ttlRules.some((rule) =>
-                this.tableTtlRuleEvaluator!.isExpired(rule, metadata.columns, row, ttlEvaluationTime),
-              ));
-            rows.sort((left, right) => compareRows(left, right, tableSortingKey(metadata)));
-            if (rows.length === 0) continue;
-            assignJsonPathLayouts(metadata.columns, rows, true);
-            const { identity, appliedMutationCutoff } = await this.allocateMergedPartIdentity(
-              database,
-              table,
-              [...group.parts],
-              metadata.columns,
-            );
-            const mergedPart = await this.writePart(
-              metadata,
-              rows,
-              partitionId,
-              identity,
-              replicatedHooks !== undefined,
-              appliedMutationCutoff,
-            );
-            createdParts.push(mergedPart);
-            nextParts.push(mergedPart.name);
+        for (const group of groups.values()) {
+          const partitionId = group.partitionId;
+          const partitionParts = [...group.parts];
+          const groupedTime = ttlOnly && partitionParts.length === 1 && groupTtls(metadata).length > 0
+            ? groupedUntil(metadata, await this.readPartMetadata(metadata, partitionParts[0]!)) : undefined;
+          const rowExpired = (row: Readonly<Record<string, ColumnValue>>): boolean =>
+            (metadata.ttlRules ?? []).some((rule) =>
+              this.tableTtlRuleEvaluator!.isExpired(rule, metadata.columns, row, ttlEvaluationTime),
+            ) || groupedTime !== undefined && this.hasRowsToGroup(metadata, row, ttlEvaluationTime, groupedTime) || withoutExpiredValues(metadata, row, ttlEvaluationTime, this.columnTtlTools()) !== undefined;
+          const wholePartExpiry = ttlOnly && metadata.ttlOnlyDropParts
+            ? this.ttlExpiryForRows(metadata, group.rows, ttlEvaluationTime, groupedTime).allExpireAt : undefined;
+          const ttlDue = ttlOnly && (this.ttlNextAllowed.get(key)?.get(partitionId) ?? 0) <= ttlEvaluationTime &&
+            (metadata.ttlOnlyDropParts ? wholePartExpiry !== undefined && wholePartExpiry <= ttlEvaluationTime : group.rows.some(rowExpired));
+          // As in ClickHouse, FINAL also writes the only part of a partition again.
+          const shouldMerge = ttlOnly ? ttlDue : partitionParts.length >= 2 || final &&
+            (options.skipMerged !== true || ((await this.readPartMetadata(metadata, partitionParts[0]!)).level ?? 0) === 0 || group.rows.some(rowExpired));
+          if (!shouldMerge) continue;
+          replacedParts.push(...partitionParts);
+          if (ttlOnly) ttlPartitions.add(partitionId);
+          const mergedRows = metadata.engine === 'ReplacingMergeTree'
+            ? deduplicateReplacingRows(metadata, group.rows, options.cleanup)
+            : metadata.engine === 'SummingMergeTree'
+              ? sumSummingRows(metadata, group.rows, true)
+              : metadata.engine === 'CollapsingMergeTree'
+                ? collapseCollapsingRows(metadata, group.rows)
+                : metadata.engine === 'VersionedCollapsingMergeTree'
+                  ? collapseVersionedCollapsingRows(metadata, group.rows)
+                  : metadata.engine === 'CoalescingMergeTree'
+                    ? coalesceRows(metadata, group.rows)
+                    : metadata.engine === 'AggregatingMergeTree'
+                      ? aggregateRows(metadata, group.rows)
+                    : group.rows;
+          const ttlRules = this.actionStopped(key, 'TTL MERGES') ? [] : metadata.ttlRules ?? [];
+          if (ttlRules.length > 0 && this.tableTtlRuleEvaluator === undefined) {
+            throw new Error('A table TTL evaluator is required to merge a table with TTL rules');
           }
-          if (replacedParts.length === 0) return undefined;
-          if (this.actionStopped(key, 'MERGES') || ttlOnly && this.actionStopped(key, 'TTL MERGES') ||
-              expectedGeneration !== undefined && this.volumeMergesStopped) {
-            throw new Error('Cancelled merging parts. (ABORTED)');
+          let rows = ttlRules.length === 0
+            ? mergedRows
+            : mergedRows.filter((row) => !ttlRules.some((rule) =>
+              this.tableTtlRuleEvaluator!.isExpired(rule, metadata.columns, row, ttlEvaluationTime),
+            ));
+          if (hasTableTtl) rows = this.groupTtlRows(metadata, rows, ttlEvaluationTime);
+          if (hasTableTtl && hasColumnTtl(metadata)) {
+            rows.forEach((row, index) => { rows[index] = withoutExpiredValues(metadata, row, ttlEvaluationTime, this.columnTtlTools()) ?? row; });
           }
-          const ttlMerge = ttlOnly ? { partitions: [...ttlPartitions], time: Date.now() } : undefined;
-          if (replicatedHooks !== undefined) {
-            mergePublishAttempted = true;
-            await replicatedHooks.publishMerge(metadata, replacedParts, createdParts, ttlMerge);
-          }
-          await this.writeActiveParts(database, table, nextParts);
-          if (ttlMerge !== undefined) this.recordTtlMergeTime(key, metadata, ttlMerge);
-        } catch (error) {
-          if (!mergePublishAttempted) await this.removeParts(key, createdParts.map((part) => part.name));
-          throw error;
+          sortRows(rows, tableSortingKey(metadata));
+          if (deduplicateBy !== undefined) rows = distinctRows(rows, deduplicateBy);
+          if (rows.length === 0) continue;
+          assignJsonPathLayouts(metadata.columns, rows, true);
+          const { identity, appliedMutationCutoff } = await this.allocateMergedPartIdentity(
+            database,
+            table,
+            [...group.parts],
+            metadata.columns,
+          );
+          const mergedPart = await this.writePart(
+            metadata,
+            rows,
+            partitionId,
+            hasTableTtl ? { ...identity, ...groupedTtl(metadata, ttlEvaluationTime) } : identity,
+            appliedMutationCutoff,
+          );
+          createdParts.push(mergedPart);
         }
+      };
+      const publish = async (activeParts: readonly string[]): Promise<PartMetadata | undefined> => {
+        if (replacedParts.length === 0) return undefined;
+        if (this.actionStopped(key, 'MERGES') || ttlOnly && this.actionStopped(key, 'TTL MERGES') ||
+            expectedGeneration !== undefined && this.volumeMergesStopped) {
+          throw new Error('Cancelled merging parts. (ABORTED)');
+        }
+        const ttlMerge = ttlOnly ? { partitions: [...ttlPartitions], time: Date.now() } : undefined;
+        if (replicatedHooks !== undefined) {
+          mergePublishAttempted = true;
+          await replicatedHooks.publishMerge(metadata, replacedParts, createdParts, ttlMerge);
+        }
+        await this.writeActiveParts(database, table,
+          [...activeParts.filter((part) => !replacedParts.includes(part)), ...createdParts.map((part) => part.name)]);
+        if (ttlMerge !== undefined) this.recordTtlMergeTime(key, metadata, ttlMerge);
         return createdParts[0];
+      };
+      const giveUp = async (error: unknown): Promise<never> => {
+        if (!mergePublishAttempted || error instanceof NotPublishedError) await this.removeParts(key, createdParts.map((part) => part.name));
+        throw error;
+      };
+      if (isChosen && replicatedHooks === undefined) {
+        const written = writeMergedParts();
+        let finished: Promise<PartMetadata | undefined> | undefined;
+        const merge: BackgroundMerge = {
+          written: written.catch(() => {}),
+          finish: () => finished ??= written.then(async () => publish(await this.listActiveParts(database, table))).catch(giveUp)
+            .finally(() => { this.backgroundMerges.delete(key); }),
+        };
+        this.backgroundMerges.set(key, merge);
+        return merge;
+      }
+      try {
+        await writeMergedParts();
+        return await publish(allParts);
+      } catch (error) {
+        return await giveUp(error);
       } finally {
         if (replicatedHooks !== undefined) await replicatedHooks.releaseMerge(metadata);
       }
     });
+    if (started === undefined || !('finish' in started)) return started;
+    await started.written;
+    return this.withTableLock(key, started.finish, true);
   }
 
   async markRowsDeleted(
@@ -4505,7 +4892,7 @@ export class MergeTreeStore {
     const key = tableKey(database, table);
     this.assertTableAvailable(database, table);
     const initialMetadata = await this.describeTable(database, table);
-    if (initialMetadata.engine === 'Memory' || initialMetadata.engine === 'Join' || initialMetadata.engine === 'Set' ||
+    if (isMemoryEngine(initialMetadata.engine) || initialMetadata.engine === 'Join' || initialMetadata.engine === 'Set' ||
         initialMetadata.engine === 'Distributed' || initialMetadata.engine === 'Merge' || initialMetadata.engine === 'Null' || initialMetadata.engine === 'Alias' || initialMetadata.engine === 'GenerateRandom' ||
         initialMetadata.engine === 'ReplicatedMergeTree') {
       throw new Error('Lightweight deletes require a standalone MergeTree table');
@@ -4557,11 +4944,7 @@ export class MergeTreeStore {
       try {
         for (const [partName, rowOffsets] of deletedRowsByPart) {
           const partPath = join(tablePath, partName);
-          const part = validatePartMetadata(
-            JSON.parse(await readFile(join(partPath, 'part.json'), 'utf8')) as unknown,
-            partName,
-            metadata.columns,
-          );
+          const part = await this.partMetadataAt(join(partPath, 'part.json'), partName);
           const expectedBytes = Math.ceil(part.rows / 8);
           const previousMaskName = activeManifest?.deleteMasks?.[partName];
           const previousMask = previousMaskName === undefined
@@ -4613,8 +4996,10 @@ export class MergeTreeStore {
     mutate: (row: Readonly<Record<string, ColumnValue>>, metadata: TableMetadata) => RowMutationDecision,
     materialization?: MutationPartScope,
     virtualColumns: readonly string[] = [],
+    assigned?: ReadonlySet<string>,
   ): Promise<RowMutationResult> {
     this.assertOpen();
+    const control = currentQuery();
     const key = tableKey(database, table);
     this.assertTableAvailable(database, table);
     const initialMetadata = await this.describeTable(database, table);
@@ -4625,13 +5010,13 @@ export class MergeTreeStore {
       ? this.replicatedTableHooks
       : undefined;
     if (initialMetadata.engine === 'ReplicatedMergeTree' && replicatedHooks === undefined) {
-      throw new Error('ReplicatedMergeTree requires a configured Keeper runtime');
+      throw withoutKeeper();
     }
     if (replicatedHooks !== undefined) await replicatedHooks.acquireMutation(initialMetadata);
     try {
       return await this.withTableLock(key, async () => {
         this.assertTableAvailable(database, table);
-        if (materialization !== undefined && (this.volumeMergesStopped || this.actionStopped(key, 'MERGES'))) {
+        if (materialization !== undefined && this.backgroundWorkPaused(key)) {
           throw new Error('Table mutation is paused');
         }
         if (materialization !== undefined) this.assertTableMutationActive(key, materialization.id);
@@ -4641,7 +5026,7 @@ export class MergeTreeStore {
         }
         const jsonColumns = metadata.columns.filter((column) =>
           isJsonDataType(isNullableDataType(column.type) ? column.type.slice(9, -1) : column.type));
-        if (metadata.engine === 'Memory' || (metadata.engine === 'Join' && metadata.joinTable?.persistent === false)) {
+        if (isMemoryEngine(metadata.engine) || (metadata.engine === 'Join' && metadata.joinTable?.persistent === false)) {
           let affectedRows = 0;
           let changed = false;
           const updatedChunks: MemoryChunk[] = [];
@@ -4650,6 +5035,7 @@ export class MergeTreeStore {
             const changedJsonColumns = new Set<string>();
             const updatedRows: Record<string, ColumnValue>[] = [];
             for (let rowIndex = 0; rowIndex < chunk.rows.length; rowIndex += 1) {
+              if (control.tick()) await control.pause();
               const storedRow = chunk.rows[rowIndex];
               if (storedRow === undefined) throw new Error(`Memory chunk ${chunk.id} is missing row ${rowIndex}`);
               const row: Record<string, ColumnValue> = {};
@@ -4700,15 +5086,16 @@ export class MergeTreeStore {
         if (materialization !== undefined && manifest?.completedTtlMutations?.includes(materialization.id)) {
           return { affectedRows: 0, partsRewritten: 0 };
         }
-        if (materialization !== undefined && materialization.rowMutation === undefined && (metadata.ttlRules?.length ?? 0) === 0) {
+        if (materialization !== undefined && materialization.rowMutation === undefined && !hasTtl(metadata)) {
           throw new Error(`Cannot MATERIALIZE TTL as there is no TTL set for table ${database}.${table}`);
         }
         const allParts = await this.listActiveParts(database, table);
         const eligibleParts = materialization === undefined
           ? allParts
-          : await this.tableMutationParts(database, table, materialization, materialization.singlePart ? 2 : undefined);
-        const currentParts = materialization?.singlePart ? eligibleParts.slice(0, 1) : eligibleParts;
-        const lastMutationPart = !materialization?.singlePart || eligibleParts.length <= 1;
+          : await this.tableMutationParts(database, table, materialization, materialization.inSteps && replicatedHooks === undefined ? 2 : undefined);
+        const currentParts = !materialization?.inSteps ? eligibleParts :
+          replicatedHooks === undefined ? eligibleParts.slice(0, 1) : await this.mutationBatch(metadata, eligibleParts);
+        const lastMutationPart = currentParts.length === eligibleParts.length;
         if (materialization !== undefined) this.tableMutationRunning.set(key, { id: materialization.id, parts: currentParts });
         if (materialization?.finalizeOnly && eligibleParts.length > 0) return { affectedRows: 0, partsRewritten: 0 };
         if (currentParts.length === 0) {
@@ -4719,29 +5106,27 @@ export class MergeTreeStore {
           return { affectedRows: 0, partsRewritten: 0 };
         }
 
-        const rowsByPart = new Map<string, Record<string, ColumnValue>[]>(
-          currentParts.map((partName) => [partName, []]),
-        );
         const columns = virtualColumns.length === 0 ? undefined : [...metadata.columns.map((column) => column.name), ...virtualColumns];
-        for await (const block of this.scanBlocks(database, table, columns, undefined, undefined, undefined,
-          undefined, undefined, false, undefined, new Set(currentParts))) {
-          let partRows = rowsByPart.get(block.part);
-          if (partRows === undefined) {
-            partRows = [];
-            rowsByPart.set(block.part, partRows);
-          }
-          for (let rowIndex = 0; rowIndex < block.rowCount; rowIndex += 1) {
-            const row: Record<string, ColumnValue> = {};
-            for (const [name, values] of block.columns) {
-              const value = values[rowIndex];
-              if (value === undefined) {
-                throw new Error(`Part ${block.part} granule ${block.granule} is missing ${name} row ${rowIndex}`);
+        const readRows = async (partName: string): Promise<Record<string, ColumnValue>[]> => {
+          const partRows: Record<string, ColumnValue>[] = [];
+          for await (const block of this.scanBlocks(database, table, columns, undefined, undefined, undefined,
+            undefined, undefined, false, undefined, new Set([partName]))) {
+            const names = [...block.columns.keys()];
+            const values = [...block.columns.values()];
+            for (let rowIndex = 0; rowIndex < block.rowCount; rowIndex += 1) {
+              const row: Record<string, ColumnValue> = {};
+              for (let index = 0; index < names.length; index += 1) {
+                const value = values[index]![rowIndex];
+                if (value === undefined) {
+                  throw new Error(`Part ${block.part} granule ${block.granule} is missing ${names[index]} row ${rowIndex}`);
+                }
+                row[names[index]!] = value;
               }
-              row[name] = value;
+              partRows.push(row);
             }
-            partRows.push(row);
           }
-        }
+          return partRows;
+        };
 
         let affectedRows = 0;
         const replacedParts: string[] = [];
@@ -4750,19 +5135,27 @@ export class MergeTreeStore {
         let replicationPublishAttempted = false;
         let replicationLogSequence: number | undefined;
         let rewriteVersion: number | undefined = materialization?.cutoff;
+        let replicatedVersion: number | undefined;
         try {
           for (const partName of currentParts) {
-            if (materialization !== undefined) this.assertTableMutationActive(key, materialization.id);
-            const partRows = rowsByPart.get(partName);
-            if (partRows === undefined) throw new Error(`Active part ${partName} could not be read`);
+            if (materialization !== undefined) {
+              this.assertTableMutationActive(key, materialization.id);
+              const running = this.tableMutationRunning.get(key);
+              if (running !== undefined) running.current = partName;
+            }
+            const partRows = await readRows(partName);
+            const appliesTtl = materialization !== undefined && materialization.rowMutation === undefined;
+            const groupsRows = appliesTtl && !metadata.materializeTtlRecalculateOnly && groupTtls(metadata).length > 0;
             const wholePartTtl = materialization !== undefined && materialization.rowMutation === undefined && metadata.ttlOnlyDropParts &&
-              metadata.ttlRules?.length === 1 && metadata.ttlRules[0]?.condition === undefined;
+              metadata.ttlRules?.length === 1 && metadata.ttlRules[0]?.condition === undefined && !hasColumnTtl(metadata);
             const dropWholePart = wholePartTtl && !metadata.materializeTtlRecalculateOnly && partRows.length > 0 &&
               partRows.every((row) => this.tableTtlRuleEvaluator!.isExpired(metadata.ttlRules![0]!, metadata.columns, row, Date.now()));
             let changed = materialization !== undefined;
             const changedJsonColumns = new Set<string>();
-            const updatedRows: Record<string, ColumnValue>[] = [];
+            const affectedBefore = affectedRows;
+            let updatedRows: Record<string, ColumnValue>[] = [];
             for (let rowIndex = 0; rowIndex < partRows.length; rowIndex += 1) {
+              if (control.tick()) await control.pause();
               const row = partRows[rowIndex];
               if (row === undefined) throw new Error(`Part ${partName} is missing row ${rowIndex}`);
               const decision: RowMutationDecision = wholePartTtl
@@ -4784,6 +5177,15 @@ export class MergeTreeStore {
               if (!rowsEqual(row, updated, metadata.columns)) changed = true;
               updatedRows.push(updated);
             }
+            const isUntouched = !appliesTtl && affectedRows === affectedBefore;
+            // The TTL of columns changes nothing else in a part.
+            const written = appliesTtl && !hasRowTtl(metadata)
+              ? new Set(metadata.columns.flatMap((column) => column.ttlExpression === undefined ? [] : [column.name])) : assigned;
+            const mutationTime = Date.now();
+            if (groupsRows) {
+              updatedRows = this.groupTtlRows(metadata, updatedRows, mutationTime)
+                .map((row) => withoutExpiredValues(metadata, row, mutationTime, this.columnTtlTools()) ?? row);
+            }
 
             if (!changed) {
               nextParts.push(partName);
@@ -4791,11 +5193,7 @@ export class MergeTreeStore {
             }
             replacedParts.push(partName);
             const partPath = join(this.tablePath(database, table), partName);
-            const partMetadata = validatePartMetadata(
-              JSON.parse(await readFile(join(partPath, 'part.json'), 'utf8')) as unknown,
-              partName,
-              metadata.columns,
-            );
+            const partMetadata = await this.partMetadataAt(join(partPath, 'part.json'), partName);
             let identity: PartIdentity;
             if (replicatedHooks === undefined) {
               identity = await this.allocateRewrittenPartIdentity(database, table, partMetadata, rewriteVersion);
@@ -4811,31 +5209,37 @@ export class MergeTreeStore {
                   dataVersion: 0,
                 };
               }
-              identity = {
-                ...baseIdentity,
-                dataVersion: await replicatedHooks.allocateDataVersion(metadata),
-              };
+              replicatedVersion ??= await replicatedHooks.allocateDataVersion(metadata);
+              identity = { ...baseIdentity, dataVersion: replicatedVersion };
+            }
+            if (partMetadata.groupedTtl !== undefined || groupsRows) {
+              const groupedAgain = groupsRows ? groupedTtl(metadata, mutationTime).groupedTtl : undefined;
+              // The new values of an UPDATE can let other rows expire.
+              identity = { ...identity, groupedTtl: groupedAgain ?? (appliesTtl ||
+                this.changesTtlTime(metadata, partRows, updatedRows, mutationTime) ? undefined : partMetadata.groupedTtl) };
             }
             if (updatedRows.length > 0) {
               const rowsByPartition = new Map<string, Record<string, ColumnValue>[]>();
+              const partitionIdOf = partitionIdReader(metadata);
               for (const updatedRow of updatedRows) {
-                const partitionId = partitionIdForRow(metadata, updatedRow);
+                const partitionId = partitionIdOf(updatedRow);
                 const partitionRows = rowsByPartition.get(partitionId) ?? [];
                 partitionRows.push(updatedRow);
                 rowsByPartition.set(partitionId, partitionRows);
               }
               for (const [partitionId, partitionRows] of rowsByPartition) {
-                partitionRows.sort((left, right) => compareRows(left, right, tableSortingKey(metadata)));
+                sortRows(partitionRows, tableSortingKey(metadata));
                 assignJsonPathLayouts(jsonColumns.filter((column) => changedJsonColumns.has(column.name)), partitionRows, false, true);
                 const appliedMutationCutoff = Math.max(partMetadata.appliedMutationCutoff ?? 0, materialization?.cutoff ?? 0);
-                const part = await this.writePart(metadata, partitionRows, partitionId, identity, false, appliedMutationCutoff);
+                const part = await this.writePart(metadata, partitionRows, partitionId, identity, appliedMutationCutoff,
+                  isUntouched || written !== undefined ? this.columnsLeftOut(metadata, partMetadata, isUntouched ? new Set() : written!) : undefined);
                 createdParts.push(part);
                 nextParts.push(part.name);
               }
             }
           }
           if (replacedParts.length > 0) {
-            if (materialization !== undefined && (this.volumeMergesStopped || this.actionStopped(key, 'MERGES'))) {
+            if (materialization !== undefined && this.backgroundWorkPaused(key)) {
               throw new Error('Table mutation is paused');
             }
             if (materialization !== undefined) this.assertTableMutationActive(key, materialization.id);
@@ -4851,7 +5255,7 @@ export class MergeTreeStore {
             if (metadata.engine === 'Join') this.invalidateJoinTable(key);
           }
         } catch (error) {
-          if (!replicationPublishAttempted) {
+          if (!replicationPublishAttempted || error instanceof NotPublishedError) {
             await this.removeParts(key, createdParts.map((part) => part.name));
           }
           throw error;
@@ -4870,8 +5274,8 @@ export class MergeTreeStore {
     rows: readonly Readonly<Record<string, ColumnValue>>[],
     partitionId?: string,
     identity?: PartIdentity,
-    replaceExistingInactive = false,
     appliedMutationCutoff?: number,
+    omitted: ReadonlySet<string> = new Set(),
   ): Promise<PartMetadata> {
     if (rows.length === 0) throw new Error('Cannot write an empty part');
     const expectedPartitionId = partitionIdForRows(metadata, rows);
@@ -4899,7 +5303,7 @@ export class MergeTreeStore {
     const partition = partitionInfoForRows(metadata, rows);
     const partName = formatPartName(partition.partitionName, partIdentity);
     const ttlCache = this.ttlCache(metadata);
-    const ttlExpiry = ttlCache === undefined ? undefined : this.ttlExpiryForRows(metadata, rows, Date.now());
+    const ttlExpiry = ttlCache === undefined ? undefined : this.ttlExpiryForRows(metadata, rows, Date.now(), groupedUntil(metadata, partIdentity));
     const tablePath = this.tablePath(metadata.database, metadata.name);
     const temporaryPath = join(tablePath, `.tmp-${id}`);
     const partPath = join(tablePath, partName);
@@ -4908,17 +5312,20 @@ export class MergeTreeStore {
     const indexesPath = join(temporaryPath, 'indexes');
     const nativeLayout = canWriteNativePart(metadata);
     const nativeFiles = new Map<string, { readonly data: Buffer; readonly uncompressedData?: Buffer }>();
+    const writes = new FileWrites();
     if (nativeLayout) {
-      await mkdir(temporaryPath, { recursive: true });
+      await makeDirectory(temporaryPath);
     } else {
-      await mkdir(columnPath, { recursive: true });
-      await mkdir(marksPath, { recursive: true });
-      if (metadata.skipIndexes.length > 0) await mkdir(indexesPath, { recursive: true });
+      await makeDirectory(columnPath);
+      await makeDirectory(marksPath);
+      if (metadata.skipIndexes.length > 0) await makeDirectory(indexesPath);
     }
 
     try {
-      for (const column of metadata.columns) {
-        if (column.defaultKind === 'ALIAS') continue;
+      const writtenColumns = metadata.columns.filter((column) => column.defaultKind !== 'ALIAS' && !omitted.has(column.name));
+      const control = currentQuery();
+      for (const column of writtenColumns) {
+        await control.rest();
         const storageName = column.storageName ?? column.name;
         const values = mapPreservingFloatBits(rows, (row) => {
           const value = row[column.name];
@@ -4931,6 +5338,7 @@ export class MergeTreeStore {
           metadata.indexGranularity,
           column.codec,
           nativeLayout ? 'native' : 'clickhouse',
+          nativeLayout,
         );
         const dataName = `${storageName}.bin`;
         const marksName = `${storageName}.mrk`;
@@ -4938,20 +5346,20 @@ export class MergeTreeStore {
         const marksPathForColumn = nativeLayout
           ? join(temporaryPath, marksName)
           : join(marksPath, marksName);
-        await writeFile(dataPath, encoded.data);
+        await writes.add(dataPath, encoded.data);
         const markData = nativeLayout
           ? encodeNativeColumnMarks(encoded.marks)
           : Buffer.from(JSON.stringify(encoded.marks), 'utf8');
-        await writeFile(marksPathForColumn, markData);
+        await writes.add(marksPathForColumn, markData);
         if (nativeLayout) {
           nativeFiles.set(dataName, {
             data: encoded.data,
-            uncompressedData: Buffer.concat(values.map((value) => encodeNativeValue(column.type, value))),
+            uncompressedData: encoded.uncompressedData!,
           });
           nativeFiles.set(marksName, { data: markData });
         }
         if (encoded.nullMap !== undefined) {
-          await writeFile(join(columnPath, `${storageName}.null.bin`), encoded.nullMap);
+          await writes.add(join(columnPath, `${storageName}.null.bin`), encoded.nullMap);
         }
       }
 
@@ -4979,20 +5387,18 @@ export class MergeTreeStore {
             })),
           bigintJsonReplacer,
         ), 'utf8');
-      await writeFile(primaryIndexPath, primaryIndex);
+      await writes.add(primaryIndexPath, primaryIndex);
       if (nativeLayout) {
         nativeFiles.set('primary.idx', { data: primaryIndex });
-        const columnsText = renderNativeColumnsFile(metadata.columns);
+        const columnsText = renderNativeColumnsFile(writtenColumns);
         const countText = Buffer.from(`${rows.length}\n`, 'utf8');
         const partitionData = Buffer.alloc(0);
         nativeFiles.set('columns.txt', { data: columnsText });
         nativeFiles.set('count.txt', { data: countText });
         nativeFiles.set('partition.dat', { data: partitionData });
-        await Promise.all([
-          writeFile(join(temporaryPath, 'columns.txt'), columnsText),
-          writeFile(join(temporaryPath, 'count.txt'), countText),
-          writeFile(join(temporaryPath, 'partition.dat'), partitionData),
-        ]);
+        await writes.add(join(temporaryPath, 'columns.txt'), columnsText);
+        await writes.add(join(temporaryPath, 'count.txt'), countText);
+        await writes.add(join(temporaryPath, 'partition.dat'), partitionData);
       }
 
       const primaryKeyMax = integerPrimaryKeyMaximum(metadata, rows);
@@ -5003,9 +5409,7 @@ export class MergeTreeStore {
         uuid: id,
         rows: rows.length,
         createdAt: new Date().toISOString(),
-        columns: metadata.columns
-          .filter((column) => column.defaultKind !== 'ALIAS')
-          .map((column) => column.storageName ?? column.name),
+        columns: writtenColumns.map((column) => column.storageName ?? column.name),
         partitionId: expectedPartitionId,
         partition: partition.partition,
         partitionName: partition.partitionName,
@@ -5014,27 +5418,31 @@ export class MergeTreeStore {
         level: partIdentity.level,
         dataVersion: partIdentity.dataVersion,
         ...(appliedMutationCutoff === undefined || appliedMutationCutoff === 0 ? {} : { appliedMutationCutoff }),
+        ...(partIdentity.groupedTtl === undefined ? {} : { groupedTtl: partIdentity.groupedTtl }),
         ...(primaryKeyMax === undefined ? {} : { primaryKeyMax }),
         ...(primaryKeyFloatOrder === undefined ? {} : { primaryKeyFloatOrder }),
       };
       const partMetadataText = Buffer.from(JSON.stringify(partMetadata, bigintJsonReplacer), 'utf8');
-      await writeFile(join(temporaryPath, 'part.json'), partMetadataText);
+      await writes.add(join(temporaryPath, 'part.json'), partMetadataText);
       if (nativeLayout) {
         nativeFiles.set('part.json', { data: partMetadataText });
-        await writeFile(join(temporaryPath, 'checksums.txt'), renderNativeChecksums(nativeFiles));
+        await writes.add(join(temporaryPath, 'checksums.txt'), renderNativeChecksums(nativeFiles));
       }
-      if (replaceExistingInactive && await isDirectory(partPath)) {
+      await writes.finish();
+      // A crash can have left a part that was never recorded as active.
+      if (await isDirectory(partPath)) {
         if (await this.hasActivePart(metadata.database, metadata.name, partName)) {
-          throw new Error(`Merge output part ${partName} is already active`);
+          throw new Error(`Part ${partName} is already active`);
         }
         await rm(partPath, { recursive: true, force: true });
       }
-      await rename(temporaryPath, partPath);
+      await renamePath(temporaryPath, partPath);
       ttlCache?.parts.set(partName, {
         partitionId: expectedPartitionId, expiresAt: ttlExpiry?.expiresAt, allExpireAt: ttlExpiry?.allExpireAt,
       });
       return partMetadata;
     } catch (error) {
+      await writes.finish().catch(() => {});
       await rm(temporaryPath, { recursive: true, force: true });
       throw error;
     }
@@ -5045,10 +5453,7 @@ export class MergeTreeStore {
     const manifest = await this.readActivePartsManifest(database, table);
     if (manifest !== undefined) return [...manifest.parts];
     const entries = await readdir(tablePath, { withFileTypes: true });
-    return entries
-      .filter((entry) => entry.isDirectory() && isValidPartName(entry.name))
-      .map((entry) => entry.name)
-      .sort();
+    return sortPartNames(entries.filter((entry) => entry.isDirectory() && isValidPartName(entry.name)).map((entry) => entry.name));
   }
 
   private async readActivePartsManifest(
@@ -5057,7 +5462,10 @@ export class MergeTreeStore {
   ): Promise<ActivePartsMetadata | undefined> {
     const manifestPath = join(this.tablePath(database, table), 'active_parts.json');
     try {
-      const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+      const data = await this.files.read(manifestPath);
+      const known = this.activePartsManifests.get(manifestPath);
+      if (known !== undefined && (known.data === data || known.data.equals(data))) return known.manifest;
+      const manifest = JSON.parse(data.toString('utf8')) as {
         readonly formatVersion?: unknown;
         readonly parts?: unknown;
         readonly deduplicationKeys?: unknown;
@@ -5067,12 +5475,12 @@ export class MergeTreeStore {
       if (manifest.formatVersion !== 1 || !Array.isArray(manifest.parts)) {
         throw new Error(`Invalid active parts manifest for ${database}.${table}`);
       }
-      const parts = manifest.parts.map((name) => {
+      const parts = sortPartNames(manifest.parts.map((name) => {
         if (typeof name !== 'string' || !isValidPartName(name)) {
           throw new Error(`Invalid part name in ${database}.${table} manifest`);
         }
         return name;
-      });
+      }));
       if (new Set(parts).size !== parts.length) {
         throw new Error(`Duplicate part name in ${database}.${table} manifest`);
       }
@@ -5093,14 +5501,15 @@ export class MergeTreeStore {
           throw new Error(`Invalid delete masks in ${database}.${table} manifest`);
         }
         deleteMasks = {};
+        const known = new Set(parts);
         for (const [partName, fileName] of Object.entries(manifest.deleteMasks)) {
-          if (!parts.includes(partName) || !isValidDeleteMaskFileName(fileName)) {
+          if (!known.has(partName) || !isValidDeleteMaskFileName(fileName)) {
             throw new Error(`Invalid delete mask reference in ${database}.${table} manifest`);
           }
           deleteMasks[partName] = fileName;
         }
       }
-      return {
+      const result: ActivePartsMetadata = deepFreeze({
         formatVersion: 1,
         parts,
         ...(manifest.deduplicationKeys === undefined
@@ -5108,11 +5517,19 @@ export class MergeTreeStore {
           : { deduplicationKeys: manifest.deduplicationKeys as string[] }),
         ...(deleteMasks === undefined || Object.keys(deleteMasks).length === 0 ? {} : { deleteMasks }),
         ...(manifest.completedTtlMutations === undefined ? {} : { completedTtlMutations: manifest.completedTtlMutations as string[] }),
-      };
+      });
+      this.keepManifest(manifestPath, data, result);
+      return result;
     } catch (error) {
       if (isNodeError(error) && error.code === 'ENOENT') return undefined;
       throw error;
     }
+  }
+
+  private keepManifest(path: string, data: Buffer, manifest: ActivePartsMetadata): void {
+    this.activePartsManifests.delete(path);
+    this.activePartsManifests.set(path, { data, manifest });
+    if (this.activePartsManifests.size > MAX_KNOWN_MANIFESTS) this.activePartsManifests.delete(this.activePartsManifests.keys().next().value!);
   }
 
   private async writeActiveParts(
@@ -5148,17 +5565,21 @@ export class MergeTreeStore {
       }
       deleteMasks[partName] = fileName;
     }
-    const manifest: ActivePartsMetadata = {
+    const manifest: ActivePartsMetadata = deepFreeze({
       formatVersion: 1,
-      parts,
+      // The order of the parts is the order of their rows, also for engines that keep the last one.
+      parts: sortPartNames(parts),
       ...(deduplicationKeys.length === 0 ? {} : { deduplicationKeys }),
       ...(Object.keys(deleteMasks).length === 0 ? {} : { deleteMasks }),
       ...((previous?.completedTtlMutations?.length ?? 0) === 0 && completedTableMutation === undefined ? {} : {
         completedTtlMutations: [...new Set([...(previous?.completedTtlMutations ?? []),
           ...(completedTableMutation === undefined ? [] : [completedTableMutation])])],
       }),
-    };
-    await writeJsonAtomic(join(this.tablePath(database, table), 'active_parts.json'), manifest);
+    });
+    const manifestPath = join(this.tablePath(database, table), 'active_parts.json');
+    const data = Buffer.from(JSON.stringify(manifest), 'utf8');
+    await writeAtomic(manifestPath, data);
+    this.keepManifest(manifestPath, data, manifest);
     await this.clearInactivePartMarkers(database, table, parts);
     if (this.ttlCaches.has(tableKey(database, table))) this.scheduleTtlCheck(database, table, 0);
   }
@@ -5216,11 +5637,11 @@ export class MergeTreeStore {
   private async markInactiveParts(database: string, table: string, parts: readonly string[]): Promise<void> {
     if (parts.length === 0) return;
     const directory = join(this.tablePath(database, table), INACTIVE_PARTS_DIRECTORY);
-    await mkdir(directory, { recursive: true });
+    await makeDirectory(directory);
     const markedAt = String(Date.now());
     for (const part of parts) {
       try {
-        await writeFile(this.inactivePartMarkerPath(database, table, part), markedAt, { flag: 'wx' });
+        await writeData(this.inactivePartMarkerPath(database, table, part), markedAt, 'wx');
       } catch (error) {
         if (!isNodeError(error) || error.code !== 'EEXIST') throw error;
       }
@@ -5229,9 +5650,17 @@ export class MergeTreeStore {
   }
 
   private async clearInactivePartMarkers(database: string, table: string, parts: readonly string[]): Promise<void> {
-    await Promise.all(parts.map((part) =>
-      rm(this.inactivePartMarkerPath(database, table, part), { force: true }),
-    ));
+    let markers: readonly Dirent[];
+    try {
+      markers = await this.files.list(join(this.tablePath(database, table), INACTIVE_PARTS_DIRECTORY));
+    } catch (error) {
+      if (isNodeError(error) && error.code === 'ENOENT') return;
+      throw error;
+    }
+    if (markers.length === 0) return;
+    const marked = new Set(markers.map((marker) => marker.name));
+    await Promise.all(parts.filter((part) => marked.has(part))
+      .map((part) => rm(this.inactivePartMarkerPath(database, table, part), { force: true })));
   }
 
   private scheduleInactivePartCleanup(
@@ -5279,7 +5708,14 @@ export class MergeTreeStore {
           await rm(join(directory, entry.name), { force: true });
           continue;
         }
-        const markedAt = Number(await readFile(join(directory, entry.name), 'utf8'));
+        let markedAt: number;
+        try {
+          markedAt = Number(await readFile(join(directory, entry.name), 'utf8'));
+        } catch (error) {
+          // The last reader has just removed the part.
+          if (isNodeError(error) && error.code === 'ENOENT') continue;
+          throw error;
+        }
         if (!Number.isSafeInteger(markedAt) || markedAt < 0) {
           throw new Error(`Invalid inactive part timestamp for ${database}.${table}.${entry.name}`);
         }
@@ -5288,7 +5724,7 @@ export class MergeTreeStore {
         else nextCleanupDelay = Math.min(nextCleanupDelay ?? remaining, remaining);
       }
       if (expiredParts.length > 0) await this.deleteWhenReadersFinish(key, expiredParts);
-    });
+    }, true);
     if (nextCleanupDelay !== undefined) {
       this.scheduleInactivePartCleanup(database, table, nextCleanupDelay);
     }
@@ -5314,11 +5750,11 @@ export class MergeTreeStore {
   }
 
   private ttlCache(metadata: TableMetadata): TtlTableCache | undefined {
-    if ((metadata.ttlRules?.length ?? 0) === 0 || this.tableTtlRuleEvaluator?.expiresAt === undefined) {
+    if (!hasTtl(metadata) || this.tableTtlRuleEvaluator?.expiresAt === undefined) {
       return undefined;
     }
     const key = tableKey(metadata.database, metadata.name);
-    const signature = JSON.stringify([metadata.ttlRules, metadata.columns]);
+    const signature = JSON.stringify([rowTtlText(metadata), metadata.columns]);
     const existing = this.ttlCaches.get(key);
     if (existing?.signature === signature) return existing;
     const cache: TtlTableCache = { signature, parts: new Map() };
@@ -5328,7 +5764,7 @@ export class MergeTreeStore {
 
   private recordTtlMergeTime(key: string, metadata: TableMetadata, ttl: ReplicatedTtlMerge): void {
     const allowed = this.ttlNextAllowed.get(key) ?? new Map<string, number>();
-    const next = ttl.time + (metadata.mergeWithTtlTimeout ?? 14_400) * 1000;
+    const next = ttl.time + (metadata.mergeWithTtlTimeout ?? DEFAULT_TTL_MERGE_TIMEOUT) * 1000;
     for (const partition of ttl.partitions) allowed.set(partition, Math.max(allowed.get(partition) ?? 0, next));
     this.ttlNextAllowed.set(key, allowed);
   }
@@ -5336,7 +5772,7 @@ export class MergeTreeStore {
   private async loadTableMutations(database: string, table: string): Promise<void> {
     let data: string;
     try {
-      data = await readFile(join(this.tablePath(database, table), 'ttl_mutations.json'), 'utf8');
+      data = await this.files.text(join(this.tablePath(database, table), 'ttl_mutations.json'));
     } catch (error) {
       if (isNodeError(error) && error.code === 'ENOENT') return;
       throw error;
@@ -5363,10 +5799,7 @@ export class MergeTreeStore {
     const metadata = await this.describeTable(database, table);
     const parts: string[] = [];
     for (const name of await this.listActiveParts(database, table)) {
-      const part = validatePartMetadata(
-        JSON.parse(await readFile(join(this.tablePath(database, table), name, 'part.json'), 'utf8')) as unknown,
-        name, metadata.columns,
-      );
+      const part = await this.partMetadataAt(join(this.tablePath(database, table), name, 'part.json'), name);
       const identity = partIdentityFromMetadata(part);
       if (identity === undefined ? !mutation.legacyParts?.includes(name) : identity.maxBlockNumber >= mutation.cutoff) continue;
       if ((part.appliedMutationCutoff ?? 0) >= mutation.cutoff) continue;
@@ -5376,6 +5809,18 @@ export class MergeTreeStore {
       if (parts.length >= limit) break;
     }
     return parts;
+  }
+
+  /** The parts of a replicated table that a mutation rewrites next. Every step has fixed costs in Keeper. */
+  private async mutationBatch(metadata: TableMetadata, names: readonly string[]): Promise<readonly string[]> {
+    let bytes = 0;
+    for (const [index, name] of names.entries()) {
+      const path = join(this.tablePath(metadata.database, metadata.name), name);
+      const part = await this.partMetadataAt(join(path, 'part.json'), name);
+      bytes += await this.partSize(path, part);
+      if (index > 0 && bytes > MUTATION_BATCH_BYTES || index >= MUTATION_BATCH_PARTS) return names.slice(0, index);
+    }
+    return names;
   }
 
   private clearTableMutationTimer(key: string): void {
@@ -5391,17 +5836,17 @@ export class MergeTreeStore {
 
   private scheduleTableMutationForKey(key: string, delayMs = 0): void {
     const next = this.tableMutations.get(key)?.find((mutation) => mutation.finishedAt === undefined);
-    if (!this.opened || this.tableTtlRuleEvaluator === undefined || this.volumeMergesStopped ||
-        this.actionStopped(key, 'MERGES') || this.tableMutationRunning.has(key) ||
+    if (!this.opened || this.tableTtlRuleEvaluator === undefined || this.backgroundWorkPaused(key) ||
+        this.tableMutationRunning.has(key) ||
         this.tableMutationTimers.has(key) || next === undefined || this.cancelledTableMutations.get(key)?.has(next.id) ||
         (next.rowMutation !== undefined && this.tableMutationExecutor === undefined)) return;
     const timer = setTimeout(() => {
       this.tableMutationTimers.delete(key);
-      if (this.volumeMergesStopped || this.actionStopped(key, 'MERGES')) return;
+      if (this.backgroundWorkPaused(key)) return;
       const mutation = this.tableMutations.get(key)?.find((candidate) => candidate.finishedAt === undefined);
       if (mutation === undefined) return;
       this.tableMutationRunning.set(key, { id: mutation.id, parts: [] });
-      void withSessionTimeZone(undefined, () => this.runTableMutation(key))
+      void withSessionTimeZone(undefined, () => runInBackground(() => this.runTableMutation(key)))
         .catch((error: unknown) => this.onBackgroundError(error));
     }, delayMs);
     timer.unref();
@@ -5421,7 +5866,7 @@ export class MergeTreeStore {
         this.assertTableMutationActive(key, mutation.id);
         const parts = await this.tableMutationParts(database, table, mutation, 1);
         this.tableMutationRunning.set(key, { id: mutation.id, parts });
-        const scope: MutationPartScope = { ...mutation, singlePart: true };
+        const scope: MutationPartScope = { ...mutation, inSteps: true };
         if (parts.length === 0) {
           await this.mutateRows(database, table, () => ({ matched: false }), { ...scope, finalizeOnly: true });
           continue;
@@ -5434,7 +5879,10 @@ export class MergeTreeStore {
           await this.mutateRows(database, table, (row, metadata) => {
             const expired = !metadata.materializeTtlRecalculateOnly && (metadata.ttlRules ?? []).some((rule) =>
               this.tableTtlRuleEvaluator!.isExpired(rule, metadata.columns, row, now));
-            return expired ? { matched: true, row: null } : { matched: false };
+            if (expired) return { matched: true, row: null };
+            const updated = metadata.materializeTtlRecalculateOnly || groupTtls(metadata).length > 0 ? undefined :
+              withoutExpiredValues(metadata, row, now, this.columnTtlTools());
+            return updated === undefined ? { matched: false } : { matched: true, row: updated };
           }, scope);
         }
       }
@@ -5445,19 +5893,21 @@ export class MergeTreeStore {
         await this.writeTableMutations(database, table, updated);
         this.tableMutations.set(key, updated);
       });
+      this.replicatedTableHooks?.tableMutationFinished?.(database, table);
     } catch (error) {
       if (mutation !== undefined && !this.cancelledTableMutations.get(key)?.has(mutation.id) &&
           this.tableMutations.get(key)?.some((candidate) => candidate.id === mutation.id) &&
           (this.tableGenerations.get(key) ?? 0) === generation && this.tableMutations.has(key) &&
           !this.droppingTables.has(key) && !this.droppingDatabases.has(database) &&
-          !this.volumeMergesStopped && !this.actionStopped(key, 'MERGES')) {
+          !this.backgroundWorkPaused(key)) {
         retryDelay = 5000;
         await this.withTableLock(key, async () => {
           const current = this.tableMutations.get(key);
           if (current === undefined || mutation === undefined) return;
           const updated = current.map((candidate) => candidate.id === mutation.id ? {
-            ...candidate, failedAt: Date.now(), failedPart: this.tableMutationRunning.get(key)?.parts[0] ?? '',
-            failure: error instanceof Error ? error.message : String(error),
+            ...candidate, failedAt: Date.now(),
+            failedPart: this.tableMutationRunning.get(key)?.current ?? this.tableMutationRunning.get(key)?.parts[0] ?? '',
+            failure: failureText(error),
           } : candidate);
           await this.writeTableMutations(database, table, updated);
           this.tableMutations.set(key, updated);
@@ -5474,10 +5924,38 @@ export class MergeTreeStore {
     }
   }
 
+  /** Whether a row has expired for a rule with GROUP BY after the rows of its part have been grouped the last time. */
+  private hasRowsToGroup(metadata: TableMetadata, row: Readonly<Record<string, ColumnValue>>, now: number, groupedTime: number): boolean {
+    return groupTtls(metadata).some(({ expression }) => {
+      const expiry = this.tableTtlRuleEvaluator?.expiresAt?.({ expression }, metadata.columns, row, now);
+      return expiry !== undefined && expiry <= now && expiry > groupedTime;
+    });
+  }
+
+  private changesTtlTime(metadata: TableMetadata, before: readonly Record<string, ColumnValue>[], after: readonly Record<string, ColumnValue>[], now: number): boolean {
+    const times = (rows: readonly Record<string, ColumnValue>[]) => new Set(rows.map((row) => groupTtls(metadata)
+      .map(({ expression }) => this.tableTtlRuleEvaluator?.expiresAt?.({ expression }, metadata.columns, row, now)).join()));
+    const known = times(before);
+    return [...times(after)].some((time) => !known.has(time));
+  }
+
+  private groupTtlRows(metadata: TableMetadata, rows: Record<string, ColumnValue>[], now: number): Record<string, ColumnValue>[] {
+    if (groupTtls(metadata).length === 0) return rows;
+    if (this.tableTtlRuleEvaluator?.group === undefined) throw new Error('A table TTL evaluator is required for TTL rules with GROUP BY');
+    sortRows(rows, tableSortingKey(metadata));
+    return this.tableTtlRuleEvaluator.group(metadata, rows, now);
+  }
+
+  private columnTtlTools(): ColumnTtlTools {
+    if (this.tableTtlRuleEvaluator === undefined) throw new Error('A table TTL evaluator is required for columns with a TTL');
+    return { evaluator: this.tableTtlRuleEvaluator, defaults: this.defaultColumnResolver, equal: columnValuesEqual, emptyValue: defaultValueForType };
+  }
+
   private ttlExpiryForRows(
     metadata: TableMetadata,
     rows: readonly Readonly<Record<string, ColumnValue>>[],
     now: number,
+    groupedTime = -Infinity,
   ): TtlExpiry {
     const expiresAt = this.tableTtlRuleEvaluator?.expiresAt;
     if (expiresAt === undefined) return { expiresAt: undefined, allExpireAt: undefined };
@@ -5497,6 +5975,12 @@ export class MergeTreeStore {
           const expiry = expiresAt(rule, metadata.columns, row, now);
           if (expiry !== undefined) rowExpiry = Math.min(rowExpiry ?? expiry, expiry);
         }
+        for (const { expression } of groupTtls(metadata)) {
+          const expiry = expiresAt({ expression }, metadata.columns, row, now);
+          if (expiry !== undefined && expiry > groupedTime) rowExpiry = Math.min(rowExpiry ?? expiry, expiry);
+        }
+        const valueExpiry = hasColumnTtl(metadata) ? firstValueExpiry(metadata, row, now, this.columnTtlTools()) : undefined;
+        if (valueExpiry !== undefined) earliest = Math.min(earliest ?? valueExpiry, valueExpiry);
         if (rowExpiry === undefined) continue;
         earliest = Math.min(earliest ?? rowExpiry, rowExpiry);
         latest = Math.max(latest ?? rowExpiry, rowExpiry);
@@ -5601,7 +6085,7 @@ export class MergeTreeStore {
           }
           rows.push(row);
         }
-        const expiry = this.ttlExpiryForRows(metadata, rows, now);
+        const expiry = this.ttlExpiryForRows(metadata, rows, now, groupedUntil(metadata, await this.readPartMetadata(metadata, block.part)));
         const previous = entries.get(block.part);
         entries.set(block.part, {
           partitionId: block.partitionId,
@@ -5626,24 +6110,28 @@ export class MergeTreeStore {
     }
     if (due === undefined) return undefined;
     if (due > Date.now()) return due - Date.now();
-    await this.mergeParts(database, table, false, generation, true);
+    await runInBackground(() => this.mergeParts(database, table, false, generation, true));
     return 1000;
   }
 
   private scheduleMerge(database: string, table: string): void {
     const key = tableKey(database, table);
-    if (this.scheduledMerges.has(key) || this.volumeMergesStopped || this.actionStopped(key, 'MERGES')) return;
+    if (this.scheduledMerges.has(key) || this.backgroundWorkPaused(key)) return;
     this.scheduledMerges.add(key);
     const generation = this.tableGenerations.get(key) ?? 0;
     setImmediate(() => {
-      void this.mergeParts(database, table, false, generation)
+      void runInBackground(() => this.mergeParts(database, table, false, generation))
+        .then((merged) => { if (merged !== undefined) this.mergeAgain.add(key); })
         .catch((error: unknown) => {
           if (this.isCurrentBackgroundTable(database, key, generation) &&
-              !this.volumeMergesStopped && !this.actionStopped(key, 'MERGES')) this.onBackgroundError(error);
+              !this.backgroundWorkPaused(key)) this.onBackgroundError(error);
         })
         .finally(() => {
           this.scheduledMerges.delete(key);
+          // Merged parts can form a new group together with others.
+          const again = this.mergeAgain.delete(key);
           if (this.resumeScheduledMerges.delete(key)) this.resumeMerges(database, table);
+          else if (again && this.isCurrentBackgroundTable(database, key, generation)) this.scheduleMerge(database, table);
         });
     });
   }
@@ -5660,7 +6148,14 @@ export class MergeTreeStore {
     }
   }
 
-  private async withTableLock<T>(key: string, operation: () => Promise<T>): Promise<T> {
+  /** Takes several locks. Everyone has to take them in the same order, so the keys have to be sorted. */
+  private async withTableLocks<T>(keys: readonly string[], operation: () => Promise<T>): Promise<T> {
+    const [first, ...rest] = keys;
+    return first === undefined ? operation() : this.withTableLock(first, () => this.withTableLocks(rest, operation));
+  }
+
+  /** Runs an operation alone. Only those that leave the existing parts as they are may run besides a merge in the background. */
+  private async withTableLock<T>(key: string, operation: () => Promise<T>, besideMerge = false): Promise<T> {
     const previous = this.tableLocks.get(key) ?? Promise.resolve();
     let release: () => void = () => {};
     const current = new Promise<void>((resolveLock) => {
@@ -5670,6 +6165,8 @@ export class MergeTreeStore {
     this.tableLocks.set(key, tail);
     await previous;
     try {
+      // A merge reports its own errors.
+      if (!besideMerge) await this.backgroundMerges.get(key)?.finish().catch(() => {});
       return await operation();
     } finally {
       release();
@@ -5688,19 +6185,29 @@ export class MergeTreeStore {
   }
 
   private databasePath(database: string): string {
-    return join(this.root, validateIdentifier(database));
+    return join(this.root, escapeFileName(validateIdentifier(database)));
   }
 
   private tablePath(database: string, table: string): string {
-    return join(this.databasePath(database), validateIdentifier(table));
+    return join(this.databasePath(database), escapeFileName(validateIdentifier(table)));
+  }
+
+  private relativePath(path: string): string {
+    return relative(this.root, path);
+  }
+
+  /** The directory or file with the definition of an object, for the system tables. */
+  objectPath(database: string, name: string, kind: 'table' | 'view' | 'materializedView' = 'table'): string {
+    return kind === 'table' ? this.tablePath(database, name) : kind === 'view' ? this.viewPath(database, name)
+      : this.materializedViewPath(database, name);
   }
 
   private viewPath(database: string, name: string): string {
-    return join(this.databasePath(database), '.views', `${validateIdentifier(name)}.json`);
+    return join(this.databasePath(database), '.views', `${escapeFileName(validateIdentifier(name))}.json`);
   }
 
   private materializedViewPath(database: string, name: string): string {
-    return join(this.databasePath(database), '.materialized-views', `${validateIdentifier(name)}.json`);
+    return join(this.databasePath(database), '.materialized-views', `${escapeFileName(validateIdentifier(name))}.json`);
   }
 
   private assertOpen(): void {
@@ -5832,9 +6339,16 @@ function compareSortingNumbers(left: number, right: number): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
+const SURROGATE_OR_ABOVE = /[\ud800-\uffff]/;
+
 function compareStringBytes(left: ColumnValue, right: ColumnValue): number | undefined {
   if (!(typeof left === 'string' || left instanceof Uint8Array) ||
       !(typeof right === 'string' || right instanceof Uint8Array)) return undefined;
+  if (left === right) return 0;
+  // UTF-16 and UTF-8 only order text differently from the surrogates on.
+  if (typeof left === 'string' && typeof right === 'string' && !SURROGATE_OR_ABOVE.test(left) && !SURROGATE_OR_ABOVE.test(right)) {
+    return left < right ? -1 : 1;
+  }
   return Buffer.compare(Buffer.from(left), Buffer.from(right));
 }
 
@@ -6079,10 +6593,7 @@ function bound(keys: readonly ColumnValue[], value: ColumnValue, strictlyGreater
 }
 
 function compareStorageValues(left: ColumnValue, right: ColumnValue): number {
-  if (left === null || right === null) {
-    if (left === right) return 0;
-    throw new Error('Primary index keys cannot contain NULL');
-  }
+  if (left === null || right === null) return left === right ? 0 : left === null ? 1 : -1;
   if (Array.isArray(left) && Array.isArray(right)) {
     const length = Math.min(left.length, right.length);
     for (let index = 0; index < length; index += 1) {
@@ -6098,21 +6609,6 @@ function compareStorageValues(left: ColumnValue, right: ColumnValue): number {
   if (left < right) return -1;
   if (left > right) return 1;
   return 0;
-}
-
-async function readHandleRange(handle: FileHandle, start: number, end: number): Promise<Buffer> {
-  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
-    throw new Error(`Invalid column byte range ${start}..${end}`);
-  }
-  const length = end - start;
-  const buffer = Buffer.allocUnsafe(length);
-  let read = 0;
-  while (read < length) {
-    const result = await handle.read(buffer, read, length - read, start + read);
-    if (result.bytesRead === 0) throw new Error('Column data ended before the mark range was complete');
-    read += result.bytesRead;
-  }
-  return buffer;
 }
 
 function validateSamplingKeys(
@@ -6196,6 +6692,10 @@ function validateColumns(
     }
     const defaultKind = column.defaultKind ??
       (column.defaultExpression === undefined ? undefined : 'DEFAULT');
+    if ((column.ephemeral !== undefined && (column.ephemeral !== true || defaultKind !== 'ALIAS')) ||
+        [column.comment, column.codecText, column.ttlExpression, column.statistics].some((text) =>
+          text !== undefined && typeof text !== 'string') ||
+        (column.settings !== undefined && !isSettingList(column.settings))) throw new Error(`Invalid metadata of column ${name}`);
     if (
       defaultKind !== undefined && defaultKind !== 'DEFAULT' &&
       defaultKind !== 'MATERIALIZED' && defaultKind !== 'ALIAS'
@@ -6213,9 +6713,20 @@ function validateColumns(
       ...(column.codecExplicit === true ? { codecExplicit: true as const } : {}),
       ...(defaultKind === undefined ? {} : { defaultKind }),
       ...(column.defaultExpression === undefined ? {} : { defaultExpression: column.defaultExpression }),
-      ...(storageName === undefined ? {} : { storageName }),
+      ...(storageName === undefined ? /^\w+$/.test(name) ? {} : { storageName: specialStorageName(name) } : { storageName }),
+      ...(column.ephemeral === undefined ? {} : { ephemeral: column.ephemeral }),
+      ...(column.comment === undefined ? {} : { comment: column.comment }),
+      ...(column.codecText === undefined ? {} : { codecText: column.codecText }),
+      ...(column.ttlExpression === undefined ? {} : { ttlExpression: column.ttlExpression }),
+      ...(column.settings === undefined ? {} : { settings: column.settings }),
+      ...(column.statistics === undefined ? {} : { statistics: column.statistics }),
     };
   });
+}
+
+/** The name of the files of a column whose name has characters that a file name should not have. */
+function specialStorageName(name: string): string {
+  return '@' + Buffer.from(name, 'utf8').toString('hex');
 }
 
 function validateCompressionCodec(value: unknown): CompressionCodec {
@@ -6261,7 +6772,7 @@ function validateTableEngine(
     }
     return;
   }
-  if (engine === 'Memory' || engine === 'Join' || engine === 'Set' || engine === 'Dictionary' || engine === 'Merge' || engine === 'Null' || engine === 'Alias' || engine === 'GenerateRandom') {
+  if (isMemoryEngine(engine) || isLogEngine(engine) || engine === 'Join' || engine === 'Set' || engine === 'Dictionary' || engine === 'Merge' || engine === 'Null' || engine === 'Alias' || engine === 'GenerateRandom') {
     if (versionColumn !== undefined || deletedColumn !== undefined || summingColumns !== undefined ||
         signColumn !== undefined || coalescingColumns !== undefined) {
       throw new Error(`${engine} does not accept engine-specific columns`);
@@ -6373,16 +6884,6 @@ function validateTableEngine(
       column.defaultKind !== 'ALIAS' &&
       (simpleAggregateFunctionInfo(column.type) !== undefined || aggregateFunctionInfo(column.type) !== undefined),
     );
-    if (aggregateColumns.length === 0) {
-      throw new Error('AggregatingMergeTree requires at least one aggregate state column');
-    }
-    const sortingColumns = new Set(orderBy);
-    const aggregateColumnNames = new Set(aggregateColumns.map((column) => column.name));
-    for (const column of columns.values()) {
-      if (column.defaultKind === 'ALIAS' || sortingColumns.has(column.name) || partitionBy?.column === column.name ||
-          aggregateColumnNames.has(column.name)) continue;
-      throw new Error(`AggregatingMergeTree dimension column ${column.name} must be part of ORDER BY`);
-    }
     for (const column of aggregateColumns) {
       if (orderBy.includes(column.name)) {
         throw new Error(`AggregatingMergeTree column ${column.name} cannot be part of ORDER BY`);
@@ -6667,6 +7168,8 @@ function validateMinMaxIndexDefinitions(
       ...(type === 'minmax' ? {} : { type }),
       ...(index.parameter === undefined ? {} : { parameter: index.parameter }),
       ...(index.expression === undefined ? {} : { expression: index.expression }),
+      ...(index.expressionSql === undefined ? {} : { expressionSql: index.expressionSql }),
+      ...(index.typeSql === undefined ? {} : { typeSql: index.typeSql }),
       ...(legacyTextBloom ? { textBloom: index.textBloom! } : {}),
       ...(type !== 'text' ? {} : {
         textTokenizer: index.textTokenizer!, textTokenizerSql: index.textTokenizerSql!,
@@ -6743,6 +7246,7 @@ function validateTableMetadata(value: unknown): TableMetadata {
     readonly engine?: unknown;
     readonly joinTable?: unknown;
     readonly mergeTable?: unknown;
+    readonly bufferTable?: unknown;
     readonly aliasTable?: unknown;
     readonly randomTable?: unknown;
     readonly setPersistent?: unknown;
@@ -6764,7 +7268,9 @@ function validateTableMetadata(value: unknown): TableMetadata {
     readonly shardingKey?: unknown;
     readonly replicationPath?: unknown;
     readonly replicaName?: unknown;
+    readonly description?: unknown;
   };
+  const description = validateTableDescription(metadata.description);
   if (
     (metadata.formatVersion !== 1 && metadata.formatVersion !== 2 && metadata.formatVersion !== 3 &&
       metadata.formatVersion !== 4 && metadata.formatVersion !== 5 && metadata.formatVersion !== 6 &&
@@ -6791,7 +7297,8 @@ function validateTableMetadata(value: unknown): TableMetadata {
     engine !== 'SummingMergeTree' && engine !== 'CollapsingMergeTree' &&
     engine !== 'VersionedCollapsingMergeTree' && engine !== 'CoalescingMergeTree' &&
     engine !== 'AggregatingMergeTree' && engine !== 'Distributed' && engine !== 'Merge' && engine !== 'Null' && engine !== 'Alias' && engine !== 'GenerateRandom' &&
-    engine !== 'Memory' && engine !== 'Join' && engine !== 'Set' && engine !== 'Dictionary' && engine !== 'ReplicatedMergeTree'
+    engine !== 'Memory' && engine !== 'Join' && engine !== 'Set' && engine !== 'Dictionary' && engine !== 'ReplicatedMergeTree' &&
+    engine !== 'Buffer' && engine !== 'Log' && engine !== 'TinyLog' && engine !== 'StripeLog'
   ) {
     throw new Error('Invalid table engine in table metadata');
   }
@@ -6901,6 +7408,7 @@ function validateTableMetadata(value: unknown): TableMetadata {
   const columnsByName = new Map(columns.map((column) => [column.name, column]));
   const joinTable = validateJoinTableDefinition(engine, metadata.joinTable, columnsByName);
   const mergeTable = validateMergeTableDefinition(engine, metadata.mergeTable);
+  const bufferTable = validateBufferTable(engine, metadata.bufferTable);
   const aliasTable = validateAliasTableDefinition(engine, metadata.aliasTable);
   const randomTable = validateRandomTableDefinition(engine, metadata.randomTable);
   const setPersistent = validateSetPersistent(engine, metadata.setPersistent);
@@ -6926,7 +7434,7 @@ function validateTableMetadata(value: unknown): TableMetadata {
   const ttlUnmaterializedParts = metadata.ttlUnmaterializedParts;
   if (ttlUnmaterializedParts !== undefined && (!Array.isArray(ttlUnmaterializedParts) ||
       ttlUnmaterializedParts.some((part) => typeof part !== 'string' || !isValidPartName(part)) ||
-      new Set(ttlUnmaterializedParts).size !== ttlUnmaterializedParts.length || ttlRules === undefined)) {
+      new Set(ttlUnmaterializedParts).size !== ttlUnmaterializedParts.length || !hasRowTtl({ ttlRules, description: metadata.description as TableMetadata['description'] }))) {
     throw new Error('Invalid unmaterialized TTL parts in table metadata');
   }
   const partitionBy = metadata.formatVersion >= 5 && metadata.partitionBy !== undefined
@@ -6938,10 +7446,6 @@ function validateTableMetadata(value: unknown): TableMetadata {
   const orderBy = metadata.orderBy.map((column) => validateIdentifier(String(column)));
   for (const column of orderBy) {
     if (!knownColumns.has(column)) throw new Error(`Invalid ORDER BY column ${column} in table metadata`);
-    const definition = columnsByName.get(column);
-    if (definition !== undefined && isNullableValueType(definition.type)) {
-      throw new Error(`Nullable column ${column} cannot be used in ORDER BY or PRIMARY KEY`);
-    }
   }
   validateTableEngine(
     engine,
@@ -6981,6 +7485,7 @@ function validateTableMetadata(value: unknown): TableMetadata {
     engine,
     ...(joinTable === undefined ? {} : { joinTable }),
     ...(mergeTable === undefined ? {} : { mergeTable }),
+    ...(bufferTable === undefined ? {} : { bufferTable }),
     ...(aliasTable === undefined ? {} : { aliasTable }),
     ...(randomTable === undefined ? {} : { randomTable }),
     ...(setPersistent === undefined ? {} : { setPersistent }),
@@ -7012,13 +7517,13 @@ function validateTableMetadata(value: unknown): TableMetadata {
     ...(materializeTtlRecalculateOnly === undefined ? {} : { materializeTtlRecalculateOnly: materializeTtlRecalculateOnly as boolean }),
     ...(ttlOnlyDropParts === undefined ? {} : { ttlOnlyDropParts: ttlOnlyDropParts as boolean }),
     skipIndexes,
+    ...(description === undefined ? {} : { description }),
   };
 }
 
 function validatePartMetadata(
   value: unknown,
   expectedName: string,
-  columns: readonly ColumnDefinition[],
 ): PartMetadata {
   if (typeof value !== 'object' || value === null) throw new Error(`Invalid metadata for part ${expectedName}`);
   const metadata = value as Partial<PartMetadata>;
@@ -7039,6 +7544,7 @@ function validatePartMetadata(
     !Array.isArray(metadata.columns) ||
     (metadata.appliedMutationCutoff !== undefined && (!Number.isSafeInteger(metadata.appliedMutationCutoff) ||
       metadata.appliedMutationCutoff < 1)) ||
+    (metadata.groupedTtl !== undefined && !isGroupedTtl(metadata.groupedTtl)) ||
     ((formatVersion === 3 || formatVersion === 4 || formatVersion === 5) && typeof metadata.partitionId !== 'string') ||
     ((formatVersion === 4 || formatVersion === 5) && (
       typeof metadata.uuid !== 'string' ||
@@ -7061,21 +7567,13 @@ function validatePartMetadata(
   ) {
     throw new Error(`Invalid metadata for part ${expectedName}`);
   }
-  const expectedColumns = columns
-    .filter((column) => column.defaultKind !== 'ALIAS')
-    .map((column) => column.storageName ?? column.name);
-  const expectedColumnSet = new Set(expectedColumns);
   const metadataColumnSet = new Set<string>();
   const invalidColumns = metadata.columns.some((name) => {
     if (typeof name !== 'string' || metadataColumnSet.has(name)) return true;
     metadataColumnSet.add(name);
     return false;
   });
-  const presentColumns = metadata.columns.filter((name): name is string =>
-    typeof name === 'string' && expectedColumnSet.has(name),
-  );
-  const invalidColumnPrefix = presentColumns.some((name, index) => name !== expectedColumns[index]);
-  if (metadata.columns.length === 0 || invalidColumns || invalidColumnPrefix) {
+  if (metadata.columns.length === 0 || invalidColumns) {
     throw new Error(`Part ${expectedName} does not match the table schema`);
   }
   const primaryKeyMax = validateIntegerPrimaryKeyMaximum(metadata.primaryKeyMax, metadata.columns, expectedName);
@@ -7088,6 +7586,7 @@ function validatePartMetadata(
     columns: metadata.columns,
     partitionId: formatVersion >= 3 ? metadata.partitionId! : UNPARTITIONED_PARTITION_ID,
     ...(metadata.appliedMutationCutoff === undefined ? {} : { appliedMutationCutoff: metadata.appliedMutationCutoff }),
+    ...(metadata.groupedTtl === undefined ? {} : { groupedTtl: metadata.groupedTtl }),
     ...(primaryKeyMax === undefined ? {} : { primaryKeyMax }),
     ...(primaryKeyFloatOrder === undefined ? {} : { primaryKeyFloatOrder }),
     ...(formatVersion === 4 || formatVersion === 5 ? {
@@ -7140,7 +7639,9 @@ function validateIntegerPrimaryKeyMaximum(
   return { column: maximum.column, type: maximum.type, value: maximum.value };
 }
 
-function parsePartNameIdentity(name: string): (PartIdentity & { readonly partitionName: string }) | undefined {
+type PartNameIdentity = PartIdentity & { readonly partitionName: string };
+
+function parsePartNameIdentity(name: string): PartNameIdentity | undefined {
   const match = /^([A-Za-z0-9-]+)_([0-9]+)_([0-9]+)_([0-9]+)(?:_([0-9]+))?$/.exec(name);
   if (match === null) return undefined;
   const minBlockNumber = Number(match[2]);
@@ -7165,9 +7666,20 @@ function parsePartNameIdentity(name: string): (PartIdentity & { readonly partiti
   };
 }
 
-function comparePartNames(left: string, right: string): number {
-  const a = parsePartNameIdentity(left);
-  const b = parsePartNameIdentity(right);
+/** Whether the rows of a part went into another part, by a merge or a mutation. */
+export function isPartOf(source: string, result: string): boolean {
+  const inner = parsePartNameIdentity(source);
+  const outer = parsePartNameIdentity(result);
+  return inner !== undefined && outer !== undefined && inner.partitionName === outer.partitionName &&
+    inner.minBlockNumber >= outer.minBlockNumber && inner.maxBlockNumber <= outer.maxBlockNumber;
+}
+
+function sortPartNames(names: readonly string[]): string[] {
+  const parts = names.map((name) => ({ name, identity: parsePartNameIdentity(name) }));
+  return parts.sort((left, right) => comparePartNames(left.name, left.identity, right.name, right.identity)).map(({ name }) => name);
+}
+
+function comparePartNames(left: string, a: PartNameIdentity | undefined, right: string, b: PartNameIdentity | undefined): number {
   if (a === undefined || b === undefined) return left < right ? -1 : left > right ? 1 : 0;
   if (a.partitionName !== b.partitionName) return a.partitionName < b.partitionName ? -1 : 1;
   return a.minBlockNumber - b.minBlockNumber || a.maxBlockNumber - b.maxBlockNumber ||
@@ -7184,6 +7696,7 @@ function partIdentityFromMetadata(part: PartMetadata): PartIdentity | undefined 
       maxBlockNumber: part.maxBlockNumber,
       level: part.level,
       dataVersion: part.dataVersion,
+      groupedTtl: part.groupedTtl,
     };
   }
   const namedIdentity = parsePartNameIdentity(part.name);
@@ -7347,7 +7860,6 @@ function validatePartitionExpression(
     ? tupleFields(definition.type).map((field) => field.type)
     : [definition.type];
   for (const type of fieldTypes) {
-    if (isNullableValueType(type)) throw new Error('Nullable columns cannot be used in PARTITION BY');
     if (!isArrayDataType(type) && !isMapDataType(type) && !isTupleDataType(type) &&
         /^(?:Float32|Float64|BFloat16)$/.test(baseDataType(type))) {
       throw new Error('Floating point partition keys are not supported');
@@ -7374,13 +7886,46 @@ function partitionIdForRows(
 ): string {
   const firstRow = rows[0];
   if (firstRow === undefined) throw new Error('Cannot determine the partition for an empty part');
-  const partitionId = partitionIdForRow(metadata, firstRow);
-  for (const row of rows.slice(1)) {
-    if (partitionIdForRow(metadata, row) !== partitionId) {
-      throw new Error('A part cannot contain rows from multiple partitions');
-    }
+  const partitionIdOf = partitionIdReader(metadata);
+  const partitionId = partitionIdOf(firstRow);
+  for (const row of rows) {
+    if (partitionIdOf(row) !== partitionId) throw new Error('A part cannot contain rows from multiple partitions');
   }
   return partitionId;
+}
+
+const MAX_REMEMBERED_PARTITIONS = 4_096;
+const DATE_BLOCK_SECONDS = 900;
+
+/** Many rows share a partition, so the answers for the last values are kept. */
+function partitionIdReader(metadata: TableMetadata): (row: Readonly<Record<string, ColumnValue>>) => string {
+  const column = metadata.partitionBy?.column;
+  if (metadata.partitionBy === undefined) return () => UNPARTITIONED_PARTITION_ID;
+  const kind = metadata.partitionBy.kind;
+  const type = metadata.columns.find((definition) => definition.name === column)?.type;
+  const usesDate = (kind === 'toYYYYMM' || kind === 'toDate') && type !== undefined && baseDataType(type) === 'DateTime';
+  const ids = new Map<ColumnValue, string>();
+  const remember = (key: ColumnValue, id: string): string => {
+    if (ids.size >= MAX_REMEMBERED_PARTITIONS) ids.clear();
+    ids.set(key, id);
+    return id;
+  };
+  return (row) => {
+    const value = column === undefined ? undefined : row[column];
+    if (usesDate && typeof value === 'number') {
+      const block = Math.floor(value / DATE_BLOCK_SECONDS);
+      const known = ids.get(block);
+      if (known !== undefined) return known;
+      // Both ends of the quarter of an hour have the same date, except around a change of the clock.
+      const first = partitionIdForRow(metadata, { ...row, [column!]: block * DATE_BLOCK_SECONDS });
+      const last = partitionIdForRow(metadata, { ...row, [column!]: Math.min((block + 1) * DATE_BLOCK_SECONDS - 1, 0xffff_ffff) });
+      return first === last ? remember(block, first) : partitionIdForRow(metadata, row);
+    }
+    if (typeof value !== 'string' && typeof value !== 'bigint' && !(typeof value === 'number' && value !== 0)) {
+      return partitionIdForRow(metadata, row);
+    }
+    return ids.get(value) ?? remember(value, partitionIdForRow(metadata, row));
+  };
 }
 
 function partitionValueForRow(
@@ -7423,41 +7968,11 @@ function partitionDateText(value: ColumnValue, type: DataType): string {
   return dayNumberToDate(days);
 }
 
-function partitionIdForDropValue(
-  metadata: TableMetadata,
-  value: PartitionValue,
-): string {
+function partitionIdForDropValue(metadata: TableMetadata, value: PartitionValue): string {
   const expression = metadata.partitionBy;
-  if (expression === undefined || expression.kind === 'expression' && expression.tuple && expression.column === '') {
-    if (!Array.isArray(value) || value.length !== 0) throw new Error('Expected an empty partition tuple');
-    return UNPARTITIONED_PARTITION_ID;
-  }
-  if (value === null) return encodePartitionValue(null);
-  if (expression.kind === 'toYYYYMM') {
-    const raw = isExactNumericLiteral(value) ? value.text : value;
-    const yearMonthText = typeof raw === 'number' && Number.isSafeInteger(raw)
-      ? String(raw)
-      : typeof raw === 'bigint' && raw >= 0n && raw <= BigInt(Number.MAX_SAFE_INTEGER)
-        ? String(raw)
-        : raw;
-    if (typeof yearMonthText !== 'string' || !/^\d{6}$/.test(yearMonthText)) {
-      throw new Error('toYYYYMM partition value must be a six-digit year and month');
-    }
-    const yearMonth = Number(yearMonthText);
-    const month = yearMonth % 100;
-    if (month < 1 || month > 12) throw new Error('toYYYYMM partition value must contain a month from 01 to 12');
-    return encodePartitionValue(yearMonth);
-  }
-  if (expression.kind === 'toDate') {
-    return encodePartitionValue(normalizeValue('Date', value));
-  }
-  const definition = metadata.columns.find((column) => column.name === expression.column);
-  if (definition === undefined) throw new Error(`PARTITION BY column ${expression.column} does not exist`);
-  if (expression.kind === 'expression' && expression.tuple && isTupleDataType(definition.type)) {
-    const fields = tupleFields(definition.type);
-    if (fields.length === 1) return encodePartitionValue([normalizeValue(fields[0]!.type, value)]);
-  }
-  return encodePartitionValue(normalizeValue(definition.type, value));
+  const fields = partitionFieldValues(partitionKeyTypes(metadata), value, normalizeValue);
+  if (fields.length === 0) return UNPARTITIONED_PARTITION_ID;
+  return encodePartitionValue(expression?.kind === 'expression' && expression.tuple ? [...fields] : fields[0]!);
 }
 
 function encodePartitionValue(value: ColumnValue): string {
@@ -7466,7 +7981,11 @@ function encodePartitionValue(value: ColumnValue): string {
   return encoded;
 }
 
-export function insertDeduplicationKey(
+export function withoutKeeper(): ClickHouseError {
+  return new ClickHouseError('TABLE_IS_READ_ONLY', 'Table is in readonly mode, because the server has no connection to Keeper');
+}
+
+function insertDeduplicationKey(
   metadata: TableMetadata,
   rows: readonly Readonly<Record<string, ColumnValue>>[],
   deduplicationToken?: string,
@@ -7541,8 +8060,14 @@ function validateMutationRow(
   columns: readonly ColumnDefinition[],
   input: Readonly<Record<string, ColumnValue>>,
   rowIndex: number,
+  known: ReadonlySet<string> = new Set(columns.map((column) => column.name)),
 ): Record<string, ColumnValue> {
-  const known = new Set(columns.map((column) => column.name));
+  const names = Object.keys(input);
+  let complete = names.length === columns.length;
+  for (let index = 0; index < names.length && complete; index += 1) {
+    complete = names[index] === columns[index]!.name && input[names[index]!] !== undefined;
+  }
+  if (complete) return { ...input };
   for (const name of Object.keys(input)) {
     if (!known.has(name)) throw new Error(`Unknown column ${name} in mutation row ${rowIndex}`);
   }
@@ -7555,8 +8080,14 @@ function validateMutationRow(
   return row;
 }
 
+function failureText(error: unknown): string {
+  const { code, name, message } = describeError(error);
+  return `Code: ${code}. DB::Exception: ${message}. (${name})`;
+}
+
 export function defaultValueForType(type: DataType): ColumnValue {
   if (isVariantDataType(type)) return null;
+  if (type === 'Dynamic') return new DynamicValue('Nothing', null);
   if (isAggregateFunctionDataType(type)) return createEmptyAggregateFunctionState(type);
   const simpleAggregate = simpleAggregateFunctionInfo(type);
   if (simpleAggregate !== undefined) return defaultValueForType(simpleAggregate.argumentType);
@@ -7596,16 +8127,56 @@ export function defaultValueForType(type: DataType): ColumnValue {
   }
 }
 
-function compareRows(
-  left: Readonly<Record<string, ColumnValue>>,
-  right: Readonly<Record<string, ColumnValue>>,
-  orderBy: readonly string[],
-): number {
-  for (const name of orderBy) {
-    const result = compareValues(left[name], right[name]);
-    if (result !== 0) return result;
+const MAX_RANKED_TEXTS = 4_096;
+
+/** Sorts rows by their key columns. Rows often arrive in order already, which one pass finds out. */
+function sortRows(rows: Readonly<Record<string, ColumnValue>>[], orderBy: readonly string[]): void {
+  if (orderBy.length === 0) return;
+  if (rows.length < 2) return;
+  const keys = orderBy.map((name) => sortKeyColumn(rows, name));
+  const compare = (left: number, right: number): number => {
+    for (let index = 0; index < keys.length; index += 1) {
+      const result = keys[index]!(left, right);
+      if (result !== 0) return result;
+    }
+    return 0;
+  };
+  let sorted = true;
+  for (let index = 1; index < rows.length && sorted; index += 1) sorted = compare(index - 1, index) <= 0;
+  if (sorted) return;
+  const order = Uint32Array.from(rows, (_, index) => index);
+  // Equal keys keep their order, which the position decides because typed arrays are not sorted in a stable way everywhere.
+  order.sort((left, right) => compare(left, right) || left - right);
+  const source = rows.slice();
+  for (let index = 0; index < order.length; index += 1) rows[index] = source[order[index]!]!;
+}
+
+/** Compares two rows by one key column. The values are copied first, because reading them from the rows costs more than comparing. */
+function sortKeyColumn(
+  rows: readonly Readonly<Record<string, ColumnValue>>[], name: string,
+): (left: number, right: number) => number {
+  const first = rows[0]![name];
+  if (typeof first === 'number') {
+    const numbers = new Float64Array(rows.length);
+    let index = 0;
+    for (; index < rows.length; index += 1) {
+      const value = rows[index]![name];
+      if (typeof value !== 'number' || value !== value) break;
+      numbers[index] = value;
+    }
+    if (index === rows.length) return (left, right) => numbers[left]! - numbers[right]! || (numbers[left]! < numbers[right]! ? -1 : numbers[left]! > numbers[right]! ? 1 : 0);
   }
-  return 0;
+  const values = rows.map((row) => row[name]);
+  if (typeof first !== 'string') return (left, right) => compareValues(values[left], values[right]);
+  // Texts that repeat are ranked once.
+  const ranks = new Map<ColumnValue | undefined, number>();
+  for (const value of values) {
+    ranks.set(value, 0);
+    if (ranks.size > MAX_RANKED_TEXTS || typeof value !== 'string') return (left, right) => compareValues(values[left], values[right]);
+  }
+  [...ranks.keys()].sort(compareValues).forEach((value, rank) => ranks.set(value, rank));
+  const positions = Uint32Array.from(values, (value) => ranks.get(value)!);
+  return (left, right) => positions[left]! - positions[right]!;
 }
 
 function tableSortingKey(metadata: TableMetadata): readonly string[] {
@@ -7710,6 +8281,9 @@ function aggregateRows(
     }
     return result;
   }, []);
+  // The aggregates of the registry merge all states of a key at once, into a new state.
+  const registered = aggregateColumns.filter((column) => column.kind === 'state' && column.info.instance !== undefined);
+  const states = new Map<Record<string, ColumnValue>, ColumnValue[][]>();
   const groups = new Map<string, Record<string, ColumnValue>>();
   for (const row of rows) {
     const key = JSON.stringify(metadata.orderBy.map((column) => row[column]), bigintJsonReplacer);
@@ -7717,9 +8291,12 @@ function aggregateRows(
     if (current === undefined) {
       current = { ...row };
       groups.set(key, current);
+      if (registered.length > 0) states.set(current, registered.map(({ name }) => [row[name]!]));
       continue;
     }
+    registered.forEach(({ name }, index) => states.get(current!)![index]!.push(row[name]!));
     for (const aggregateColumn of aggregateColumns) {
+      if (registered.includes(aggregateColumn)) continue;
       const { name } = aggregateColumn;
       const left = current[name];
       const right = row[name];
@@ -7731,6 +8308,11 @@ function aggregateRows(
         : mergeAggregateFunctionStates(aggregateColumn.type, left, right);
     }
   }
+  for (const [row, columns] of states) {
+    registered.forEach((column, index) => {
+      if (column.kind === 'state') row[column.name] = Buffer.from(mergeAggregateFunctionStateValues(column.type, columns[index]!));
+    });
+  }
   return [...groups.values()];
 }
 
@@ -7740,7 +8322,7 @@ function mergeSimpleAggregateValues(
   left: ColumnValue,
   right: ColumnValue,
 ): ColumnValue {
-  if (functionName === 'timeseriesgrouparray') {
+  if (/^(?:timeseriesgrouparray|(?:sum|min|max)map)$/.test(functionName) || registeredAggregate(functionName) !== undefined) {
     const type = aggregateFunctionDataType(functionName, [argumentType]);
     return normalizeValue(argumentType, aggregateFunctionValueForRows(type, [[left], [right]]));
   }
@@ -8051,6 +8633,36 @@ function validateReplicatedTableOptions(
   return { replicationPath, replicaName };
 }
 
+/** Replaces the TTL clause of a table. `ttl` is the clause with the rules that do not delete rows. */
+function withTableTtl(
+  metadata: TableMetadata, rules: readonly TableTtlRule[] | undefined, ttl: readonly TableTtl[] | undefined, parts: readonly string[],
+): TableMetadata {
+  const { ttlRules: _rules, ttlUnmaterializedParts: _parts, description, ...rest } = metadata;
+  const { ttl: _ttl, ...text } = description ?? {};
+  const validated = validateTableTtlRules(rules, metadata.engine);
+  return {
+    ...rest, ...(validated === undefined ? {} : { ttlRules: validated }),
+    ...(hasRowTtl({ ttlRules: validated, description: { ttl } }) ? { ttlUnmaterializedParts: parts } : {}),
+    ...(description === undefined ? {} : { description: { ...text, ...(ttl === undefined ? {} : { ttl }) } }),
+  };
+}
+
+/** The row of a table in memory after ALTER TABLE. As in ClickHouse, a new column has the default value of its type in existing rows. */
+function alteredMemoryRow(
+  metadata: TableMetadata, alteration: TableAlteration, row: Readonly<Record<string, ColumnValue>>,
+): Record<string, ColumnValue> {
+  const result = emptyRow(metadata.columns.filter(isStored), defaultValueForType);
+  for (const column of metadata.columns.filter(isStored)) {
+    const origin = alteration.origins.get(column.name);
+    const value = origin === undefined ? undefined : row[origin];
+    if (value !== undefined) result[column.name] = value;
+  }
+  for (const column of metadata.columns.filter(isStored)) {
+    if (alteration.origins.has(column.name)) result[column.name] = alteration.convert(column, result[column.name]!, result);
+  }
+  return result;
+}
+
 function assertReplicatedMutationSupported(metadata: TableMetadata, operation: string): void {
   if (metadata.engine === 'Join' || metadata.engine === 'Set' || metadata.engine === 'Dictionary' || metadata.engine === 'Alias' || metadata.engine === 'GenerateRandom' ||
       ((metadata.engine === 'Merge' || metadata.engine === 'Null') && !operation.includes('COLUMN'))) {
@@ -8068,6 +8680,19 @@ function isVersionColumnType(type: DataType): boolean {
       'Int8', 'Int16', 'Int32', 'Int64', 'Int128', 'Int256', 'Int512',
       'Date', 'Date32', 'DateTime', 'DateTime64', 'Time', 'Time64',
     ].includes(baseDataType(type));
+}
+
+/** Keeps the first of the rows that are equal in some columns. */
+function distinctRows(rows: readonly Record<string, ColumnValue>[], columns: readonly string[]): Record<string, ColumnValue>[] {
+  const seen = new Set<string>();
+  return rows.filter((row) => {
+    const key = JSON.stringify(columns.map((column) => row[column]), (_name, value: unknown) =>
+      typeof value === 'bigint' ? { bigint: value.toString() } :
+        typeof value === 'number' && (!Number.isFinite(value) || Object.is(value, -0)) ? { number: Object.is(value, -0) ? '-0' : String(value) } : value);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 function deduplicateReplacingRows(
@@ -8118,10 +8743,9 @@ function compareValues(left: ColumnValue | undefined, right: ColumnValue | undef
   if (left === undefined || right === undefined) {
     throw new Error('Cannot compare a missing sort key');
   }
-  if (left === null || right === null) {
-    if (left === right) return 0;
-    throw new Error('Sort keys cannot contain NULL');
-  }
+  // NULL comes after all values.
+  if (left === null || right === null) return left === right ? 0 : left === null ? 1 : -1;
+  if (typeof left === 'bigint' && typeof right === 'bigint') return left < right ? -1 : left > right ? 1 : 0;
   if (typeof left === 'boolean') left = Number(left);
   if (typeof right === 'boolean') right = Number(right);
   if (Array.isArray(left) && Array.isArray(right)) {
@@ -8144,13 +8768,13 @@ function compareValues(left: ColumnValue | undefined, right: ColumnValue | undef
 }
 
 function isPrimaryIndexValue(value: unknown): value is ColumnValue {
-  if (typeof value === 'string' || typeof value === 'number' ||
+  if (value === null || typeof value === 'string' || typeof value === 'number' ||
       typeof value === 'bigint' || typeof value === 'boolean' || value instanceof Uint8Array) return true;
   return Array.isArray(value) && value.every(isPrimaryIndexValue);
 }
 
 function isSupportedOrderKeyType(type: DataType): boolean {
-  if (isNullableValueType(type) || isArrayDataType(type) || isMapDataType(type)) return false;
+  if (isArrayDataType(type) || isMapDataType(type)) return false;
   if (isTupleDataType(type)) return tupleFields(type).every((field) => isSupportedOrderKeyType(field.type));
   return true;
 }
@@ -8187,11 +8811,15 @@ function isRowMasked(mask: Buffer | undefined, rowOffset: number): boolean {
   return byte !== undefined && (byte & (1 << (rowOffset & 7))) !== 0;
 }
 
-async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
+function writeJsonAtomic(path: string, value: unknown): Promise<void> {
+  return writeAtomic(path, JSON.stringify(value, bigintJsonReplacer));
+}
+
+async function writeAtomic(path: string, data: string | Buffer): Promise<void> {
   const temporaryPath = `${path}.tmp-${randomUUID()}`;
   try {
-    await writeFile(temporaryPath, JSON.stringify(value, bigintJsonReplacer), 'utf8');
-    await rename(temporaryPath, path);
+    await writeData(temporaryPath, data);
+    await renamePath(temporaryPath, path);
   } catch (error) {
     await rm(temporaryPath, { force: true });
     throw error;
@@ -8558,25 +9186,21 @@ function bigintJsonReviver(_key: string, value: unknown): unknown {
 }
 
 function tableKey(database: string, table: string): string {
-  return `${validateIdentifier(database)}.${validateIdentifier(table)}`;
+  return `${escapeFileName(validateIdentifier(database))}.${escapeFileName(validateIdentifier(table))}`;
+}
+
+function deepFreeze<Value>(value: Value): Value {
+  if (typeof value !== 'object' || value === null || Object.isFrozen(value) || ArrayBuffer.isView(value)) return value;
+  for (const item of Object.values(value)) deepFreeze(item);
+  return Object.freeze(value);
 }
 
 async function isDirectory(path: string): Promise<boolean> {
-  try {
-    return (await stat(path)).isDirectory();
-  } catch (error) {
-    if (isNodeError(error) && error.code === 'ENOENT') return false;
-    throw error;
-  }
+  return (await statPath(path))?.isDirectory() ?? false;
 }
 
 async function isFile(path: string): Promise<boolean> {
-  try {
-    return (await stat(path)).isFile();
-  } catch (error) {
-    if (isNodeError(error) && error.code === 'ENOENT') return false;
-    throw error;
-  }
+  return (await statPath(path))?.isFile() ?? false;
 }
 
 async function directoryFileStatistics(path: string): Promise<{

@@ -1,0 +1,34 @@
+# lithuanian
+group v aeiouyąėęįūų
+among 0 -1: eria erie eryje eryse eriai erimi erims ers erys erį erų a ia osna iosna uosna iuosna ysna ėsna e ie enie oje ioje
+among 0 -1: uje iuje yje enyje ėje ame iame sime ome ėme tumėme ose iose uose iuose yse enyse ėse ate iate ite kite site ote
+among 0 -1: tute ėte tumėte i ai iai ei tumei ki imi umi iumi si asi iasi esi iesi siesi isi aisi eisi tumeisi uisi osi ėjosi
+among 0 -1: uosi iuosi siuosi usi ausi čiausi ąsi ėsi ųsi tųsi ti enti inti oti ioti uoti iuoti auti iauti yti ėti telėti inėti
+among 0 -1: terėti ui iui eniui oj ėj k am iam iem im sim om tum ėm tumėm an on ion un iun ėn o io enio ėjo uo s as ias es ies
+among 0 -1: is ais iais tumeis imis enimis omis iomis umis ėmis enis asis ysis ams iams iems ims enims oms ioms ums ėms ens os
+among 0 -1: ios uos iuos us aus iaus ius ys enys ąs iąs ės amės iamės imės kimės simės omės ėmės tumėmės atės iatės sitės otės
+among 0 -1: ėtės tumėtės įs ūs tųs at iat it sit ot ėt tumėt u au iau čiau iu eniu siu y ą ią ė ę į enį ų ių
+among 1 -1: ing aj iaj iej oj ioj uoj iuoj auj ąj iąj ėj ųj iųj ok iok iuk uliuk učiuk išk iul yl ėl am dam jam zgan ain esn op
+among 1 -1: iop ias ies ais iais os ios uos iuos aus iaus ąs iąs ęs utėait ant iant siant int ot uot iuot yt ėt ykšt iau dav sv
+among 1 -1: šv ykšč ę ėję
+among 2 7: ojime
+among 2 3: ėjime
+among 2 6: avime
+among 2 8: okate okatės
+among 2 1: aite aitės
+among 2 2: uote uotės
+among 2 5: asius
+among 2 4: esiu
+strings 2 aitė|uotė|ėjimas|esys|asys|avimas|ojimas|okatė
+among 3 1: č
+among 3 2: dž
+strings 3 t|d
+step1: if c<I_p1 fail v2=begin begin=I_p1 ket=c if findb(0)==0 {begin=v2 fail} bra=c begin=v2 del() done
+step2: loop{v1=end-c @0{if c<I_p1 @0 v3=begin begin=I_p1 ket=c if findb(1)==0 {begin=v3 @0} bra=c begin=v3 del() next} c=end-v1
+  break} done
+fix_conflicts: ket=c x=findb(2) if x==0 fail bra=c pick(2) done
+fix_chdz: ket=c x=findb(3) if x==0 fail bra=c pick(3) done
+fix_gd: ket=c if !eqb("gd") fail bra=c set("g") done
+stem: I_p1=end v1=c @0{v2=c @1{if !eq("a") {c=v2 @1} if length<=6 {c=v2 @1}} if !goout(v) @0 c=c+1 if !goin(v) @0 c=c+1 I_p1=c}
+  c=v1 begin=c c=end v3=end-c fix_conflicts() c=end-v3 v4=end-c step1() c=end-v4 v5=end-c fix_chdz() c=end-v5 v6=end-c step2()
+  c=end-v6 v7=end-c fix_chdz() c=end-v7 v8=end-c fix_gd() c=end-v8 c=begin done

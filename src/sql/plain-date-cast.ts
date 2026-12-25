@@ -3,7 +3,6 @@ import {
   clickHouseTimeZoneOffsetAt,
   dateTime64PrecisionOf,
   effectiveTimeZone,
-  isClickHouseTimeZone,
   timeZoneOffsetAt,
   timeZoneOf,
   type DataType,
@@ -11,10 +10,11 @@ import {
 import { decimalTypeInfo } from '../storage/decimal.js';
 import { time64PrecisionOf } from '../storage/time-value.js';
 import { parseAccurateDate } from './accurate-date-cast.js';
+import { requireTimeZone } from './functions/typed-arguments.js';
 
 function localDay(seconds: number, zone: string | undefined): number {
   const timeZone = zone ?? effectiveTimeZone();
-  if (timeZone !== undefined && !isClickHouseTimeZone(timeZone)) throw new Error('Unknown time zone ' + timeZone);
+  if (timeZone !== undefined) requireTimeZone(timeZone);
   const offset = timeZone === undefined ? timeZoneOffsetAt(seconds) : clickHouseTimeZoneOffsetAt(seconds, timeZone);
   return Math.max(-719_528, Math.min(2_932_896, Math.floor((seconds + offset) / 86_400)));
 }
@@ -34,9 +34,7 @@ export function convertPlainDate(
   }
   if (base === 'Date' || base === 'Date32') {
     if (typeof value !== 'number') throw new Error('Invalid date value');
-    if (base === 'Date32' && !date32 && zone !== undefined && !isClickHouseTimeZone(zone)) {
-      throw new Error('Unknown time zone ' + zone);
-    }
+    if (base === 'Date32' && !date32 && zone !== undefined) requireTimeZone(zone);
     return date32 ? value : Number(BigInt.asUintN(16, BigInt(value)));
   }
   if (base === 'DateTime' || base === 'DateTime64') {
@@ -46,7 +44,7 @@ export function convertPlainDate(
     return date32 ? day : Number(BigInt.asUintN(16, BigInt(day)));
   }
   if (base === 'Time' || base === 'Time64') {
-    if (zone !== undefined && !isClickHouseTimeZone(zone)) throw new Error('Unknown time zone ' + zone);
+    if (zone !== undefined) requireTimeZone(zone);
     const scale = 10n ** BigInt(base === 'Time64' ? time64PrecisionOf(source) ?? 3 : 0);
     const day = floorTicks(BigInt(value as number | bigint), 86_400n * scale);
     return Number(date32 ? day : BigInt.asUintN(16, day));

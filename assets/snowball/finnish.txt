@@ -1,0 +1,63 @@
+# finnish
+group AEI aeiä
+group C bcdfghjklmnpqrstvwxz
+group v aeiouyäö
+group particle_end aeinotuyäö
+among 0 1: pa kaan han kin hän kään ko pä kö
+among 0 2: sti
+among 1 -1: lla na ssa ta lta sta
+among 2 -1: llä nä ssä tä ltä stä
+among 3 -1: lle ine
+among 4 3: nsa mme nne nsä
+among 4 2: ni
+among 4 1: si
+among 4 4: an
+among 4 6: en
+among 4 5: än
+among 5 -1: aa ee ii oo uu ää öö
+among 6 -1: ai ei ii oi ui äi öi
+among 7 2: a ä
+among 7 -1: lla na ssa ta lta sta lle ine ksi llä nä ssä tä ltä stä
+among 7 3: tta ttä
+among 7 1: n
+among 7 4: han
+among 7 -1 VI: den tten siin
+among 7 -1 LV: seen
+among 7 5: hen
+among 7 6: hin
+among 7 7: hon
+among 7 8: hän
+among 7 9: hön
+among 8 -1: eja imma impa immi impi ejä immä impä
+among 8 1: mma mpa mmi mpi mmä mpä
+among 9 -1: i j
+among 10 1: mma
+among 10 -1: imma
+mark_regions: I_p1=end I_p2=end if !goout(v) fail c=c+1 if !goin(v) fail c=c+1 I_p1=c if !goout(v) fail c=c+1 if !goin(v) fail
+  c=c+1 I_p2=c done
+particle_etc: if c<I_p1 fail v2=begin begin=I_p1 ket=c x=findb(0) if x==0 {begin=v2 fail} bra=c begin=v2 if x==1 {if
+  !inb(particle_end) fail} else if I_p2>c fail del() done
+possessive: if c<I_p1 fail v2=begin begin=I_p1 ket=c x=findb(4) if x==0 {begin=v2 fail} bra=c begin=v2 if x==1 {@0{if !eqb("k")
+  @0 fail} del()} else if x==2 {del() ket=c if !eqb("kse") fail bra=c set("ksi")} else if x==3 del() else if x==4 {if
+  findb(1)==0 fail del()} else if x==5 {if findb(2)==0 fail del()} else {if findb(3)==0 fail del()} done
+LV: is findb(5)!=0
+VI: is findb(6)!=0
+case_ending: if c<I_p1 fail v2=begin begin=I_p1 ket=c x=findb(7) if x==0 {begin=v2 fail} bra=c begin=v2 if x==1 {v3=end-c
+  @0{v4=end-c loop{v5=end-c @1{if !LV() @1 break} c=end-v5 if !eqb("ie") {c=end-v3 @0} break} c=end-v4 if c<=begin {c=end-v3 @0}
+  c=c-1 bra=c}} else if x==2 {if !inb(v) fail if !inb(C) fail} else if x==3 {if !eqb("e") fail} else if x==4 {if !eqb("a") fail}
+  else if x==5 {if !eqb("e") fail} else if x==6 {if !eqb("i") fail} else if x==7 {if !eqb("o") fail} else if x==8 {if !eqb("ä")
+  fail} else if x==9 {if !eqb("ö") fail} del() B_ending_removed=1 done
+other_endings: if c<I_p2 fail v2=begin begin=I_p2 ket=c x=findb(8) if x==0 {begin=v2 fail} bra=c begin=v2 if x==1 @0{if
+  !eqb("po") @0 fail} del() done
+i_plural: if c<I_p1 fail v2=begin begin=I_p1 ket=c if findb(9)==0 {begin=v2 fail} bra=c begin=v2 del() done
+t_plural: if c<I_p1 fail v2=begin begin=I_p1 ket=c if !eqb("t") {begin=v2 fail} bra=c v3=end-c if !inb(v) {begin=v2 fail}
+  c=end-v3 del() begin=v2 if c<I_p2 fail v5=begin begin=I_p2 ket=c x=findb(10) if x==0 {begin=v5 fail} bra=c begin=v5 if x==1
+  @0{if !eqb("po") @0 fail} del() done
+tidy: if c<I_p1 fail v2=begin begin=I_p1 v3=end-c @0{v4=end-c if !LV() @0 c=end-v4 ket=c if c<=begin @0 c=c-1 bra=c del()}
+  c=end-v3 v5=end-c @0{ket=c if !inb(AEI) @0 bra=c if !inb(C) @0 del()} c=end-v5 v6=end-c @0{ket=c if !eqb("j") @0 bra=c
+  loop{@1{if !eqb("o") @1 break} if !eqb("u") @0 break} del()} c=end-v6 v7=end-c @0{ket=c if !eqb("o") @0 bra=c if !eqb("j") @0
+  del()} c=end-v7 begin=v2 v8=end-c @0{if !goinb(v) @0 ket=c if !inb(C) @0 bra=c vS_x=slice() if !eqb(vS_x) @0 del()} c=end-v8
+  done
+stem: v1=c mark_regions() c=v1 B_ending_removed=0 begin=c c=end v2=end-c particle_etc() c=end-v2 v3=end-c possessive() c=end-v3
+  v4=end-c case_ending() c=end-v4 v5=end-c other_endings() c=end-v5 loop{@0{if !B_ending_removed @0 v6=end-c i_plural() c=end-v6
+  break} v7=end-c t_plural() c=end-v7 break} v8=end-c tidy() c=end-v8 c=begin done

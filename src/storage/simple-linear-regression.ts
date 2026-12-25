@@ -1,4 +1,5 @@
-import { decimalTypeInfo, formatDecimalValue } from './decimal.js';
+import { decimalTypeInfo } from './decimal.js';
+import { decimalToFloat64 } from './integer-to-float.js';
 import { isLowCardinalityDataType, lowCardinalityElementDataType, type DataType } from './types.js';
 
 export interface SimpleLinearRegressionState extends Record<string, unknown> {
@@ -13,7 +14,7 @@ function regressionNumber(value: unknown, type: DataType): number {
   if (isLowCardinalityDataType(type)) return regressionNumber(value, lowCardinalityElementDataType(type));
   if (type.startsWith('Nullable(')) return regressionNumber(value, type.slice(9, -1) as DataType);
   const decimal = decimalTypeInfo(type);
-  return decimal !== undefined && typeof value === 'bigint' ? Number(formatDecimalValue(value, decimal.scale)) : Number(value);
+  return decimal !== undefined && typeof value === 'bigint' ? decimalToFloat64(value, decimal) : Number(value);
 }
 
 export function emptySimpleLinearRegression(): SimpleLinearRegressionState {

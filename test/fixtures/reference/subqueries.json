@@ -1,0 +1,20 @@
+{
+ "SELECT (SELECT 1 AS a, 2 AS b WHERE 0)": "_subquery_1\nNullable(Tuple(UInt8, UInt8))\n\\N\n",
+ "SELECT (SELECT 1 AS a, 'x' AS b) AS t, t.a, t.b": "t\tt.a\tt.b\nTuple(a UInt8, b String)\tUInt8\tString\n(1,'x')\t1\tx\n",
+ "SELECT (SELECT number, number FROM numbers(1))": "_subquery_1\nTuple(number UInt64, number_1 UInt64)\n(0,0)\n",
+ "SELECT (SELECT 1, 1)": "_subquery_1\nTuple(`1` UInt8, `1_1` UInt8)\n(1,1)\n",
+ "SELECT (SELECT * FROM (SELECT 1 AS a, 'z' AS b))": "_subquery_1\nTuple(a UInt8, b String)\n(1,'z')\n",
+ "SELECT CAST(NULL AS Nullable(Tuple(UInt8, String)))": "CAST(NULL, \\'Nullable(Tuple(UInt8, String))\\')\nNullable(Tuple(UInt8, String))\n\\N\n",
+ "SELECT number FROM numbers(10) LIMIT 3 OFFSET 0.25": "number\nUInt64\n3\n4\n5\n",
+ "SELECT number FROM numbers(10) LIMIT 0.01": "number\nUInt64\n0\n",
+ "SELECT number FROM numbers(10) OFFSET 0.25": "number\nUInt64\n3\n4\n5\n6\n7\n8\n9\n",
+ "SELECT number, (SELECT max(t.number) FROM numbers(5) AS t WHERE t.number < n.number) AS c FROM numbers(3) AS n ORDER BY number": "number\tc\nUInt64\tNullable(UInt64)\n0\t\\N\n1\t0\n2\t1\n",
+ "SELECT number, (SELECT t.number FROM numbers(5) AS t WHERE t.number = n.number) AS c FROM numbers(3) AS n ORDER BY number": "number\tc\nUInt64\tNullable(UInt64)\n0\t0\n1\t1\n2\t2\n",
+ "SELECT number, (SELECT t.number + n.number FROM numbers(5) AS t WHERE t.number = n.number) FROM numbers(3) AS n ORDER BY number": "number\t_subquery_1\nUInt64\tNullable(UInt64)\n0\t0\n1\t2\n2\t4\n",
+ "SELECT number, (SELECT number) FROM numbers(3) AS n ORDER BY number": "number\t_subquery_1\nUInt64\tNullable(UInt64)\n0\t0\n1\t1\n2\t2\n",
+ "SELECT number AS x, (SELECT x + 1) AS c FROM numbers(3) ORDER BY x": "x\tc\nUInt64\tNullable(UInt64)\n0\t1\n1\t2\n2\t3\n",
+ "SELECT number FROM numbers(6) AS n WHERE number > (SELECT avg(t.number) FROM numbers(6) AS t WHERE t.number % 2 = n.number % 2) ORDER BY number": "number\nUInt64\n4\n5\n",
+ "SELECT number FROM numbers(5) AS n WHERE EXISTS (SELECT * FROM numbers(3) AS t WHERE t.number = n.number) AND number > 0 ORDER BY number": "number\nUInt64\n1\n2\n",
+ "SELECT number FROM numbers(3) AS n WHERE EXISTS (SELECT 1 FROM numbers(3) AS t WHERE t.number = n.number AND EXISTS (SELECT 1 FROM numbers(2) AS u WHERE u.number = t.number)) ORDER BY number": "number\nUInt64\n0\n1\n",
+ "SELECT number, (SELECT groupArray(t.number) FROM numbers(3) AS t WHERE t.number <= n.number) AS c FROM numbers(3) AS n ORDER BY number": "number\tc\nUInt64\tArray(UInt64)\n0\t[0]\n1\t[0,1]\n2\t[0,1,2]\n"
+}

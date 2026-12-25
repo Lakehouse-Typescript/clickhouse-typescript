@@ -38,6 +38,7 @@
     "!dist/**/*.map",
     "assets/jieba/",
     "assets/mecab/",
+    "assets/snowball/",
     "assets/unicode/",
     "README.md",
     "LICENSE",
@@ -45,13 +46,14 @@
     "LICENSE.fastops",
     "LICENSE.pcre",
     "LICENSE.public-suffix",
+    "LICENSE.third-party.md",
     "vendor/special-math/licenses/"
   ],
   "scripts": {
     "lint": "npm run lint:errors",
     "lint:errors": "node scripts/check-error-contracts.mjs",
     "build": "tsc -p tsconfig.json",
-    "postbuild": "node scripts/timezone-data.mjs copy && node scripts/function-catalog.mjs copy && node scripts/url-data.mjs copy && node scripts/special-math.mjs copy",
+    "postbuild": "node scripts/timezone-data.mjs copy && node scripts/function-catalog.mjs copy && node scripts/settings-catalog.mjs copy && node scripts/url-data.mjs copy && node scripts/special-math.mjs copy",
     "build:special-math": "node scripts/special-math.mjs build",
     "test": "npm run build && node --test test/*.test.mjs",
     "start": "node dist/main.js",
@@ -66,11 +68,9 @@
   },
   "dependencies": {
     "@clickhouse/parser": "0.3.0",
-    "@types/node-zookeeper-client": "^1.1.0",
     "apache-arrow": "21.2.0",
     "lz4js": "0.2.0",
-    "node-zookeeper-client": "^1.2.1",
     "parquet-wasm": "0.9.0",
-    "re2-wasm": "^1.0.2"
+    "re2-wasm": "1.0.2"
   }
 }

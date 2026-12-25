@@ -53,8 +53,8 @@ test('partition expressions group rows and preserve ClickHouse partition IDs', a
     const ddl = (await engine.execute('SHOW CREATE TABLE p2')).rows[0].statement;
     assert.match(ddl, /PARTITION BY \(toYYYYMM\(ts\), lower\(tag\)\)/);
     assert.doesNotMatch(ddl, /__ch_key_expr/);
-    await assert.rejects(engine.execute('ALTER TABLE p2 RENAME COLUMN tag TO label'), /PARTITION BY/);
-    await assert.rejects(engine.execute('ALTER TABLE p2 DROP COLUMN ts'), /PARTITION BY/);
+    await assert.rejects(engine.execute('ALTER TABLE p2 RENAME COLUMN tag TO label'), /ALTER RENAME key tag column/);
+    await assert.rejects(engine.execute('ALTER TABLE p2 DROP COLUMN ts'), /ALTER DROP key ts column/);
     await assert.rejects(engine.execute('ALTER TABLE p2 MODIFY COLUMN tag UInt64'), /key column/);
     await assert.rejects(engine.execute("ALTER TABLE p2 UPDATE tag='x' WHERE id=1"), /key column/);
     await engine.execute("ALTER TABLE p2 DROP PARTITION (202501,'hello')");

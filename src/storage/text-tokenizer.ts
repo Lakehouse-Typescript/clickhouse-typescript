@@ -1,5 +1,5 @@
 import { isUtf8 } from 'node:buffer';
-import { RE2 } from 're2-wasm';
+import { matchesOf, RegularExpression } from '../regular-expression.js';
 import { chineseTextTokens, type ChineseGranularity } from './chinese-tokenizer.js';
 import { currentJapaneseTokenizer, type JapaneseTokenizer } from './japanese-tokenizer.js';
 
@@ -85,15 +85,14 @@ function asciiCjkTokens(input: Buffer): Buffer[] {
   return result;
 }
 
-const regexCache = new Map<string, RE2>();
-function tokenRegex(pattern: string): RE2 {
+const regexCache = new Map<string, RegularExpression>();
+function tokenRegex(pattern: string): RegularExpression {
   let regex = regexCache.get(pattern);
   if (regex === undefined) {
-    regex = new RE2(pattern, 'gsu');
+    regex = new RegularExpression(pattern, { dotAll: true });
     if (regexCache.size >= 64) regexCache.delete(regexCache.keys().next().value!);
     regexCache.set(pattern, regex);
   }
-  regex.lastIndex = 0;
   return regex;
 }
 
@@ -263,7 +262,7 @@ export function parseTextTokenizer(name = 'splitByNonAlpha', args: readonly unkn
     }
     const matchTokens = args.length === 2 && integerOption(args[1], 'match_tokens') !== 0;
     const regex = tokenRegex(pattern);
-    if (matchTokens && regex.exec('')?.[0] === '') throw new Error('splitByRegexp cannot match an empty string in match mode');
+    if (matchTokens && regex.exec('')?.groups[0] === '') throw new Error('splitByRegexp cannot match an empty string in match mode');
     return { kind, pattern, matchTokens };
   }
   if (kind === 'japanese' && args.length === 0) return { kind };
@@ -290,13 +289,8 @@ function regexpTokens(input: Buffer, tokenizer: Extract<TextTokenizer, { kind: '
   const regex = tokenRegex(tokenizer.pattern);
   const result: Buffer[] = [];
   let start = 0;
-  for (;;) {
-    const match = regex.exec(value);
-    if (match === null) break;
-    const index = match.index ?? 0;
-    const matched = match[0];
-    if (matched === undefined) break;
-    if (matched.length === 0) {
+  for (const { match, start: index, end } of matchesOf(regex, value)) {
+    if (index === end) {
       if (tokenizer.matchTokens) throw new Error('splitByRegexp matched an empty string');
       break;
     }
@@ -306,7 +300,7 @@ function regexpTokens(input: Buffer, tokenizer: Extract<TextTokenizer, { kind: '
     } else if (index > start) {
       result.push(Buffer.from(value.slice(start, index), encoding));
     }
-    start = index + matched.length;
+    start = end;
   }
   if (!tokenizer.matchTokens && start < value.length) result.push(Buffer.from(value.slice(start), encoding));
   return result;
@@ -395,7 +389,7 @@ export function isValidTextTokenizer(value: unknown): value is TextTokenizer {
       if (typeof tokenizer.pattern !== 'string' || tokenizer.pattern.length === 0 || typeof tokenizer.matchTokens !== 'boolean') return false;
       try {
         const regex = tokenRegex(tokenizer.pattern);
-        return !tokenizer.matchTokens || regex.exec('')?.[0] !== '';
+        return !tokenizer.matchTokens || regex.exec('')?.groups[0] !== '';
       } catch { return false; }
     case 'icu': return typeof tokenizer.locale === 'string' && tokenizer.locale.length > 0;
     case 'chinese': return tokenizer.granularity === 'coarse_grained' || tokenizer.granularity === 'fine_grained';

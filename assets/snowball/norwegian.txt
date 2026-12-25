@@ -1,0 +1,21 @@
+# norwegian
+group v aeiouyåæêòóôø
+group s_ending bcdfghjlmnoptvyz
+among 0 1: "" skap hav giv
+among 0 -1: ind kk nk amm omm kap pp lt ast øst v
+among 1 1: a e ede ande ende ane ene hetene en heten ar er heter as es edes endes enes hetenes ens hetens ets et het ast
+among 1 4: erte ert
+among 1 3: s
+among 1 2: ers
+among 2 -1: dt vt
+among 3 1: leg eleg ig eig lig elig els lov elov slov hetslov
+mark_regions: I_p1=end v1=c @0{loop{if !goout(v) @0 c=c+1 if !goin(v) @0 c=c+1 break} I_p1=c} c=v1 v3=c if c+3>end fail c=c+3
+  @0{if I_p1>=c @0 I_p1=c} c=v3 done
+main_suffix: if c<I_p1 fail v2=begin begin=I_p1 ket=c x=findb(1) if x==0 {begin=v2 fail} bra=c begin=v2 if x==1 del() else if
+  x==2 {x=findb(0) if x==1 del()} else if x==3 {loop{v3=end-c @0{if !inb(s_ending) @0 break} c=end-v3 @0{if !eqb("r") @0 @1{if
+  !eqb("e") @1 @0} break} c=end-v3 if !eqb("k") fail if !outb(v) fail break} del()} else set("er") done
+consonant_pair: v1=end-c if c<I_p1 fail v3=begin begin=I_p1 ket=c if findb(2)==0 {begin=v3 fail} bra=c begin=v3 c=end-v1 if
+  c<=begin fail c=c-1 bra=c del() done
+other_suffix: if c<I_p1 fail v2=begin begin=I_p1 ket=c if findb(3)==0 {begin=v2 fail} bra=c begin=v2 del() done
+stem: if !mark_regions() fail begin=c c=end v1=end-c main_suffix() c=end-v1 v2=end-c consonant_pair() c=end-v2 v3=end-c
+  other_suffix() c=end-v3 c=begin done

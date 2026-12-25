@@ -1,0 +1,53 @@
+# catalan
+group v aeiouàáèéíïòóúü
+among 0 7: ""
+among 0 6: ·
+among 0 1: à á
+among 0 2: è é
+among 0 3: ì í ï
+among 0 4: ò ó
+among 0 5: ú ü
+among 1 1: la -la sela le me -me se -te hi 'hi li -li 'l 'm -m 'n -n ho 'ho lo selo 's las selas les -les 'ls -ls 'ns -ns ens
+among 1 1: los selos nos -nos vos us -us 't
+among 2 4: ica ic ics iques
+among 2 3: lógica logia logía logi lógics logies lógiques logíes logis
+among 2 1: enca ancia encia ència ícia inia íinia eria ària atòria alla ella ívola ima íssima ana ina era sfera ora dora adora
+among 2 1: adura esa osa assa essa issa eta ita ota ista ialista ionista iva ativa nça ístic enc esc ud atge ble able ible isme
+among 2 1: ialisme ionisme ivisme aire icte iste ici íci ari tori al il all ell ívol isam issem ìssem íssem íssim amen ìssin ar
+among 2 1: ificar egar ejar itar itzar fer or dor dur doras uds nces ancies encies ències ícies inies ínies eries àries atòries
+among 2 1: bles ables ibles imes íssimes formes ismes ialismes ines eres ores dores idores dures eses oses asses ictes ites otes
+among 2 1: istes ialistes ionistes ives atives allengües icis ícis aris toris ls als ells ims íssims ions cions esos osos assos
+among 2 1: issos ers ors dors adors idors ats itats bilitats ivitats ativitats ïtats ets ants ents ments aments ots uts ius
+among 2 1: trius atius ès és ís dís ós itat bilitat ivitat ativitat ïtat et ant ent ient ment ament isament ot isseu ìsseu ísseu
+among 2 1: triu íssiu atiu ó ió ció ació
+among 2 2: ada ades acions
+among 2 5: quíssima quíssim quíssimes quíssims
+among 3 1: aba esca isca ïsca ada ida uda ïda ia aria iria ara iera ira adora ïra ava ixa itza ía aría ería iría ïa isc ïsc ad
+among 3 1: ed id ie re dre ase iese aste iste ii ini esqui eixi itzi am em arem irem àrem írem àssem éssem iguem ïguem avem àvem
+among 3 1: ávem irìem íem aríem iríem assim essim issim àssim èssim éssim íssim ïm an aban arian aran ieran iran ían arían erían
+among 3 1: irían en ien arien irien aren eren iren àren ïren asen iesen assen essen issen éssen ïssen esquen isquen ïsquen aven
+among 3 1: ixen eixen ïxen ïen in inin sin isin assin essin issin ïssin esquin eixin aron ieron arán erán irán iïn ado ido iendo
+among 3 1: io ixo eixo ïxo itzo ar tzar er eixer ir ador as abas adas idas aras ieras ías arías erías irías ids es ades ides
+among 3 1: udes ïdes atges ies aries iries ares ires adores ïres ases ieses asses esses isses ïsses ques esques ïsques aves ixes
+among 3 1: eixes ïxes ïes abais arais ierais íais aríais eríais iríais aseis ieseis asteis isteis inis sis isis assis essis
+among 3 1: issis ïssis esquis eixis itzis áis aréis eréis iréis ams ados idos amos ábamos áramos iéramos íamos aríamos eríamos
+among 3 1: iríamos aremos eremos iremos ásemos iésemos imos adors ass erass ess ats its ents às aràs iràs arás erás irás és arés
+among 3 1: ís iïs at it ant ent int ut ït au erau ieu ineu areu ireu àreu íreu asseu esseu eresseu àsseu ésseu igueu ïgueu àveu
+among 3 1: áveu itzeu ìeu irìeu íeu aríeu iríeu assiu issiu àssiu èssiu éssiu íssiu ïu ix eix ïx itz ià arà irà itzà ará erá irá
+among 3 1: irè aré eré iré í iï ió
+among 3 2: ando
+among 4 1: a e i ïn o ir s is os ïs it eu iu itz à á é ì í ï ó
+among 4 2: iqu
+mark_regions: I_p1=end I_p2=end v1=c @0{if !goout(v) @0 c=c+1 if !goin(v) @0 c=c+1 I_p1=c if !goout(v) @0 c=c+1 if !goin(v) @0
+  c=c+1 I_p2=c} c=v1 done
+cleaning: loop{v1=c @0{bra=c x=find(0) ket=c if x==1 set("a") else if x==2 set("e") else if x==3 set("i") else if x==4 set("o")
+  else if x==5 set("u") else if x==6 set(".") else {if c>=end @0 c=c+1} next} c=v1 break} done
+R1: is I_p1<=c
+R2: is I_p2<=c
+attached_pronoun: ket=c if findb(1)==0 fail bra=c if !R1() fail del() done
+standard_suffix: ket=c x=findb(2) if x==0 fail bra=c if x==1 {if !R1() fail del()} else if x==2 {if !R2() fail del()} else if
+  x==3 {if !R2() fail set("log")} else if x==4 {if !R2() fail set("ic")} else {if !R1() fail set("c")} done
+verb_suffix: ket=c x=findb(3) if x==0 fail bra=c if x==1 {if !R1() fail del()} else {if !R2() fail del()} done
+residual_suffix: ket=c x=findb(4) if x==0 fail bra=c if x==1 {if !R1() fail del()} else {if !R1() fail set("ic")} done
+stem: mark_regions() begin=c c=end v1=end-c attached_pronoun() c=end-v1 v2=end-c @0{loop{v3=end-c @1{if !standard_suffix() @1
+  break} c=end-v3 if !verb_suffix() @0 break}} c=end-v2 v4=end-c residual_suffix() c=end-v4 c=begin v5=c cleaning() c=v5 done

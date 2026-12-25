@@ -3,7 +3,7 @@ import { sizedByNested } from '../storage/nested-columns.js';
 import { expressionColumns, isStored, type TableAlteration } from '../storage/table-alteration.js';
 import type { ConvertValue } from '../storage/table-partitions.js';
 import { isNullableDataType, type ColumnDefinition, type ColumnValue, type DataType, type TableDefinition, type TableMetadata } from '../storage/types.js';
-import { checkAlterSupport, checkDependants, checkNewSortingKey, checkReadColumns, checkReplicatedAlter } from './alter-checks.js';
+import { checkAlterSupport, checkDependants, checkNewSortingKey, checkReadColumns } from './alter-checks.js';
 import type { DefinitionCommand } from './alter-commands.js';
 import { applyCommand, newDraft, type Draft, type DraftTools } from './alter-draft.js';
 import { renameInExpression } from './column-rename.js';
@@ -38,7 +38,6 @@ export function alterDefinition(metadata: TableMetadata, commands: readonly Defi
   });
   if (draft.columns.length === 0) throw new ClickHouseError('BAD_ARGUMENTS', 'Cannot DROP or CLEAR all columns.');
   for (const { kind } of commands) if (kind.endsWith('_COLUMN')) checkAlterSupport(engine, kind);
-  checkReplicatedAlter(metadata, commands);
   return commands.every(({ kind }) => kind === 'COMMENT_COLUMN' || kind === 'COMMENT_TABLE') ? withComments(draft) : changedTable(draft, commands);
 }
 
@@ -58,7 +57,7 @@ function withComments(draft: Draft): TableAlteration {
       description: { ...description, ...(draft.comment === undefined || draft.comment === '' ? {} : { comment: draft.comment }) },
     },
     origins: new Map(metadata.columns.map((column) => [column.name, column.name])),
-    keptIndexes: draft.keptIndexes, convert: (_column, value) => value,
+    keptIndexes: draft.keptIndexes, onlyComments: true, convert: (_column, value) => value,
   };
 }
 

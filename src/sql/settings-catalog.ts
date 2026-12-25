@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { ClickHouseError } from '../error-definitions.js';
 import type { ErrorName } from '../error-codes.js';
+import { checkSettingWords } from './setting-words.js';
 
 export type SettingValue = boolean | bigint | number | string;
 
@@ -580,6 +581,25 @@ export function settingDefinition(name: string): SettingDefinition | undefined {
   return definition;
 }
 
+const spellings = new Map<string, readonly string[]>();
+
+/** The other names of a query setting. */
+export function settingSpellings(name: string): readonly string[] {
+  if (spellings.size === 0) {
+    const groups = new Map<string, string[]>();
+    for (const entry of settingsCatalog('query')) {
+      if (entry.alias_for === '') continue;
+      const group = groups.get(entry.alias_for) ?? [entry.alias_for];
+      group.push(entry.name);
+      groups.set(entry.alias_for, group);
+    }
+    for (const group of groups.values()) {
+      for (const member of group) spellings.set(member, group.filter((other) => other !== member));
+    }
+  }
+  return spellings.get(name) ?? [];
+}
+
 /** Reads a documented default. Defaults such as `auto` stay text. */
 export function catalogValue(type: string, text: string): SettingValue {
   if (type === 'Bool') return text === '1' || text === 'true';
@@ -596,8 +616,21 @@ export function parseCatalogSetting(name: string, value: SettingValue | null): S
   return parseTypedSetting(name, definition.type, value);
 }
 
+/** Fails if a query setting that takes one of a few words has another value. */
+export function checkCatalogSetting(name: string, value: unknown): void {
+  const type = settingDefinition(name)?.type;
+  if (type !== undefined) checkSettingWords(name, type, value);
+}
+
 /** Checks a value for a setting of a type of the catalog. */
 export function parseTypedSetting(name: string, type: string, value: SettingValue | null): SettingValue {
+  // `auto` and `force` are the only words of these types.
+  const flexible = /^(Bool|UInt64|Float|Double)(Auto|Force)$/.exec(type);
+  if (flexible !== null) {
+    if (value !== flexible[2]!.toLowerCase()) parseTypedSetting(name, flexible[1]!, value);
+    return typeof value === 'string' ? value : settingValueText(value!);
+  }
+  checkSettingWords(name, type, value);
   const shown = typeof value === 'string' ? `'${value}'` : typeof value === 'boolean' ? String(value) : value === null ? 'NULL' : String(value);
   const fail = (code: ErrorName, message: string) =>
     new ClickHouseError(code, `${message}: while setting '${name}' to value ${shown}`);

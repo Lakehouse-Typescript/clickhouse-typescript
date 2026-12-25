@@ -240,9 +240,31 @@ function toFloat(from: Scalar, name: FloatTypeName, source: DataType, accurate: 
   };
 }
 
+/** What `date_time_overflow_behavior` asks for. By default a number is limited, but a day or a moment loses its upper bits. */
+export type DateTimeOverflow = 'ignore' | 'saturate' | 'throw';
+
+export function outOfBounds(value: unknown, type: string): ClickHouseError {
+  const name = type.endsWith('32') || type.endsWith('64') ? 'Timestamp value' : 'Value';
+  return new ClickHouseError('VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE', `${name} ${String(value)} is out of bounds of type ${type}`);
+}
+
+/** Puts a day into the 16 bits of a Date. */
+function limitedDay(day: number, value: unknown, overflow: DateTimeOverflow): number {
+  if (day >= 0 && day <= MAX_DAY || overflow === 'ignore') return day & MAX_DAY;
+  if (overflow === 'throw') throw outOfBounds(value, 'Date');
+  return day < 0 ? 0 : MAX_DAY;
+}
+
+/** Puts seconds into the 32 bits of a DateTime. */
+function limitedSeconds(seconds: number, value: unknown, overflow: DateTimeOverflow): number {
+  if (seconds >= 0 && seconds <= MAX_SECONDS) return seconds;
+  if (overflow === 'throw') throw outOfBounds(value, 'DateTime');
+  return overflow === 'ignore' ? Number(BigInt.asUintN(32, BigInt(seconds))) : seconds < 0 ? 0 : MAX_SECONDS;
+}
+
 /** Reads a number as a day or, when it is too large for one, as a second. */
-function toDate(from: Scalar, extended: boolean, source: DataType, accurate: boolean): Convert {
-  if (from.kind === 'date') return extended ? (value) => value : (value) => (value as number) & MAX_DAY;
+function toDate(from: Scalar, extended: boolean, source: DataType, accurate: boolean, overflow: DateTimeOverflow): Convert {
+  if (from.kind === 'date') return extended ? (value) => value : (value) => limitedDay(value as number, value, overflow);
   if (from.kind === 'datetime' || from.kind === 'time') {
     const divisor = 10n ** BigInt(from.scale ?? 0);
     const { kind, zone } = from;
@@ -251,7 +273,7 @@ function toDate(from: Scalar, extended: boolean, source: DataType, accurate: boo
       if (accurate && kind === 'time' && (ticks % (divisor * BigInt(SECONDS_PER_DAY)) !== 0n || !extended && ticks < 0n)) return CONVERSION_FAILED;
       const seconds = Number(floorDivide(ticks, divisor));
       const day = kind === 'time' ? Math.floor(seconds / SECONDS_PER_DAY) : localDay(seconds, zone);
-      return extended ? day : day & MAX_DAY;
+      return extended ? day : limitedDay(day, seconds, overflow);
     };
   }
   const [firstDay, lastDay] = extended ? [FIRST_EXTENDED_DAY, LAST_EXTENDED_DAY] : [0, MAX_DAY];
@@ -271,16 +293,19 @@ function toDate(from: Scalar, extended: boolean, source: DataType, accurate: boo
       number = Math.trunc(number);
     } else number = Number(read(value));
     if (exact && (number < firstDay || number > lastSecond)) return CONVERSION_FAILED;
+    if (overflow === 'throw' && (number < firstDay || number > lastSecond)) throw outOfBounds(value, extended ? 'Date32' : 'Date');
     if (number < firstDay) return firstDay;
     return number <= lastDay ? number + 0 : Math.min(lastDay, localDay(Math.min(number, lastSecond)));
   };
 }
 
 /** Seconds of a day, a moment or a time as another moment or time. */
-function toSeconds(from: Scalar, to: Extract<Scalar, { kind: 'datetime' | 'time' }>, source: DataType, accurate: boolean): Convert {
+function toSeconds(
+  from: Scalar, to: Extract<Scalar, { kind: 'datetime' | 'time' }>, source: DataType, accurate: boolean, overflow: DateTimeOverflow,
+): Convert {
   const moment = to.kind === 'datetime';
   if (from.kind === 'date') {
-    return moment ? (value) => daySeconds(value as number, from.extended, to.zone) >>> 0 : () => 0;
+    return moment ? (value) => limitedSeconds(daySeconds(value as number, from.extended, to.zone), value, overflow) : () => 0;
   }
   const [first, last] = moment ? [0, MAX_SECONDS] : [-Number(MAX_TIME_SECONDS), Number(MAX_TIME_SECONDS)];
   if (from.kind === 'datetime' || from.kind === 'time') {
@@ -289,9 +314,9 @@ function toSeconds(from: Scalar, to: Extract<Scalar, { kind: 'datetime' | 'time'
     return (value) => {
       const ticks = BigInt(value as number | bigint);
       const seconds = Number(floorDivide(ticks, divisor));
-      if (kind === 'datetime') return moment ? Number(BigInt.asUintN(32, BigInt(seconds))) : localTimeOfDay(seconds, zone);
+      if (kind === 'datetime') return moment ? limitedSeconds(seconds, seconds, overflow) : localTimeOfDay(seconds, zone);
       if (accurate && (ticks % divisor !== 0n || seconds < first)) return CONVERSION_FAILED;
-      return moment ? Number(BigInt.asUintN(32, BigInt(seconds))) : seconds;
+      return moment ? limitedSeconds(seconds, seconds, overflow) : seconds;
     };
   }
   const exact = accurate && isNumber(from);
@@ -300,16 +325,21 @@ function toSeconds(from: Scalar, to: Extract<Scalar, { kind: 'datetime' | 'time'
     const number = read === undefined ? value as number : Number(read(value));
     if (exact && (!Number.isInteger(number) || number < first || number > last)) return CONVERSION_FAILED;
     if (!Number.isFinite(number)) throw notFinite();
+    if (overflow === 'throw' && moment && (number < first || number > last)) throw outOfBounds(value, 'DateTime');
     return Math.min(last, Math.max(first, Math.trunc(number))) + 0;
   };
 }
 
-function toTicks(from: Scalar, to: Extract<Scalar, { kind: 'datetime' | 'time' }>, scale: number, accurate: boolean): Convert {
+function toTicks(
+  from: Scalar, to: Extract<Scalar, { kind: 'datetime' | 'time' }>, scale: number, accurate: boolean, overflow: DateTimeOverflow,
+): Convert {
   const unit = 10n ** BigInt(scale);
   const [first, last] = tickLimits(to.kind, unit);
   const limited = (ticks: bigint): bigint | typeof CONVERSION_FAILED => {
     if (ticks >= first && ticks <= last) return ticks;
-    return accurate ? CONVERSION_FAILED : ticks < first ? first : last;
+    if (accurate) return CONVERSION_FAILED;
+    if (overflow === 'throw' && to.kind === 'datetime') throw outOfBounds(ticks / unit, 'DateTime64');
+    return ticks < first ? first : last;
   };
   const rescale = (ticks: bigint, sourceScale: number): bigint =>
     scale >= sourceScale ? ticks * 10n ** BigInt(scale - sourceScale) : ticks / 10n ** BigInt(sourceScale - scale);
@@ -384,7 +414,9 @@ function toAddress(from: Scalar, to: AddressKind, accurate: boolean): Convert {
  * Returns `undefined` when one of the types is text or is made of other values, or when both types are the same kind of Enum or interval.
  * An Enum becomes its code.
  */
-export function scalarCast(source: DataType, target: DataType, accurate: boolean): Convert | undefined {
+export function scalarCast(
+  source: DataType, target: DataType, accurate: boolean, overflow: DateTimeOverflow = 'ignore',
+): Convert | undefined {
   const from = scalarOf(source);
   const to = scalarOf(target);
   if (from === undefined || to === undefined || from.kind === 'fixed') return undefined;
@@ -404,9 +436,9 @@ export function scalarCast(source: DataType, target: DataType, accurate: boolean
       return toInteger(from, to, source, accurate);
     case 'float': return toFloat(from, to.name, source, accurate);
     case 'decimal': return toDecimal(from, target, accurate);
-    case 'date': return toDate(from, to.extended, source, accurate);
+    case 'date': return toDate(from, to.extended, source, accurate, overflow);
     case 'datetime': case 'time':
-      return to.scale === undefined ? toSeconds(from, to, source, accurate) : toTicks(from, to, to.scale, accurate);
+      return to.scale === undefined ? toSeconds(from, to, source, accurate, overflow) : toTicks(from, to, to.scale, accurate, overflow);
     case 'fixed':
       return from.kind === 'integer' && from.special === 'bool' ? (value) => Boolean(value) ? 'true' : 'false'
         : (value) => enumLabelForValue(source, value);

@@ -130,7 +130,7 @@ export function assertCompatibleEnums(source: string, target: string): void {
   if (problem !== undefined) throw new ClickHouseError('CANNOT_CONVERT_TYPE', problem);
 }
 
-function unknownEnumElement(value: string, info: EnumTypeInfo): ClickHouseError {
+export function unknownEnumElement(value: string, info: EnumTypeInfo): ClickHouseError {
   const wanted = value.toLowerCase();
   const [hint] = [...info.byName.keys()]
     .map((name) => ({ name, distance: editDistance(wanted, name.toLowerCase()) }))

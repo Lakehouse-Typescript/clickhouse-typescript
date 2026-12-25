@@ -54,16 +54,14 @@ export async function optimizeTable(host: ObjectHost, statement: OptimizeStateme
   }
   const partition = await partitionId(host, table, statement.partition);
   const deduplicateBy = statement.deduplicate === true ? deduplicationColumns(metadata, statement.deduplicateBy) : undefined;
-  if (metadata.engine === 'ReplicatedMergeTree' && (partition !== undefined || deduplicateBy !== undefined || statement.cleanup === true)) {
-    throw new ClickHouseError('NOT_IMPLEMENTED', 'OPTIMIZE of replicated tables supports only the clause FINAL');
-  }
   if (statement.cleanup === true) checkCleanup(metadata);
   const final = statement.final === true;
-  const merged = await host.store.mergeParts(table.database, table.name, final, undefined, false, {
+  const wait = host.setting('alter_sync') ?? host.setting('replication_alter_partitions_sync');
+  const merged = await host.store.waitingForReplicas(typeof wait === 'bigint' ? wait : 1n, () => host.store.mergeParts(table.database, table.name, final, undefined, false, {
     ...(partition === undefined ? {} : { partitionId: partition }), ...(deduplicateBy === undefined ? {} : { deduplicateBy }),
     ...(statement.cleanup === true ? { cleanup: true } : {}),
     ...(host.setting('optimize_skip_merged_partitions') === true ? { skipMerged: true } : {}),
-  });
+  }));
   if (merged !== undefined || host.setting('optimize_throw_if_noop') !== true) return;
   const selection = statement.partition;
   const isEmpty = await host.store.partitions.isEmpty(table, { ...(selection?.value === undefined ? {} : { value: selection.value }),
@@ -75,7 +73,7 @@ export async function optimizeTable(host: ObjectHost, statement: OptimizeStateme
 }
 
 function checkCleanup(metadata: TableMetadata): void {
-  if (metadata.engine !== 'ReplacingMergeTree') {
+  if (metadata.engine !== 'ReplacingMergeTree' && metadata.engine !== 'ReplicatedMergeTree') {
     throw new ClickHouseError('CANNOT_ASSIGN_OPTIMIZE', 'Cannot OPTIMIZE with CLEANUP table: only ReplacingMergeTree can be CLEANUP.');
   }
   const allowed = tableSettings(metadata).find((setting) => setting.name === 'allow_experimental_replacing_merge_with_cleanup');
@@ -181,8 +179,14 @@ export async function checkLightweightMutation(store: ObjectHost['store'], table
   if (found === undefined) throw missingTable(table);
   const { engine } = found;
   if (operation === 'delete') {
-    if (isMergeTreeEngine(engine)) return;
-    throw new ClickHouseError('BAD_ARGUMENTS', `DELETE query is not supported for table ${table.database}.${table.name}.`);
+    if (!isMergeTreeEngine(engine)) {
+      throw new ClickHouseError('BAD_ARGUMENTS', `DELETE query is not supported for table ${table.database}.${table.name}.`);
+    }
+    const name = 'lightweight_mutation_projection_mode';
+    const mode = found.metadata === undefined ? undefined : tableSettings(found.metadata).findLast((setting) => setting.name === name);
+    if ((found.metadata?.description?.projections ?? []).length === 0 || mode !== undefined && tableSettingValue(mode) !== 'throw') return;
+    throw new ClickHouseError('SUPPORT_IS_DISABLED', `DELETE query is not allowed for table ${table.database}.${table.name} because as it has ` +
+      `projections and setting ${name} is set to THROW. User should change ${name} OR drop all the projections manually before running the query.`);
   }
   const refuse = (reason: string) => new ClickHouseError('NOT_IMPLEMENTED', `Lightweight updates are not supported. ${reason}`);
   if (!isMergeTreeEngine(engine) || found.metadata === undefined) throw refuse(`Table with engine ${engine} doesn't support lightweight updates.`);

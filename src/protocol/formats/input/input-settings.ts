@@ -22,9 +22,11 @@ export interface InputSettings {
   readonly csvDoubleQuotes: boolean;
   readonly csvEmptyAsDefault: boolean;
   readonly csvTrimWhitespaces: boolean;
+  readonly csvBlankDelimiter: boolean;
   readonly csvTupleFromColumns: boolean;
   readonly csvArraysAsNestedCsv: boolean;
   readonly csvEnumAsNumber: boolean;
+  readonly csvMissingAsEmptyText: boolean;
   readonly csvDefaultOnBadValues: boolean;
   readonly csvCrEndOfLine: boolean;
   readonly jsonNumbersAsStrings: boolean;
@@ -66,9 +68,11 @@ export function inputSettings(source: FormatSettings, overrides: Partial<InputSe
     csvDoubleQuotes: source.flag('format_csv_allow_double_quotes', true),
     csvEmptyAsDefault: source.flag('input_format_csv_empty_as_default', true),
     csvTrimWhitespaces: source.flag('input_format_csv_trim_whitespaces', true),
+    csvBlankDelimiter: source.flag('input_format_csv_allow_whitespace_or_tab_as_delimiter'),
     csvTupleFromColumns: source.flag('input_format_csv_deserialize_separate_columns_into_tuple', true),
     csvArraysAsNestedCsv: source.flag('input_format_csv_arrays_as_nested_csv'),
     csvEnumAsNumber: source.flag('input_format_csv_enum_as_number'),
+    csvMissingAsEmptyText: source.flag('input_format_csv_missing_nullable_as_empty_string'),
     csvDefaultOnBadValues: source.flag('input_format_csv_use_default_on_bad_values'),
     csvCrEndOfLine: source.flag('input_format_csv_allow_cr_end_of_line'),
     jsonNumbersAsStrings: source.flag('input_format_json_read_numbers_as_strings', true),

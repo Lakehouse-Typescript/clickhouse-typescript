@@ -1,5 +1,5 @@
 import { ClickHouseError } from '../error-definitions.js';
-import { splitInsertText } from '../protocol/formats/input/insert-text.js';
+import { splitInputInsertText, splitInsertText, splitLateSettings } from '../protocol/formats/input/insert-text.js';
 import { formatResult } from '../protocol/text-formats.js';
 import type { ClickHouseEngine, ExecuteOptions, ExternalTableInput, QueryResult } from '../sql/engine.js';
 import type { DataType } from '../storage/types.js';
@@ -13,11 +13,12 @@ export type HttpQueryOptions = ExecuteOptions & Required<Pick<ExecuteOptions,
 /** Runs the query of a request. The data of an INSERT follows its text. */
 export async function runHttpQuery(engine: ClickHouseEngine, text: Buffer, options: HttpQueryOptions): Promise<QueryResult> {
   const { defaultDatabase, currentUser, querySettings, queryParameters, sessionSettings } = options;
-  const input = inputTableInsert(text);
+  const input = splitInputInsertText(text);
   if (input !== undefined) return engine.execute(input.sql, { ...options, inputBytes: input.data });
   const insert = splitInsertText(text);
   if (insert === undefined) return engine.execute(text.toString('utf8'), options);
-  const { sql, data } = insert;
+  const allowsLateSettings = querySettings.some(({ name, value }) => name === 'allow_settings_after_format_in_insert' && ['1', 'true'].includes(value));
+  const { sql, data } = allowsLateSettings && insert.format !== 'Values' ? splitLateSettings(insert) : insert;
   const format = insert.format.toUpperCase();
   if (format === 'PARQUET' || format === 'ARROW' || format === 'ARROWSTREAM') {
     const schema = await engine.prepareColumnarInsert(format === 'PARQUET' ? 'Parquet' : 'Arrow',
@@ -28,15 +29,6 @@ export async function runHttpQuery(engine: ClickHouseEngine, text: Buffer, optio
     return engine.execute(sql, { ...options, inputRows: rows });
   }
   return engine.execute(sql, { ...options, inputBytes: data });
-}
-
-/** Finds an INSERT that selects from input(). Its data starts on the line after the name of the format. */
-function inputTableInsert(text: Buffer): { readonly sql: string; readonly data: Buffer } | undefined {
-  if (!/^\s*INSERT\b/i.test(text.toString('latin1', 0, 64))) return undefined;
-  const header = /^\s*INSERT\b[\s\S]*?\bSELECT\b[\s\S]*?\binput\s*\([\s\S]*?\bFORMAT\s+[A-Za-z]\w*[ \t]*(?:\r?\n|$)/i.exec(text.toString('latin1'));
-  if (header === null) return undefined;
-  const end = header[0].length;
-  return { sql: text.toString('utf8', 0, end), data: text.subarray(end) };
 }
 
 export async function formatHttpResult(result: QueryResult, format: string, elapsedSeconds: number): Promise<HttpContent> {

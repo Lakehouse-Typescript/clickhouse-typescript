@@ -30,7 +30,12 @@ const VIRTUAL_COLUMN_COMMENTS: Readonly<Record<string, string>> = {
   _part_granule_offset: 'Number of granule in the part',
   _part_data_version: 'Data version of part (either min block number or mutation version)',
   _disk_name: 'Disk name',
+  _distance: 'Pre-computed distance for vector search queries',
+  _row_exists: 'Persisted mask created by lightweight delete that show whether row exists or is deleted',
+  _block_number: 'Persisted original number of block that was assigned at insert',
+  _block_offset: 'Persisted original number of row in block that was assigned at insert',
 };
+const VIRTUAL_COLUMN_CODECS: Readonly<Record<string, string>> = { _block_number: 'Delta, LZ4', _block_offset: 'Delta, LZ4' };
 
 /** The result of DESCRIBE TABLE. `settings` are those of the query. */
 export function describeColumns(columns: readonly DescribedColumn[], settings: ReadonlyMap<string, unknown>): DescribeResult {
@@ -46,7 +51,7 @@ export function describeColumns(columns: readonly DescribedColumn[], settings: R
       default_type: isSubcolumn ? '' : columnDefaultKind(column),
       default_expression: isSubcolumn ? '' : columnDefaultText(column),
       comment: isSubcolumn ? '' : column.comment ?? (column.virtual === true ? VIRTUAL_COLUMN_COMMENTS[name] ?? '' : ''),
-      codec_expression: columnCodecText(column),
+      codec_expression: column.virtual === true ? VIRTUAL_COLUMN_CODECS[name] ?? '' : columnCodecText(column),
       ttl_expression: column.ttlExpression === undefined ? '' : expressionText(column.ttlExpression),
     }),
     ...flags, ...extra,

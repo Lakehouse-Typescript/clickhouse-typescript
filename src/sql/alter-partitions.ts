@@ -4,6 +4,7 @@ import type { ConvertValue, PartChange, PartSelection } from '../storage/table-p
 import type { TableMetadata } from '../storage/types.js';
 import type { PartitionCommand, PartitionReference, PartsReference } from './alter-commands.js';
 import { definedColumns, skippingIndexDefinitionText, tableKeys } from './create-table-text.js';
+import { checkDropSize } from './object-execution.js';
 import { isMergeTreeEngine } from './table-settings.js';
 
 interface TableName {
@@ -15,6 +16,8 @@ export interface PartitionTools {
   readonly store: MergeTreeStore;
   /** The value of a setting of the statement that is on or off. */
   setting(name: 'allow_drop_detached' | 'allow_replace_partition_from_empty_source' | 'alter_partition_verbose_result'): boolean;
+  /** The value of `max_partition_size_to_drop`, if the user has changed it. */
+  maxDropSize(): unknown;
   /** Finds the other table of a command. */
   table(name: { readonly database?: string; readonly name: string }): Promise<TableName & { readonly engine: string; readonly metadata?: TableMetadata }>;
 }
@@ -60,8 +63,11 @@ export function checkSameStructure(source: TableMetadata, target: TableMetadata)
 export async function checkPartitionCommand(tools: PartitionTools, table: TableName, command: PartitionCommand): Promise<void> {
   const { partitions } = tools.store;
   switch (command.kind) {
-    case 'DROP': case 'DETACH': case 'ATTACH':
+    case 'ATTACH':
       return partitions.check(table, selection(command.parts));
+    case 'DROP': case 'DETACH':
+      await partitions.check(table, selection(command.parts));
+      return checkDropSize(table, await partitions.bytes(table, selection(command.parts)), tools.maxDropSize());
     case 'DROP_DETACHED':
       if (!tools.setting('allow_drop_detached')) {
         throw new ClickHouseError('SUPPORT_IS_DISABLED',
@@ -72,7 +78,11 @@ export async function checkPartitionCommand(tools: PartitionTools, table: TableN
       if (command.partition.value === undefined) {
         throw new ClickHouseError('SUPPORT_IS_DISABLED', 'Only support DROP/DETACH/ATTACH PARTITION ALL currently.');
       }
-      return partitions.check(table, partition(command.partition));
+      await partitions.check(table, partition(command.partition));
+      if (command.kind === 'REPLACE_FROM') {
+        checkDropSize(table, await partitions.bytes(table, partition(command.partition)), tools.maxDropSize());
+      }
+      return;
     case 'ATTACH_FROM':
       return partitions.check(table, partition(command.partition));
     case 'MOVE_TO_DISK': case 'MOVE_TO_VOLUME': {
@@ -130,6 +140,11 @@ export async function runPartitionCommand(
       if (target.metadata === undefined || !isMergeTreeEngine(target.engine)) {
         throw new ClickHouseError('NOT_IMPLEMENTED', `Cannot move partition from table ${storageName({ ...table, metadata })} ` +
           `to table ${storageName(target)} with storage ${target.engine}.`);
+      }
+      const isReplicated = metadata.engine === 'ReplicatedMergeTree';
+      if (isReplicated !== (target.metadata.engine === 'ReplicatedMergeTree')) {
+        throw new ClickHouseError('NOT_IMPLEMENTED', `Table ${storageName({ ...table, metadata })} supports movePartitionToTable only for ` +
+          `${isReplicated ? 'ReplicatedMergeTree' : 'MergeTree'} family of table engines. Got ${target.engine}.`);
       }
       checkSameStructure(metadata, target.metadata);
       return void await partitions.moveTo(table, target, partition(command.partition));

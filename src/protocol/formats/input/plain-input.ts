@@ -120,6 +120,10 @@ export class ValuesRows implements RowReader {
       return reader.peek() === 44 || reader.peek() === 41;
     };
     let failure: unknown;
+    if (!table.input.nullAsDefault && !type.holdsNull && reader.takeText('null', true)) {
+      if (atEnd()) fail('TYPE_MISMATCH', `Cannot insert NULL value into a column of type '${type.type}'`);
+      reader.position = from;
+    }
     try {
       const value = readFieldByRule(reader, type, 'Quoted', table.input);
       if (atEnd()) return value;

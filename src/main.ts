@@ -54,6 +54,7 @@ const shutdown = async () => {
   // Running queries can still need the other replicas.
   await Promise.race([servers, delay(SHUTDOWN_WAIT_MS, undefined, { ref: false })]);
   await Promise.all([servers, engine.closeReplication()]);
+  await store.close();
 };
 process.once('SIGINT', () => void shutdown());
 process.once('SIGTERM', () => void shutdown());

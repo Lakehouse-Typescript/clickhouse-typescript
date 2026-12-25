@@ -1,4 +1,5 @@
 import { ClickHouseError } from '../../error-definitions.js';
+import { normalizeAddressValue } from '../address-types.js';
 import { createEmptyAggregateFunctionState } from '../aggregate-state.js';
 import { decimalTypeInfo } from '../decimal.js';
 import { enumCodeForValue, enumDefaultValue } from '../enums.js';
@@ -75,7 +76,7 @@ export function integerOf(value: bigint, layout: IntegerLayout): number | bigint
   return layout.bits > 32 ? wrapped : Number(wrapped);
 }
 
-/** The value of a column default, in the form that the engine uses. */
+/** What a column holds where nothing was written, in the form that the engine uses. */
 export function defaultValueOf(type: DataType): unknown {
   if (isNullableDataType(type) || isVariantDataType(type)) return null;
   if (isLowCardinalityDataType(type)) return defaultValueOf(lowCardinalityElementDataType(type) as DataType);
@@ -86,7 +87,7 @@ export function defaultValueOf(type: DataType): unknown {
   const plain = plainType(type);
   if (plain === 'String') return '';
   if (plain === 'Bool') return false;
-  if (plain === 'Date32') return -25_567;
+  if (plain === 'IPv4') return normalizeAddressValue('IPv4', '0.0.0.0');
   if (plain.startsWith('Enum')) return enumDefaultValue(plain);
   if (isFixedStringDataType(plain)) return Buffer.alloc(fixedStringLength(plain));
   const integer = integerLayout(plain);

@@ -1,4 +1,4 @@
-import { defaultValueForType } from '../storage/merge-tree.js';
+import { blankValueForType } from '../storage/merge-tree.js';
 import { enumCodeForValue } from '../storage/enums.js';
 import { isFixedStringDataType } from '../storage/fixed-string.js';
 import { isJsonFloatField, jsonFieldType, jsonObjectPathEntries, jsonObjectPathParts, markJsonFloatField, parseJsonDataTypeOptions, serializeJsonValue, type JsonObject, type JsonPathLayout, type JsonValue } from '../storage/json-data.js';
@@ -86,6 +86,9 @@ export interface JsonInference {
   readonly jsonMaxDynamicPaths?: number;
 }
 
+/** Values nested more deeply are refused, as in ClickHouse; the outermost value has depth 0. */
+const MAX_JSON_DEPTH = 1023;
+
 // Keep object entries and integer values intact, including duplicate keys and 64-bit integers.
 export function parseJson(text: string): JsonNode | undefined {
   let position = 0;
@@ -113,7 +116,7 @@ export function parseJson(text: string): JsonNode | undefined {
     throw new Error();
   };
   const value = (depth: number): JsonNode => {
-    if (depth > 512) throw new Error();
+    if (depth > MAX_JSON_DEPTH) throw new Error();
     space();
     const character = text[position];
     if (character === '"') return { kind: 'String', value: string() };
@@ -233,7 +236,7 @@ function convert(node: JsonNode, type: DataType, inference: JsonInference): Colu
     const values = node.values.map((item) => {
       const result = convert(item, elementType, inference);
       if (result !== invalid) valid++;
-      return result === invalid ? defaultValueForType(elementType) : result;
+      return result === invalid ? blankValueForType(elementType) : result;
     });
     return values.length !== 0 && valid === 0 ? invalid : values;
   }
@@ -244,7 +247,7 @@ function convert(node: JsonNode, type: DataType, inference: JsonInference): Colu
       const item = node.kind === 'Array' ? node.values[index] :
         field.name === undefined ? node.entries[index]?.[1] : node.entries.find(([key]) => key === field.name)?.[1];
       const result = item === undefined ? invalid : convert(item, field.type, inference);
-      return result === invalid ? defaultValueForType(field.type) : result;
+      return result === invalid ? blankValueForType(field.type) : result;
     });
   }
   if (isMapDataType(type)) {
@@ -253,7 +256,7 @@ function convert(node: JsonNode, type: DataType, inference: JsonInference): Colu
     if (keyType !== 'String') return invalid;
     return node.entries.map(([key, item]) => {
       const result = convert(item, valueType, inference);
-      return [key, result === invalid ? defaultValueForType(valueType) : result];
+      return [key, result === invalid ? blankValueForType(valueType) : result];
     });
   }
   if (isJsonDataType(type)) {
@@ -485,7 +488,8 @@ function unifiedNodeType(nodes: readonly JsonNode[], inference: JsonInference): 
     if (nested === 'Dynamic') return 'Dynamic';
     type = ('Array(' + nested + ')') as DataType;
   } else return 'Dynamic';
-  return type === 'JSON' || type === 'Dynamic' || isArrayDataType(type) ? type : ('Nullable(' + type + ')') as DataType;
+  if (type === 'JSON' && present.length === nodes.length) return type;
+  return type === 'Dynamic' || isArrayDataType(type) ? type : ('Nullable(' + type + ')') as DataType;
 }
 
 function dateParts(value: string): number | undefined {
@@ -540,9 +544,13 @@ function dynamicAs(
     const nested = arrayElementDataType(type);
     let valid = 0;
     const values = node.values.map((item) => {
+      if (item.kind === 'Null' && isArrayDataType(nested)) {
+        valid++;
+        return [];
+      }
       const result = dynamicAs(item, nested, inference, strict);
       if (result !== invalid) valid++;
-      return result === invalid ? defaultValueForType(nested) : result;
+      return result === invalid ? blankValueForType(nested) : result;
     });
     return values.length !== 0 && valid === 0 ? invalid : values;
   }
@@ -730,7 +738,7 @@ export function evaluateJsonExtraction(
     case 'jsonextractfloat': {
       const type = base === 'jsonextractint' ? 'Int64' : base === 'jsonextractuint' ? 'UInt64' : 'Float64';
       const result = node === undefined ? invalid : convertNumber(node, type, false);
-      return result === invalid ? defaultValueForType(type) : result;
+      return result === invalid ? blankValueForType(type) : result;
     }
     case 'jsonextractarrayraw': return node?.kind === 'Array' ? node.values.map(jsonText) : [];
     case 'jsonextractkeys': return node?.kind === 'Object' ? node.entries.map(([key]) => key) : [];
@@ -749,7 +757,7 @@ export function evaluateJsonExtraction(
     case 'jsonextract': {
       const type = parseDataType(resultTypeName!);
       const result = node === undefined ? invalid : convert(node, type, inference);
-      return result === invalid ? defaultValueForType(type) : result;
+      return result === invalid ? blankValueForType(type) : result;
     }
     default: throw new Error('Unknown JSON extraction function ' + name);
   }
@@ -813,7 +821,7 @@ function extractNative(
   if (hasPath && (isArrayDataType(type) || isMapDataType(type) || isTupleDataType(type) || isJsonDataType(type))) {
     throw new Error('JSON object extraction cannot cast to a nullable complex type');
   }
-  if (node === undefined) return base === 'jsonextractbool' ? 0 : defaultValueForType(type);
+  if (node === undefined) return base === 'jsonextractbool' ? 0 : blankValueForType(type);
   const nullable = isNullableDataType(type);
   const target = nullable ? type.slice(9, -1) as DataType : type;
   let result: ColumnValue | typeof invalid;
@@ -822,7 +830,7 @@ function extractNative(
   else if (/^(?:U?Int(?:8|16|32|64|128|256|512)|Float32|Float64)$/.test(target)) result = nativeNumber(node, target);
   else result = convert(node, target, inference);
   if (base === 'jsonextractbool') return result === invalid ? 0 : Number(result);
-  return result === invalid ? defaultValueForType(type) : result;
+  return result === invalid ? blankValueForType(type) : result;
 }
 
 function mergeObjects(

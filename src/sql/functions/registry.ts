@@ -3,6 +3,7 @@ import {
   isAggregateFunctionDataType, isArrayDataType, isLowCardinalityDataType, isMapDataType, isNullableDataType,
   isVariantDataType, isDataType, lowCardinalityElementDataType, type DataType,
 } from '../../storage/types.js';
+import { lowCardinalityIfAllowed, removeLowCardinalityFromType } from '../../storage/low-cardinality.js';
 import type { Expression } from '../ast.js';
 
 /**
@@ -37,6 +38,8 @@ export interface FunctionContext {
   setting(name: string): boolean | bigint | number | string | undefined;
   /** Text of a value as ClickHouse prints it in TabSeparated output without escaping. */
   text(value: unknown, type: DataType): string | Uint8Array;
+  /** The text that toString gives, which some settings change. */
+  convertedText(value: unknown, type: DataType): string | Uint8Array;
   /** Prepares a conversion that follows the rules of CAST. */
   cast(from: DataType, to: DataType): (value: unknown) => unknown;
   /** Prepares a reader of dates with times for conversion functions, which follow `cast_string_to_date_time_mode`. */
@@ -192,7 +195,8 @@ export function resolveScalarFunction(
   const plain = declared.map((argument) => {
     if (lowCardinalityMode === 'keep' || !isLowCardinalityDataType(argument.declaredType)) {
       if (!argument.constant) ordinaryColumns += 1;
-      return argument.declaredType;
+      return lowCardinalityMode === 'default' && argument.declaredType.includes('LowCardinality(')
+        ? removeLowCardinalityFromType(argument.declaredType) : argument.declaredType;
     }
     hasLowCardinality = true;
     if (!argument.constant) lowCardinalityColumns += 1;
@@ -219,8 +223,7 @@ export function resolveScalarFunction(
   const plainResult = definition.result(args, context);
   let type = hasNullable ? nullable(plainResult) : plainResult;
   if (lowCardinalityMode === 'default' && hasLowCardinality && lowCardinalityColumns <= 1 && ordinaryColumns === 0) {
-    const wrapped = `LowCardinality(${type})`;
-    if (isDataType(wrapped)) type = wrapped as DataType;
+    type = lowCardinalityIfAllowed(type);
   }
   const direct = definition.prepare(args, context, plainResult);
   const prepared = definition.volatile === true ? rememberRows(direct) : direct;

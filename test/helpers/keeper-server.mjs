@@ -47,6 +47,9 @@ export class KeeperServer {
   connections = new Set();
   isSilent = false;
   answersToLose = [];
+  requestsToLose = [];
+  /** ClickHouse Keeper gives a client that comes back a new session. The nodes of the old one stay until it times out. */
+  continuesSessions = true;
 
   constructor({ sessionTimeoutMs = 30_000 } = {}) {
     this.sessionTimeoutMs = sessionTimeoutMs;
@@ -91,6 +94,9 @@ export class KeeperServer {
   /** Carries out the next operation of a type, and closes the connection in place of the answer. */
   loseAnswer(type, matches = () => true) { this.answersToLose.push({ type, matches }); }
 
+  /** Closes the connection in place of carrying out the next operation of a type on such a path. */
+  loseRequest(type, matches) { this.requestsToLose.push({ type, matches }); }
+
   children(path) { return [...this.nodes.get(path)?.children ?? []]; }
 
   newNode(data, owner) {
@@ -134,6 +140,7 @@ export class KeeperServer {
     const timeoutMs = Math.min(reader.int(), this.sessionTimeoutMs);
     const id = reader.long();
     if (id !== 0n) {
+      if (!this.continuesSessions) return undefined;
       const session = this.sessions.get(id);
       clearTimeout(session?.timer);
       return session;
@@ -162,18 +169,24 @@ export class KeeperServer {
     let path = '';
     if (type !== OPERATION.ping && type !== OPERATION.auth) {
       const start = reader.position;
+      const name = Object.keys(OPERATION).find((key) => OPERATION[key] === type);
+      if (type !== OPERATION.multi) {
+        path = reader.string();
+        reader.position = start;
+        const ignored = this.requestsToLose.findIndex((request) => request.type === name && request.matches(path));
+        if (ignored !== -1) {
+          this.requestsToLose.splice(ignored, 1);
+          socket.destroy();
+          return;
+        }
+      }
       try {
         if (type === OPERATION.multi) body = this.multi(session, reader);
-        else {
-          path = reader.string();
-          reader.position = start;
-          body = this.apply(type, session, reader, socket);
-        }
+        else body = this.apply(type, session, reader, socket);
       } catch (error) {
         if (!(error instanceof KeeperFailure)) throw error;
         code = error.code;
       }
-      const name = Object.keys(OPERATION).find((key) => OPERATION[key] === type);
       const lost = this.answersToLose.findIndex((answer) => answer.type === name && answer.matches(path));
       if (lost !== -1) {
         this.answersToLose.splice(lost, 1);

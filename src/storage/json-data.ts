@@ -40,6 +40,7 @@ interface JsonInputOptions {
   readonly allowLiteralAndNested: boolean;
   readonly skipInvalidTypedPaths?: boolean;
   readonly dateTimeInputFormat?: DateTimeInputMode;
+  readonly maxDepth?: number;
 }
 const jsonFieldInference = new AsyncLocalStorage<{ readonly infer: JsonFieldInference; readonly options: JsonInputOptions }>();
 
@@ -526,6 +527,16 @@ export function normalizeJsonValue(
   return markNormalizedJsonValue(normalized, type);
 }
 
+/** An array has no NULL: next to other arrays it is an empty one. */
+function fillNullArrays(items: JsonValue[], type: string): void {
+  if (!type.startsWith('Array(Array(')) return;
+  const elementType = type.slice('Array('.length, -1);
+  items.forEach((item, index) => {
+    if (item === null) items[index] = [];
+    else if (Array.isArray(item)) fillNullArrays(item, elementType);
+  });
+}
+
 function inferJsonFields(
   value: JsonValue, path: string | undefined, typed: ReadonlySet<string>, infer: JsonFieldInference, options: JsonDataTypeOptions,
 ): void {
@@ -536,7 +547,9 @@ function inferJsonFields(
     const scalar = jsonObjectScalar(item) ?? item;
     if (scalar !== null && (typeof scalar !== 'object' || Array.isArray(scalar)) && jsonFieldType(value, key) === undefined &&
         (typeof scalar === 'string' || Array.isArray(scalar))) {
-      setJsonFieldType(value, key, infer(scalar, isJsonFloatField(value, key), options));
+      const type = infer(scalar, isJsonFloatField(value, key), options);
+      if (Array.isArray(scalar) && type !== undefined) fillNullArrays(scalar as JsonValue[], type);
+      setJsonFieldType(value, key, type);
     }
     inferJsonFields(item, childPath, typed, infer, options);
   }
@@ -647,7 +660,7 @@ export function serializeJsonValue(value: JsonValue, preserveNumberTypes = false
 }
 
 export function parseJsonDocument(source: string): JsonObject {
-  const value = new LosslessJsonValueParser(source).parse();
+  const value = new LosslessJsonValueParser(source, jsonFieldInference.getStore()?.options.maxDepth ?? 1000).parse();
   return normalizeJsonObject(value, '$');
 }
 
@@ -869,8 +882,9 @@ function splitArguments(source: string): string[] | undefined {
 
 class LosslessJsonValueParser {
   private position = 0;
+  private depth = 0;
 
-  constructor(private readonly source: string) {}
+  constructor(private readonly source: string, private readonly maxDepth: number) {}
 
   parse(): unknown {
     const value = this.parseValue();
@@ -879,11 +893,24 @@ class LosslessJsonValueParser {
     return value;
   }
 
+  private nested(parse: () => unknown): unknown {
+    this.requireDepth(this.depth += 1);
+    const value = parse();
+    this.depth -= 1;
+    return value;
+  }
+
+  private requireDepth(depth: number): void {
+    if (depth <= this.maxDepth) return;
+    throw new ClickHouseError('INCORRECT_DATA', `Cannot insert data into JSON column: Maximum JSON depth (${this.maxDepth}) exceeded. ` +
+      'Consider raising input_format_json_max_depth setting');
+  }
+
   private parseValue(): unknown {
     this.skipSpace();
     const character = this.source[this.position];
-    if (character === '{') return this.parseObject();
-    if (character === '[') return this.parseArray();
+    if (character === '{') return this.nested(() => this.parseObject());
+    if (character === '[') return this.nested(() => this.parseArray());
     if (character === '"') return this.parseString();
     if (character === 't' && this.source.startsWith('true', this.position)) {
       this.position += 4;
@@ -913,6 +940,7 @@ class LosslessJsonValueParser {
       const key = this.parseString();
       this.skipSpace();
       this.expect(':');
+      this.requireDepth(this.depth + 1);
       const value = this.parseValue();
       result[key] = value;
       entries.push({ key, value });

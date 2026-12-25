@@ -9,7 +9,7 @@ import { decimalTypeInfo, formatDecimalText } from '../storage/decimal.js';
 import { enumCodeForValue, enumLabelForValue } from '../storage/enums.js';
 import { fixedStringLength, isFixedStringDataType, normalizeFixedStringValue } from '../storage/fixed-string.js';
 import { formatFloatText } from '../storage/float-text.js';
-import { defaultValueForType } from '../storage/merge-tree.js';
+import { blankValueForType } from '../storage/merge-tree.js';
 import { formatTimeValue, time64PrecisionOf } from '../storage/time-value.js';
 import { decodeRowBinaryValue, encodeRowBinaryValue } from './row-binary.js';
 import {
@@ -552,7 +552,7 @@ function readArrowValue(data: arrow.Vector, index: number, target?: DataType, fi
 
 function fillNestedDefaults(value: unknown, declared: DataType): unknown {
   const { type, nullable } = unwrap(declared);
-  if (value === null) return nullable || isVariantDataType(type) || type === 'Dynamic' ? null : defaultValueForType(declared);
+  if (value === null) return nullable || isVariantDataType(type) || type === 'Dynamic' ? null : blankValueForType(declared);
   if (!Array.isArray(value)) return value;
   if (isArrayDataType(type)) {
     const element = arrayElementDataType(type);

@@ -11,7 +11,7 @@ import { storedValueConverter } from './stored-value.js';
 export type BinaryValueReader = (cursor: BinaryCursor) => unknown;
 
 function readString(cursor: BinaryCursor): string | Buffer {
-  const length = cursor.varUInt();
+  const length = cursor.stringSize();
   const from = cursor.advance(length);
   const { data, position } = cursor;
   if (length < 48) {
@@ -48,8 +48,7 @@ export function rowBinaryReader(source: string): BinaryValueReader {
     case 'array': {
       const element = rowBinaryReader(shape.element);
       return (cursor) => {
-        const length = cursor.varUInt();
-        if (length > 1 << 30) fail('TOO_LARGE_ARRAY_SIZE', `Too large array size: ${length}`);
+        const length = cursor.arraySize();
         const items: unknown[] = [];
         for (let index = 0; index < length; index += 1) items.push(element(cursor));
         return items;

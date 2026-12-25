@@ -13,6 +13,8 @@ import {
   type NativeBlockReader,
 } from './native.js';
 import type { RemoteReplica } from '../distributed/clusters.js';
+import { errorNameOfCode } from '../error-classification.js';
+import { ClickHouseError } from '../error-definitions.js';
 import type { DataType } from '../storage/types.js';
 import { quoteNativeQueryParameter } from './native-query-parameters.js';
 
@@ -397,18 +399,17 @@ function encodeEmptyDataPacket(revision: number): Buffer {
   ]);
 }
 
-async function readNativeException(reader: NativeSocketReader): Promise<Error> {
+/** The error of a remote server with its own code, so that it stays the same error for the client of this server. */
+async function readNativeException(reader: NativeSocketReader): Promise<ClickHouseError> {
   const code = (await reader.readBytes(4)).readInt32LE(0);
   const name = await readNativeString(reader);
   const message = await readNativeString(reader);
-  const stack = await readNativeString(reader);
+  await readNativeString(reader);
   const nested = (await reader.readBytes(1)).readUInt8(0);
-  const details = stack === '' ? message : `${message}\n${stack}`;
-  if (nested !== 0) {
-    const inner = await readNativeExceptionBody(reader);
-    return new Error(`Remote ${name} (${code}): ${details}\nCaused by ${inner}`);
-  }
-  return new Error(`Remote ${name} (${code}): ${details}`);
+  const cause = nested === 0 ? '' : `\nCaused by ${await readNativeExceptionBody(reader)}`;
+  const errorName = errorNameOfCode(code);
+  const text = message.replace(/^DB::Exception: /, '') + cause;
+  return errorName === undefined ? new ClickHouseError('UNKNOWN_EXCEPTION', `${name} (${code}): ${text}`) : new ClickHouseError(errorName, text);
 }
 
 async function readNativeExceptionBody(reader: NativeSocketReader): Promise<string> {

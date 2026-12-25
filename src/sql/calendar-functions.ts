@@ -21,11 +21,13 @@ import {
   timeZoneOffsetAt,
   type DataType,
 } from '../storage/types.js';
+import { lowCardinalityIfAllowed } from '../storage/low-cardinality.js';
 import { calendarFormatParts, monthNames, weekdayNames } from './calendar-format.js';
 import { parseCalendar, validateCalendarParseFormat } from './calendar-parsing.js';
 import { isFixedStringDataType } from '../storage/fixed-string.js';
 import { isBestEffortDateTime, parseBestEffortDateTime } from './best-effort-date-time.js';
 import { parseDateTimeString, type DateTimeInputMode } from './date-time-conversion.js';
+import { expressionSetting } from './expression-settings.js';
 import { requireTimeZone } from './functions/typed-arguments.js';
 
 const calendarNames = new Set([
@@ -169,6 +171,11 @@ function nullableResult(type: DataType, types: readonly (DataType | undefined)[]
   return types.some(isNullableValueType) ? ('Nullable(' + type + ')') as DataType : type;
 }
 
+/** Whether a function that rounds a value of this kind keeps its range, instead of fitting the result into a Date or a DateTime. */
+function keepsRange(kind: ReturnType<typeof dateKind>): boolean {
+  return (kind === 'Date32' || kind === 'DateTime64') && expressionSetting('enable_extended_results_for_datetime_functions') === true;
+}
+
 export function calendarBucketType(
   input: DataType | undefined,
   unit: CalendarUnit,
@@ -193,8 +200,8 @@ export function calendarBucketType(
     if (kind === 'Date' || kind === 'Date32') result = kind;
     else if (kind === 'DateTime') result = dateTimeType(timeZone);
     else result = dateTime64Type(dateTime64PrecisionOf(input) ?? 3, timeZone);
-  } else if (dateResult) result = 'Date';
-  else result = dateTimeType(timeZone);
+  } else if (dateResult) result = keepsRange(kind) ? 'Date32' : 'Date';
+  else result = keepsRange(kind) ? dateTime64Type(0, timeZone) : dateTimeType(timeZone);
   return nullableResult(result, [input, origin]);
 }
 
@@ -210,17 +217,20 @@ export function calendarTruncType(
 ): DataType {
   if (input === 'Nullable(Nothing)') return input;
   const kind = dateKind(input);
-  if (kind === undefined || zone !== undefined && (zone === '' || !validTimeZone(zone))) {
-    throw new Error('Invalid dateTrunc arguments');
-  }
+  const refuse = (message: string): ClickHouseError => new ClickHouseError('ILLEGAL_TYPE_OF_ARGUMENT', message);
+  if (kind === undefined) throw refuse(`Illegal type ${input} of 2nd argument of function dateTrunc. Should be a date or a date with time`);
+  if (zone === '') throw refuse('Provided time zone must be non-empty and be a valid time zone');
+  if (zone !== undefined) requireTimeZone(zone);
   const date = kind === 'Date' || kind === 'Date32';
   const precision = subsecondPrecision(unit);
   if (date && !['day', 'week', 'month', 'quarter', 'year'].includes(unit) ||
-      precision !== undefined && kind !== 'DateTime64') throw new Error('Invalid dateTrunc unit for ' + input);
+      precision !== undefined && kind !== 'DateTime64') {
+    throw refuse(date ? `Illegal type ${input} of argument for function dateTrunc` : `Illegal interval kind for argument data type ${input}`);
+  }
   const calendar = ['week', 'month', 'quarter', 'year'].includes(unit);
   const extended = kind === 'Date32' || kind === 'DateTime64';
   if (zone !== undefined && date && calendar && (!extended || legacy)) {
-    throw new Error('Time zone is not supported for this dateTrunc result');
+    throw refuse(`The timezone argument of function dateTrunc with datepart '${unit}' is allowed only when the 2nd argument has the type DateTime`);
   }
   const timeZone = zone ?? timeZoneOf(input);
   const result: DataType = calendar ? extended && !legacy ? 'Date32' : 'Date' :
@@ -228,7 +238,7 @@ export function calendarTruncType(
       extended && !legacy ? dateTime64Type(0, timeZone) : dateTimeType(timeZone);
   const nullable = nullableResult(result, [input]);
   return isLowCardinalityDataType(input)
-    ? lowCardinalityDataType(nullable as Parameters<typeof lowCardinalityDataType>[0]) : nullable;
+    ? lowCardinalityIfAllowed(nullable) : nullable;
 }
 
 export function truncateCalendar(
@@ -407,12 +417,15 @@ export function calendarFunctionType(
   }
   let result: DataType;
   if (dateStarts.has(name) || name === 'tostartofisoyear' || name === 'tolastdayofmonth' ||
-      name === 'tolastdayofweek') result = 'Date';
+      name === 'tolastdayofweek') result = keepsRange(kind) ? 'Date32' : 'Date';
   else if (name === 'toyearweek' || name === 'yearweek' ||
       relativeUnit(name) !== undefined && name !== 'torelativeyearnum') result = 'UInt32';
   else if (name === 'torelativeyearnum') result = 'UInt16';
   else if (isoYearNames.has(name)) result = 'UInt16';
-  else if (timeStarts.has(name)) result = dateTimeType(zone as string | undefined ?? timeZoneOf(types[0]!));
+  else if (timeStarts.has(name)) {
+    const timeZone = zone as string | undefined ?? timeZoneOf(types[0]!);
+    result = keepsRange(kind) ? dateTime64Type(dateTime64PrecisionOf(types[0]!) ?? 3, timeZone) : dateTimeType(timeZone);
+  }
   else if (name === 'tostartofsecond' || fractionStart !== undefined) {
     if (kind !== 'DateTime64') return undefined;
     const precision = Math.max(dateTime64PrecisionOf(types[0]!) ?? 3, fractionStart ?? 0) as 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
@@ -531,6 +544,8 @@ function formatCalendar(value: unknown, type: DataType, format: string, zone: st
   const { year, month, day, dayNumber, hour, minute, second } = parts;
   const weekday = sundayIndex(dayNumber);
   const pad = (number: number, width = 2): string => String(number).padStart(width, '0');
+  /** A number that only gets a leading zero because of MySQL. */
+  const short = (number: number): string => expressionSetting('formatdatetime_format_without_leading_zeros') === true ? String(number) : pad(number);
   const hour12 = hour % 12 || 12;
   const ampm = hour < 12 ? 'AM' : 'PM';
   let iso: readonly [number, number] | undefined;
@@ -541,17 +556,20 @@ function formatCalendar(value: unknown, type: DataType, format: string, zone: st
       case 'a': return weekdayNames[weekday]!.slice(0, 3);
       case 'W': return weekdayNames[weekday]!;
       case 'b': return monthNames[month - 1]!.slice(0, 3);
-      case 'M': return monthNames[month - 1]!;
-      case 'c': case 'm': return pad(month);
+      case 'M': return expressionSetting('formatdatetime_parsedatetime_m_is_month_name') === false ? pad(minute) : monthNames[month - 1]!;
+      case 'c': return short(month);
+      case 'm': return pad(month);
       case 'C': return pad(Math.floor(year / 100));
       case 'd': return pad(day);
-      case 'e': return String(day);
+      case 'e': return expressionSetting('formatdatetime_e_with_space_padding') === true ? String(day).padStart(2) : String(day);
       case 'D': return pad(month) + '/' + pad(day) + '/' + pad(year % 100);
       case 'F': return pad(year, 4) + '-' + pad(month) + '-' + pad(day);
       case 'g': return pad(Math.max(0, Math.min(9999, isoWeek()[0])) % 100);
       case 'G': return pad(Math.max(0, Math.min(9999, isoWeek()[0])), 4);
-      case 'h': case 'I': case 'l': return pad(hour12);
-      case 'H': case 'k': return pad(hour);
+      case 'h': case 'I': return pad(hour12);
+      case 'l': return short(hour12);
+      case 'H': return pad(hour);
+      case 'k': return short(hour);
       case 'i': return pad(minute);
       case 'j': return pad(calendarDayOfYear(dayNumber, year), 3);
       case 'n': return '\n';
@@ -568,9 +586,15 @@ function formatCalendar(value: unknown, type: DataType, format: string, zone: st
       case 'y': return pad(year % 100);
       case 'Y': return pad(year, 4);
       case 'f': {
-        const scale = 10n ** BigInt(dateTime64PrecisionOf(type) ?? 0);
+        const precision = dateTime64PrecisionOf(type) ?? 0;
+        const scale = 10n ** BigInt(precision);
         const ticks = typeof value === 'bigint' ? value : 0n;
         const fraction = ((ticks % scale) + scale) % scale;
+        const isShort = expressionSetting('formatdatetime_f_prints_single_zero') === true;
+        if (isShort && precision === 0) return '0';
+        if (precision > 0 && (isShort || expressionSetting('formatdatetime_f_prints_scale_number_of_digits') === true)) {
+          return String(fraction).padStart(precision, '0');
+        }
         return String(fraction * 1000000n / scale).padStart(6, '0');
       }
       case 'z': {
@@ -852,7 +876,7 @@ export function evaluateCalendarBucket(
   if (origin !== undefined) {
     if ((typeof value !== 'number' && typeof value !== 'bigint') ||
         (typeof origin.value !== 'number' && typeof origin.value !== 'bigint')) throw new Error('Invalid interval origin');
-    if (value < origin.value) throw new Error('The interval origin must be at or before the input');
+    if (value < origin.value) throw new ClickHouseError('BAD_ARGUMENTS', 'The origin must be before the end date / date with time');
     if (unit === 'month' || unit === 'quarter' || unit === 'year') {
       const start = calendarParts(origin.value, effectiveType, effectiveZone);
       const end = calendarParts(value, effectiveType, effectiveZone);
@@ -900,6 +924,7 @@ export function evaluateCalendarBucket(
       const rounded = Math.floor(index / width) * width + 1900 * 12;
       day = firstDayOfMonth(Math.floor(rounded / 12), ((rounded % 12) + 12) % 12 + 1);
     }
+    if (keepsRange(kind)) return day;
     if (kind === 'Date32') return Number(BigInt.asUintN(16, BigInt(day)));
     return Math.max(0, Math.min(65535, day));
   }
@@ -914,12 +939,13 @@ export function evaluateCalendarBucket(
     const minimumLutDay = dateToDayNumber32('1900-01-01');
     const roundedDay = Math.floor(parts.dayNumber / count) * count;
     const day = kind === 'Date32' && parts.dayNumber >= minimumLutDay ? Math.max(minimumLutDay, roundedDay) : roundedDay;
-    return dateTimeResult(wallSeconds(day, 0, 0, 0, effectiveZone), kind === 'Date');
+    const start = wallSeconds(day, 0, 0, 0, effectiveZone);
+    return keepsRange(kind) ? BigInt(start) : dateTimeResult(start, kind === 'Date');
   }
   const precision = kind === 'DateTime64' ? dateTime64PrecisionOf(input) ?? 3 : 0;
   const whole = typeof value === 'bigint' ? floorDivide(value, 10n ** BigInt(precision)) : BigInt(value as number);
   const seconds = roundCalendarSeconds(whole, unit as 'day' | 'hour' | 'minute' | 'second', count, effectiveZone);
-  return dateTimeResult(seconds, kind === 'DateTime64');
+  return keepsRange(kind) ? BigInt(seconds) : dateTimeResult(seconds, kind === 'DateTime64');
 }
 
 function timestampNanoseconds(value: unknown, type: DataType, zone?: string): bigint {
@@ -939,7 +965,9 @@ function dateDiff(
   values: readonly unknown[], types: readonly (DataType | undefined)[], fullUnits = false,
 ): bigint {
   const unit = typeof values[0] === 'string' ? units.get(values[0].toLowerCase()) : undefined;
-  if (unit === undefined) throw new Error('Unsupported dateDiff unit ' + String(values[0]));
+  if (unit === undefined) {
+    throw new ClickHouseError('BAD_ARGUMENTS', `Function ${fullUnits ? 'age' : 'dateDiff'} does not support '${String(values[0])}' unit`);
+  }
   const startType = types[1]!;
   const endType = types[2]!;
   const explicitZone = values.length === 4 ? values[3] : undefined;
@@ -1115,6 +1143,8 @@ export function evaluateCalendarFunction(
     ? calendarParts(normalizeDateTime64Value(values[0], 0, zone), 'DateTime64(0)', zone)
     : calendarParts(values[0], type, zone);
   const { year, month, day, dayNumber, hour, minute, second } = parts;
+  const isWide = keepsRange(dateKind(type));
+  const fitDate = (result: number): number => isWide ? result : Math.max(0, Math.min(65535, result));
   const relative = relativeUnit(name);
   if (relative !== undefined) return relativeCalendarNumber(relative, parts, values[0], type, zone);
   switch (name) {
@@ -1126,14 +1156,13 @@ export function evaluateCalendarFunction(
     case 'toisoweek': case 'week_of_year': return calendarWeek(dayNumber, 3)[1];
     case 'toisoyear': case 'year_of_week': return Math.max(0, Math.min(9999, calendarWeek(dayNumber, 3)[0]));
     case 'tostartofisoyear': {
-      const bounded = Math.max(0, Math.min(65535, dayNumber));
-      const isoYear = calendarWeek(bounded, 3)[0];
-      return Math.max(0, Math.min(65535, weekStart(yearStart(isoYear) + 3, true)));
+      const isoYear = calendarWeek(fitDate(dayNumber), 3)[0];
+      return fitDate(weekStart(yearStart(isoYear) + 3, true));
     }
     case 'tolastdayofmonth':
-      return Math.max(0, Math.min(65535, firstDayOfMonth(year, month) + daysInMonth(year, month) - 1));
+      return fitDate(firstDayOfMonth(year, month) + daysInMonth(year, month) - 1);
     case 'tolastdayofweek':
-      return Math.max(0, Math.min(65535, weekStart(dayNumber, Boolean(mode & 1)) + 6));
+      return fitDate(weekStart(dayNumber, Boolean(mode & 1)) + 6);
     case 'todayofweek': case 'dayofweek': case 'day_of_week': {
       const index = mode & 2 ? sundayIndex(dayNumber) : (sundayIndex(dayNumber) + 6) % 7;
       return index + ((mode & 2 ? mode & 1 : !(mode & 1)) ? 1 : 0);
@@ -1161,7 +1190,7 @@ export function evaluateCalendarFunction(
       const monday = name === 'tomonday' || Boolean(mode & 1);
       first = dayNumber - (monday ? (sundayIndex(dayNumber) + 6) % 7 : sundayIndex(dayNumber));
     }
-    return Math.max(0, Math.min(65535, first));
+    return fitDate(first);
   }
   const interval = timeStarts.get(name);
   if (interval !== undefined) {
@@ -1177,6 +1206,7 @@ export function evaluateCalendarFunction(
         ? roundCalendarSeconds(whole, 'hour', 1, zone)
         : roundCalendarSeconds(whole, 'minute', interval / 60, zone);
     }
+    if (isWide) return seconds * 10n ** BigInt(dateTime64PrecisionOf(type) ?? 3);
     return Number(seconds < 0n ? 0n : seconds > 4294967295n ? 4294967295n : seconds);
   }
   throw new Error('Unsupported calendar function ' + name);

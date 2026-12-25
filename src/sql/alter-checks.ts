@@ -35,16 +35,6 @@ export function checkAlterSupport(engine: string, kind: Kind): void {
   throw new ClickHouseError('NOT_IMPLEMENTED', `Alter of type '${kind}' is not supported by storage ${engine}.`);
 }
 
-/** Replicas agree on the definition of their table, so only the changes that stay on one server are possible. */
-export function checkReplicatedAlter(metadata: TableMetadata, commands: readonly DefinitionCommand[]): void {
-  if (metadata.engine !== 'ReplicatedMergeTree') return;
-  const other = commands.find(({ kind }) => !COMMENTS.includes(kind) && kind !== 'MODIFY_SETTING' && kind !== 'RESET_SETTING');
-  if (other !== undefined) {
-    throw new ClickHouseError('NOT_IMPLEMENTED', `ALTER TABLE ${other.kind.replaceAll('_', ' ')} needs replicated log coordination for ` +
-      `${metadata.database}.${metadata.name}`);
-  }
-}
-
 interface KeyColumns {
   /** The columns that are elements of a key. */
   readonly sorting: ReadonlySet<string>;

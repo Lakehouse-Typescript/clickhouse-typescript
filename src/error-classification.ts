@@ -8,6 +8,10 @@ const namesByCode = new Map<number, ErrorName>(
   (Object.entries(ERROR_CODES) as [ErrorName, number][]).map(([name, code]) => [code, name]),
 );
 
+export function errorNameOfCode(code: number): ErrorName | undefined {
+  return namesByCode.get(code);
+}
+
 /**
  * ClickHouse error names for messages of errors that carry no code of their own. The first match wins, so specific
  * patterns come before general ones.

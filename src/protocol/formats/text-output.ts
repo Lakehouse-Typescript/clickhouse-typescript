@@ -9,7 +9,7 @@ import {
 import { ArrayText, MapText, TupleText } from './composite-text.js';
 import { storedType } from './format-types.js';
 import {
-  AddressText, BoolText, DateText, DateTime64Text, DateTimeText, DecimalText, EnumText, FloatText, NullableText,
+  AddressText, BoolText, DateText, DateTime64Text, DateTimeText, DecimalText, EnumText, FloatText, KustoIntervalText, NullableText,
   NumberText, StringText, TimeText, TypeText, xmlText,
 } from './scalar-text.js';
 import { type ByteSink, sanitizeUtf8, TSV_ESCAPES } from './sink.js';
@@ -274,7 +274,9 @@ function createTypeText(type: string, settings: TextOutputSettings): TypeText {
   const decimal = decimalTypeInfo(type);
   if (decimal !== undefined) return new DecimalText(settings, decimal.scale);
   if (/^U?Int\d+$/.test(type)) return new NumberText(settings, settings.quoteIntegers && Number(/\d+$/.exec(type)![0]) >= 64);
-  if (type.startsWith('Interval')) return new NumberText(settings, settings.quoteIntegers);
+  if (type.startsWith('Interval')) {
+    return settings.kustoIntervals ? new KustoIntervalText(settings, type.slice('Interval'.length)) : new NumberText(settings, settings.quoteIntegers);
+  }
   if (type === 'Float64') return new FloatText(settings, 64);
   if (type === 'Float32' || type === 'BFloat16') return new FloatText(settings, 32);
   if (type === 'Bool') return new BoolText(settings);

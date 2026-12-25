@@ -47,7 +47,7 @@ test('arraySplit and arrayReverseSplit split on opposite sides of matching eleme
     });
     await assert.rejects(
       engine.execute('SELECT arraySplit((x,y)->x>y,[1,2,3],[1])'),
-      /same size/,
+      /must have equal size/,
     );
   });
 });

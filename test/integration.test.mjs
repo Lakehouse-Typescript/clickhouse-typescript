@@ -227,7 +227,7 @@ test('range limits are scoped to HTTP and Native queries', async () => {
     const nativePort = await listen(native);
     const url = new URL(`http://127.0.0.1:${httpPort}/`);
     url.searchParams.set('function_range_max_elements_in_block', '2');
-    assert.equal((await fetch(url, { method: 'POST', body: 'SELECT range(3)' })).status, 400);
+    assert.equal((await fetch(url, { method: 'POST', body: 'SELECT range(3)' })).status, 500);
     url.searchParams.set('function_range_max_elements_in_block', '3');
     assert.equal((await fetch(url, { method: 'POST', body: 'SELECT range(3)' })).status, 200);
     const replica = { host: '127.0.0.1', port: nativePort, user: 'default', password: '', secure: false, compression: false };

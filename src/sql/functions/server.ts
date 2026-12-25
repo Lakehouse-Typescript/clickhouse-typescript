@@ -7,10 +7,10 @@ import { ClickHouseError } from '../../error-definitions.js';
 import { decimalTypeInfo } from '../../storage/decimal.js';
 import { isEnumDataType } from '../../storage/enums.js';
 import { fixedStringLength, isFixedStringDataType } from '../../storage/fixed-string.js';
-import { defaultValueForType } from '../../storage/merge-tree.js';
+import { blankValueForType, defaultValueForType } from '../../storage/merge-tree.js';
 import {
   arrayElementDataType, escapeFileName, isArrayDataType, isDataType, isLowCardinalityDataType, isMapDataType, isNullableDataType, isTupleDataType,
-  isVariantDataType, lowCardinalityElementDataType, mapKeyValueDataTypes, tupleFields, variantDataType, variantDataTypes, type DataType,
+  isDynamicValue, isVariantDataType, lowCardinalityElementDataType, mapKeyValueDataTypes, tupleFields, variantDataType, variantDataTypes, type DataType,
 } from '../../storage/types.js';
 import { catalogSetting, catalogValue } from '../settings-catalog.js';
 import { illegalType, type FunctionArgument, type FunctionContext, type ScalarFunction } from './registry.js';
@@ -82,6 +82,10 @@ export function valueByteSize(value: unknown, type: DataType): number {
     const [key, item] = mapKeyValueDataTypes(type);
     return (value as readonly (readonly unknown[])[]).reduce((size, entry) =>
       size + valueByteSize(entry[0], key) + valueByteSize(entry[1], item), 8);
+  }
+  if (type === 'Dynamic' || type.startsWith('Dynamic(') || isVariantDataType(type)) {
+    // The number of the type and the place of the value in the column of that type, then the value.
+    return 9 + (isDynamicValue(value) && value.value !== null ? valueByteSize(value.value, value.type as DataType) : 0);
   }
   throw new ClickHouseError('NOT_IMPLEMENTED', `byteSize for type ${type} is not supported`);
 }
@@ -165,21 +169,21 @@ function sleepFunction(name: string, eachRow: boolean): ScalarFunction {
       }
       return 'UInt8';
     },
-    prepare: (args) => {
+    prepare: (args, context) => {
       const seconds = plainNumber(args[0]!.value);
       if (!Number.isFinite(seconds) || seconds < 0) {
         throw new ClickHouseError('BAD_ARGUMENTS', 'Cannot sleep infinite or NaN time (not implemented)');
       }
-      const limit = 3;
+      const limit = Number(context.setting('function_sleep_max_microseconds_per_block') ?? 3_000_000);
       let total = 0;
       let done = false;
       return () => {
         if (!eachRow && done) return 0;
         done = true;
         total += seconds;
-        if (total > limit) {
+        if (limit > 0 && total * 1e6 > limit) {
           throw new ClickHouseError('TOO_SLOW',
-            `The maximum sleep time is ${limit * 1e6} microseconds. Requested: ${Math.trunc(total * 1e6)} microseconds`);
+            `The maximum sleep time is ${limit} microseconds. Requested: ${Math.trunc(total * 1e6)} microseconds`);
         }
         if (seconds > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, seconds * 1000);
         return 0;
@@ -284,13 +288,13 @@ export const SERVER_FUNCTIONS: readonly ScalarFunction[] = [
   ...(['UInt8', 'UInt16', 'UInt32', 'UInt64', 'Int8', 'Int16', 'Int32', 'Int64', 'Float32', 'Float64', 'Date', 'DateTime',
     'String'] as const).map(emptyArrayFunction),
   {
-    name: 'emptyArrayToSingle', arguments: 1,
+    name: 'emptyArrayToSingle', arguments: 1, lowCardinality: 'keep',
     result: (args, context) => {
       if (!isArrayDataType(args[0]!.type)) throw illegalType(context, args[0]!.declaredType, 0, 'Array');
       return args[0]!.type;
     },
     prepare: (args) => {
-      const missing = defaultValueForType(arrayElementDataType(args[0]!.type as `Array(${string})`));
+      const missing = blankValueForType(arrayElementDataType(args[0]!.type as `Array(${string})`));
       return ([array]) => (array as readonly unknown[]).length === 0 ? [missing] : array;
     },
   },

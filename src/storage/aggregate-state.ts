@@ -3412,7 +3412,8 @@ function compareSortedArrayValues(type: DataType, left: unknown, right: unknown)
   const a = typeof left === 'number' && Number.isNaN(left);
   const b = typeof right === 'number' && Number.isNaN(right);
   if (a || b) return a === b ? 0 : a ? -1 : 1;
-  return compareTypedAggregateValues(type, left, right);
+  // Unlike NaN, a NULL in an array, a tuple or a map comes before all values.
+  return compareTypedAggregateValues(type, left, right, 1, -1);
 }
 
 function insertGroupArraySorted(values: ColumnValue[], value: ColumnValue, type: DataType, limit: number): void {
@@ -3740,7 +3741,9 @@ export function finalizeAccumulator(
     case 'grouparrayinsertat': {
       const type = uniqExactArgumentType(argumentTypes[0]!);
       const parameter = parameters?.[0];
-      const fallback = parameter == null ? defaultAggregateValue(type) : normalizeAggregateParameter(type, parameter);
+      // This function fills gaps with the default of the type itself, which for Date32 is the first day of its range.
+      const fallback = parameter != null ? normalizeAggregateParameter(type, parameter)
+        : baseDataType(type) === 'Date32' ? -25_567 : defaultAggregateValue(type);
       const values = accumulator.values as ColumnValue[];
       const length = Number(insertArrayLength(parameters)) || values.length;
       return Array.from({ length }, (_, index) => values[index] ?? fallback);

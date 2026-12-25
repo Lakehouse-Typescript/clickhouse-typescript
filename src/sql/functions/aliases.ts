@@ -1,6 +1,6 @@
 /** Alternative names that ClickHouse accepts in any letter case, in lower case. */
 const CASE_INSENSITIVE_ALIASES: Readonly<Record<string, string>> = {
-  anova: 'analysisOfVariance', any_value: 'any', any_value_respect_nulls: 'any_respect_nulls',
+  anova: 'analysisOfVariance', array_to_string: 'arrayStringConcat', any_value: 'any', any_value_respect_nulls: 'any_respect_nulls',
   approx_top_count: 'approx_top_k', arbitrary: 'any', bool_and: 'min', bool_or: 'max', cardinality: 'length',
   connection_id: 'connectionID', current_query_id: 'currentQueryID', current_schemas: 'currentSchemas',
   current_timezone: 'timezone', current_user: 'currentUser', date: 'toDate', day: 'toDayOfMonth', day_of_month: 'toDayOfMonth',

@@ -2,7 +2,7 @@ import { ClickHouseError } from '../error-definitions.js';
 import type { AccessPrivilege } from '../storage/access-control.js';
 import { type AlterTableStatement, parsePartition, type PartitionReference } from './alter-commands.js';
 import { parseCluster, parseIndexBody, parseUuid } from './create-table.js';
-import { forceQuoteName } from './definition-text.js';
+import { forceQuoteName, quoteText } from './definition-text.js';
 import type { QualifiedName, StatementCursor } from './statement-cursor.js';
 
 /** What a statement says that a table is. */
@@ -92,6 +92,8 @@ export interface OptimizeStatement extends OnCluster, QualifiedName {
   readonly deduplicate?: true;
   readonly deduplicateBy?: readonly DeduplicationColumns[];
   readonly cleanup?: true;
+  /** The text after the name and the cluster. */
+  readonly optionsSql: string;
 }
 
 export interface CheckStatement extends QualifiedName {
@@ -268,6 +270,7 @@ export function parseOptimize(cursor: StatementCursor): OptimizeStatement {
   cursor.expectWord('TABLE');
   const target = cursor.qualifiedName();
   const cluster = onCluster(cursor);
+  const start = cursor.peek().position;
   const partition = cursor.peek().text.toUpperCase() === 'PARTITION' ? parsePartition(cursor) : undefined;
   if (cursor.words('DRY', 'RUN')) throw new ClickHouseError('NOT_IMPLEMENTED', 'OPTIMIZE ... DRY RUN is not supported');
   const final = cursor.word('FINAL') || cursor.word('FORCE');
@@ -278,7 +281,7 @@ export function parseOptimize(cursor: StatementCursor): OptimizeStatement {
   return {
     kind: 'optimizeTable', ...target, ...cluster,
     ...(partition === undefined ? {} : { partition }), ...(final ? { final } : {}), ...(cleanup ? { cleanup } : {}),
-    ...(deduplicate ? { deduplicate } : {}), ...(by.length === 0 ? {} : { deduplicateBy: by }),
+    ...(deduplicate ? { deduplicate } : {}), ...(by.length === 0 ? {} : { deduplicateBy: by }), optionsSql: cursor.text(start),
   };
 }
 
@@ -355,26 +358,37 @@ export function parseDropIndex(cursor: StatementCursor): AlterTableStatement {
   };
 }
 
-/** The command and the text of a statement for the other servers of a cluster. Undefined for statements that only run on one server. */
+/** The command and the text of a statement for the other servers of a cluster. */
 export function clusterStatementText(
-  statement: ObjectStatement, defaultDatabase: string,
-): { readonly command: string; readonly query: string } | undefined {
+  statement: Exclude<ObjectStatement, CheckStatement>, defaultDatabase: string,
+): { readonly command: string; readonly query: string } {
   const name = (table: QualifiedName) => `${forceQuoteName(table.database ?? defaultDatabase)}.${forceQuoteName(table.name)}`;
+  const text = (command: string, ...rest: readonly (string | false)[]) => ({ command, query: [command, ...rest].filter(Boolean).join(' ') });
   switch (statement.kind) {
-    case 'dropTable': {
-      const command = `DROP ${statement.object ?? 'TABLE'}`;
-      return { command, query: `${command}${statement.ifExists ? ' IF EXISTS' : ''}${statement.ifEmpty ? ' IF EMPTY' : ''} ` +
-        `${statement.targets.map(name).join(', ')}${statement.sync ? ' SYNC' : ''}` };
-    }
+    case 'dropTable':
+      return text(`DROP ${statement.object ?? 'TABLE'}`, statement.ifExists && 'IF EXISTS', statement.ifEmpty && 'IF EMPTY',
+        statement.targets.map(name).join(', '), statement.sync && 'SYNC');
+    case 'detachTable':
+      return text(`DETACH ${statement.object}`, statement.ifExists && 'IF EXISTS', name(statement), statement.permanently && 'PERMANENTLY');
+    case 'attachTable': return text(`ATTACH ${statement.object}`, statement.ifNotExists && 'IF NOT EXISTS', name(statement));
+    case 'undropTable':
+      return text('UNDROP TABLE', name(statement), statement.uuid !== undefined && `UUID ${quoteText(statement.uuid)}`);
     case 'truncateTable':
-      if (statement.object !== undefined) return undefined;
-      return { command: 'TRUNCATE TABLE',
-        query: `TRUNCATE TABLE${statement.ifExists ? ' IF EXISTS' : ''} ${name(statement)}${statement.sync ? ' SYNC' : ''}` };
+      return text(`TRUNCATE ${statement.object ?? 'TABLE'}`, statement.ifExists && 'IF EXISTS', name(statement), statement.sync && 'SYNC');
     case 'renameTable':
-      if (statement.exchange || statement.object !== 'TABLE') return undefined;
-      return { command: 'RENAME TABLE', query: 'RENAME TABLE ' +
-        statement.pairs.map((pair) => `${pair.ifExists === true ? 'IF EXISTS ' : ''}${name(pair.from)} TO ${name(pair.to)}`).join(', ') };
-    default: return undefined;
+      return text(statement.exchange ? `EXCHANGE ${statement.object === 'TABLE' ? 'TABLES' : 'DICTIONARIES'}` : `RENAME ${statement.object}`,
+        statement.pairs.map((pair) =>
+          `${pair.ifExists === true ? 'IF EXISTS ' : ''}${name(pair.from)} ${statement.exchange ? 'AND' : 'TO'} ${name(pair.to)}`).join(', '));
+    case 'renameDatabase':
+      return text('RENAME DATABASE', statement.ifExists && 'IF EXISTS', forceQuoteName(statement.name), 'TO', forceQuoteName(statement.newName));
+    case 'detachDatabase': return text('DETACH DATABASE', statement.tolerant && 'IF EXISTS', forceQuoteName(statement.name));
+    case 'attachDatabase': return text('ATTACH DATABASE', statement.tolerant && 'IF NOT EXISTS', forceQuoteName(statement.name));
+    case 'truncateDatabase': {
+      const { like } = statement;
+      return text(statement.drop ? 'TRUNCATE DATABASE' : 'TRUNCATE ALL TABLES FROM', statement.ifExists && 'IF EXISTS', forceQuoteName(statement.database),
+        like !== undefined && `${like.not ? 'NOT ' : ''}${like.ignoreCase ? 'ILIKE' : 'LIKE'} ${quoteText(like.pattern)}`);
+    }
+    case 'optimizeTable': return text('OPTIMIZE TABLE', name(statement), statement.optionsSql);
   }
 }
 

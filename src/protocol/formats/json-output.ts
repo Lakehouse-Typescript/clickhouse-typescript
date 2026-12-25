@@ -151,6 +151,7 @@ export function* writeJsonEachRowWithProgress(
     line('max', (column) => extremes.max[column]);
   }
   if (table.rowsBeforeLimit !== undefined) sink.ascii(`{"rows_before_limit_at_least":${table.rowsBeforeLimit}}\n`);
+  if (table.rowsBeforeAggregation !== undefined) sink.ascii(`{"rows_before_aggregation":${table.rowsBeforeAggregation}}\n`);
 }
 
 /** The column that names the objects of JSONObjectEachRow, or -1. */
@@ -306,6 +307,7 @@ export function* writeJsonDocument(
   }
   sink.ascii(`,\n\n\t"rows": ${table.rowCount}`);
   if (table.rowsBeforeLimit !== undefined) sink.ascii(`,\n\n\t"rows_before_limit_at_least": ${table.rowsBeforeLimit}`);
+  if (table.rowsBeforeAggregation !== undefined) sink.ascii(`,\n\n\t"rows_before_aggregation": ${table.rowsBeforeAggregation}`);
   if (source.flag('output_format_write_statistics', true)) {
     sink.ascii(`,\n\n\t"statistics":\n\t{\n\t\t"elapsed": ${elapsedText(table.elapsedSeconds)},\n` +
       `\t\t"rows_read": ${table.rowsRead},\n\t\t"bytes_read": ${table.bytesRead}\n\t}`);

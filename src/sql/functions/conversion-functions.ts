@@ -337,8 +337,8 @@ const TO_STRING: ScalarFunction = {
     const { type } = args[0]!;
     if (args.length === 1) {
       if (type === 'String') return ([value]) => value;
-      if (type !== 'Dynamic' && !isVariantDataType(type)) return ([value]) => context.text(value, type);
-      return ([value]) => value === null || isDynamicValue(value) && value.value === null ? '' : context.text(value, type);
+      if (type !== 'Dynamic' && !isVariantDataType(type)) return ([value]) => context.convertedText(value, type);
+      return ([value]) => value === null || isDynamicValue(value) && value.value === null ? '' : context.convertedText(value, type);
     }
     const precision = dateTime64PrecisionOf(type);
     const zones = new Map<string, DataType>();
@@ -351,7 +351,7 @@ const TO_STRING: ScalarFunction = {
         zoned = (precision === undefined ? dateTimeTypeName(name) : dateTime64TypeName(precision, name)) as DataType;
         zones.set(name, zoned);
       }
-      return context.text(value, zoned);
+      return context.convertedText(value, zoned);
     };
   },
 };

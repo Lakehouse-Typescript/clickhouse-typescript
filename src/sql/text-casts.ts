@@ -4,7 +4,7 @@ import { ByteReader } from '../protocol/formats/input/byte-reader.js';
 import { plainInputSettings } from '../protocol/formats/input/input-settings.js';
 import { createTypeReader } from '../protocol/formats/input/type-input.js';
 import { formatClickHouseText } from '../storage/clickhouse-text.js';
-import { decodeAddressValue, type AddressDataType } from '../storage/address-types.js';
+import { decodeAddressValue, normalizeAddressValue, type AddressDataType } from '../storage/address-types.js';
 import { decimalTypeInfo } from '../storage/decimal.js';
 import { isFixedStringDataType, trimFixedStringPadding } from '../storage/fixed-string.js';
 import { memoizeByText } from '../storage/memoize.js';
@@ -12,6 +12,8 @@ import { parseTimeText, time64PrecisionOf } from '../storage/time-value.js';
 import { isArrayDataType, isMapDataType, isTupleDataType, type ColumnValue, type DataType } from '../storage/types.js';
 import { parseAccurateDate } from './accurate-date-cast.js';
 import { stringLiteralName } from './column-names.js';
+import { expressionSetting } from './expression-settings.js';
+import { outOfBounds } from './scalar-casts.js';
 
 /** Whether CAST reads text as a value of the type with the rules of the input formats. */
 export const readsCastText = memoizeByText((type: DataType): boolean =>
@@ -30,6 +32,20 @@ type TextCaster = (text: string) => ColumnValue;
 
 /** The reader for `CAST(text AS type)`. */
 export const textCaster = memoizeByText((type: DataType): TextCaster => {
+  const cast = strictTextCaster(type);
+  if (type !== 'IPv4' && type !== 'IPv6') return cast;
+  return (text) => {
+    try {
+      return cast(text);
+    } catch (error) {
+      if (expressionSetting('cast_ipv4_ipv6_default_on_conversion_error') !== true &&
+          expressionSetting(`input_format_${type.toLowerCase()}_default_on_conversion_error`) !== true) throw error;
+      return normalizeAddressValue(type as AddressDataType, type === 'IPv4' ? '0.0.0.0' : '::');
+    }
+  };
+});
+
+const strictTextCaster = memoizeByText((type: DataType): TextCaster => {
   if (type === 'Time' || type.startsWith('Time64(')) return timeCaster(type);
   const decimal = decimalTypeInfo(type);
   // A Decimal takes all digits that its integer holds, whatever its declared precision is.
@@ -81,7 +97,7 @@ export const textCaster = memoizeByText((type: DataType): TextCaster => {
 
 /** The reader for `CAST(text AS Nullable(type))`, where text that is no value of the type gives NULL. */
 export const tryTextCaster = memoizeByText((type: DataType): (text: string) => ColumnValue => {
-  const cast = textCaster(type);
+  const cast = strictTextCaster(type);
   if (type === 'Bool' || isArrayDataType(type) || isTupleDataType(type) || isMapDataType(type)) return cast;
   const integer = /^(U?)Int(8|16|32|64)$/.exec(type);
   if (integer !== null) return (text) => integerOrNull(text, integer[1] === '', Number(integer[2]));
@@ -111,7 +127,13 @@ const UUID_START = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}/i;
 function dateCaster(type: 'Date' | 'Date32', input: { whole(reader: ByteReader): unknown }): TextCaster {
   return (text) => {
     const day = parseAccurateDate(Buffer.from(text, 'utf8'), type === 'Date32', false);
-    if (day !== undefined) return day;
+    if (day !== undefined) {
+      if (type === 'Date' && (day === 0 || day === 0xffff) && expressionSetting('date_time_overflow_behavior') === 'throw') {
+        const exact = parseAccurateDate(Buffer.from(text, 'utf8'), true, false);
+        if (exact !== undefined && exact !== day) throw outOfBounds(exact, 'Date');
+      }
+      return day;
+    }
     const start = /^(?:\d{4}[^\d]\d{1,2}[^\d]\d{1,2}|\d{8})/.exec(text)?.[0].length ?? 0;
     if (start > 0 && start < text.length) throw incompletelyRead(text, type, start);
     return input.whole(new ByteReader(Buffer.from(text, 'utf8'))) as ColumnValue;

@@ -55,7 +55,7 @@ test('arrayTopK and arrayBottomK validate integer counts and aligned lambda arra
     await assert.rejects(engine.execute('SELECT arrayTopK(2.5,[1,2])'), /integer type/);
     await assert.rejects(
       engine.execute('SELECT arrayBottomK((x,y)->y,2,[1,2],[3])'),
-      /same size/,
+      /must have equal size/,
     );
   });
 });

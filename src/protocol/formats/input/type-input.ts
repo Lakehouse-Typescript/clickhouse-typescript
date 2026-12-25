@@ -4,7 +4,7 @@ import { roundBFloat16 } from '../../../storage/bfloat16.js';
 import { decimalTypeInfo } from '../../../storage/decimal.js';
 import { enumTypeInfo } from '../../../storage/enums.js';
 import { fixedStringLength, isFixedStringDataType } from '../../../storage/fixed-string.js';
-import { defaultValueForType } from '../../../storage/merge-tree.js';
+import { blankValueForType } from '../../../storage/merge-tree.js';
 import { parseTimeText, time64PrecisionOf } from '../../../storage/time-value.js';
 import {
   type DataType, dateTime64PrecisionOf, DynamicValue, exactNumericLiteral, normalizeValue, timeZoneOf,
@@ -116,7 +116,7 @@ class FieldReader extends TypeReader {
   constructor(
     type: string, settings: InputSettings, private readonly parse: (reader: ByteReader) => unknown,
     private readonly jsonOther?: (reader: ByteReader) => unknown, private readonly quotedOther?: (reader: ByteReader) => unknown,
-    private readonly anyQuote = true,
+    private readonly anyQuote = true, private readonly trimsLast = false,
   ) {
     super(type, settings);
   }
@@ -132,7 +132,7 @@ class FieldReader extends TypeReader {
   }
 
   override csv(reader: ByteReader): unknown {
-    readCsvField(reader, this.settings, this.anyQuote);
+    readCsvField(reader, this.settings, this.anyQuote, this.trimsLast);
     return this.parse(reader);
   }
 
@@ -154,6 +154,34 @@ class FieldReader extends TypeReader {
 
 const TRUE_WORDS = new Set(['true', 't', 'y', 'yes', 'on', 'enable', 'enabled', '1']);
 const FALSE_WORDS = new Set(['false', 'f', 'n', 'no', 'off', 'disable', 'disabled', '0']);
+
+/** An Enum; settings can say that the fields of TSV and CSV are numbers and not names. */
+class EnumReader extends FieldReader {
+  constructor(
+    type: string, settings: InputSettings, code: (reader: ByteReader) => number, private readonly number: (reader: ByteReader) => number,
+    jsonOther: (reader: ByteReader) => number,
+  ) {
+    super(type, settings, code, jsonOther);
+  }
+
+  override escaped(reader: ByteReader): unknown {
+    if (!this.settings.tsvEnumAsNumber) return super.escaped(reader);
+    reader.readEscaped(this.settings.tsvDelimiter, this.settings.tsvCrlf);
+    return this.number(reader);
+  }
+
+  override raw(reader: ByteReader): unknown {
+    if (!this.settings.tsvEnumAsNumber) return super.raw(reader);
+    reader.readRaw(this.settings.tsvDelimiter, this.settings.tsvCrlf);
+    return this.number(reader);
+  }
+
+  override csv(reader: ByteReader): unknown {
+    if (!this.settings.csvEnumAsNumber) return super.csv(reader);
+    readCsvField(reader, this.settings, true);
+    return this.number(reader);
+  }
+}
 
 function badBool(text: string): never {
   return fail('CANNOT_PARSE_BOOL', `Cannot parse boolean value here: ${quoteForError(text)}, should be 'true' or 'false' ` +
@@ -273,7 +301,7 @@ export function takeJsonNull(reader: ByteReader): boolean {
 /** An element of a composite value; NULL becomes the default value of a type without NULL. */
 function readElement(item: TypeReader, reader: ByteReader, settings: InputSettings, json: boolean): unknown {
   if (settings.nullAsDefault && !item.holdsNull && (json ? takeJsonNull(reader) : reader.takeText('null', true))) {
-    return defaultValueForType(item.type as DataType);
+    return blankValueForType(item.type as DataType);
   }
   return json ? item.json(reader) : item.quoted(reader);
 }
@@ -400,7 +428,7 @@ class TupleReader extends CompositeReader {
         fail('INCORRECT_DATA', 'JSON object doesn\'t contain tuple element. If you want to insert defaults in case of missing ' +
           'elements, enable setting input_format_json_defaults_for_missing_elements_in_named_tuple');
       }
-      return defaultValueForType(this.items[index]!.type as DataType);
+      return blankValueForType(this.items[index]!.type as DataType);
     });
   }
 
@@ -414,7 +442,7 @@ class TupleReader extends CompositeReader {
         reader.skipBlanks();
       }
       if (this.settings.nullAsDefault && !item.holdsNull && takeCsvNull(reader, this.settings)) {
-        return defaultValueForType(item.type as DataType);
+        return blankValueForType(item.type as DataType);
       }
       return item.csv(reader);
     });
@@ -724,7 +752,12 @@ function scalarReader(type: string, settings: InputSettings, native: boolean): T
       if (/^-?\d+$/.test(text) && enumType.byValue.has(Number(text))) return Number(text);
       return fail('UNKNOWN_ELEMENT_OF_ENUM', `Unknown element ${quoteForError(text)} for enum`);
     };
-    return new FieldReader(type, settings, code, (reader) => {
+    const number = (reader: ByteReader): number => {
+      const text = reader.text();
+      const value = /^[+-]?\d+$/.test(text) ? Number(text) : 0;
+      return enumType.byValue.has(value) ? value : fail('UNKNOWN_ELEMENT_OF_ENUM', `Unexpected value ${value} in enum`);
+    };
+    return new EnumReader(type, settings, code, number, (reader) => {
       reader.skipJson();
       return code(reader);
     });
@@ -786,9 +819,9 @@ function scalarReader(type: string, settings: InputSettings, native: boolean): T
         return precision === undefined ? Number(ticks) : ticks;
       }, ticksOf, ticksOf);
     }
-    case 'UUID': return new FieldReader(type, settings, addressParser(base));
+    case 'UUID': return new FieldReader(type, settings, addressParser(base), undefined, undefined, true, true);
     case 'IPv4':
-    case 'IPv6': return new FieldReader(type, settings, addressParser(base), undefined, (reader) => reader.unexpected("'"));
+    case 'IPv6': return new FieldReader(type, settings, addressParser(base), undefined, (reader) => reader.unexpected("'"), true, true);
     case 'Dynamic': return new DynamicReader(type, settings);
     case 'JSON': return new JsonDocumentReader(type, settings, native);
     case 'AggregateFunction':

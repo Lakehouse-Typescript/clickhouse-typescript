@@ -1,3 +1,4 @@
+import { ClickHouseError } from '../../error-definitions.js';
 import { formatDecimalText, formatDecimalValue } from '../../storage/decimal.js';
 import { formatFloatText } from '../../storage/float-text.js';
 import { type AddressDataType, formatAddressValue } from '../../storage/address-types.js';
@@ -333,6 +334,43 @@ abstract class QuotedText extends TypeText {
     this.text(sink, value);
     sink.byte(34);
   }
+}
+
+/** The units of 100 nanoseconds in an interval. */
+const KUSTO_TICKS: Readonly<Record<string, bigint>> = {
+  Microsecond: 10n, Millisecond: 10_000n, Second: 10_000_000n, Minute: 600_000_000n, Hour: 36_000_000_000n, Day: 864_000_000_000n,
+  Week: 6_048_000_000_000n,
+};
+
+/** Intervals as Kusto writes them: `days.hours:minutes:seconds.fraction`. */
+export class KustoIntervalText extends QuotedText {
+  constructor(settings: TextOutputSettings, private readonly unit: string) {
+    super(settings);
+  }
+
+  private ticks(value: bigint): bigint {
+    if (this.unit !== 'Nanosecond') {
+      return value * (KUSTO_TICKS[this.unit] ??
+        refuse('Cannot format a calendar interval in Kusto timespan format.'));
+    }
+    if (value % 100n !== 0n) refuse('Cannot format an IntervalNanosecond that is not a multiple of 100 in Kusto timespan format.');
+    return value / 100n;
+  }
+
+  protected format(value: unknown): string {
+    const ticks = this.ticks(BigInt(value as bigint | number));
+    const absolute = ticks < 0n ? -ticks : ticks;
+    const fraction = absolute % 10_000_000n;
+    const seconds = Number(absolute / 10_000_000n % 86_400n);
+    const days = absolute / 864_000_000_000n;
+    return (ticks < 0n ? '-' : '') + (days === 0n ? '' : days + '.') +
+      [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map(pad2).join(':') +
+      (fraction === 0n ? '' : '.' + fraction.toString().padStart(7, '0'));
+  }
+}
+
+function refuse(message: string): never {
+  throw new ClickHouseError('BAD_ARGUMENTS', message);
 }
 
 function pad2(value: number): string {

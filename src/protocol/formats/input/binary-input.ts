@@ -23,7 +23,8 @@ function binaryHeader(cursor: BinaryCursor, withTypes: boolean): { names: string
 }
 
 export function readRowBinary(data: Buffer, table: InputTable, format: string): InputRow[] {
-  const cursor = new BinaryCursor(data);
+  const { settings } = table;
+  const cursor = new BinaryCursor(data, settings.number('format_binary_max_string_size', 2 ** 30), settings.number('format_binary_max_array_size', 2 ** 30));
   const markers = format.endsWith('Defaults');
   let mapping: readonly (number | undefined)[] = table.columns.map((_column, index) => index);
   let types: readonly string[] | undefined;

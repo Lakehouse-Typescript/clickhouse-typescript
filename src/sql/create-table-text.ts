@@ -264,11 +264,12 @@ function tableElements(metadata: TableMetadata): readonly string[] {
 }
 
 /** The statement that creates a table, as SHOW CREATE TABLE prints it. */
-export function createTableText(metadata: TableMetadata, temporary = false): string {
+export function createTableText(metadata: TableMetadata, temporary = false, uuid?: string): string {
   if (metadata.engine === 'Dictionary') return createDictionaryText(metadata);
   const comment = commentText(metadata.description?.comment);
   return [
-    temporary ? 'CREATE TEMPORARY TABLE ' + quoteName(metadata.name) : 'CREATE TABLE ' + qualifiedNameText(metadata.database, metadata.name),
+    temporary ? 'CREATE TEMPORARY TABLE ' + quoteName(metadata.name) :
+      'CREATE TABLE ' + qualifiedNameText(metadata.database, metadata.name) + (uuid === undefined ? '' : ` UUID '${uuid}'`),
     ...(metadata.engine === 'Alias' ? [] : listText(tableElements(metadata))),
     'ENGINE = ' + engineClauses(metadata, temporary).join('\n'),
     ...(comment === undefined ? [] : [comment]),

@@ -11,6 +11,19 @@ import {
 
 const TEXT_ARGUMENT: ArgumentRule = { name: 'arg', description: 'String or FixedString', accepts: isStringLike };
 
+/** Applies `function_base58_max_input_size`, because the time for base58 grows with the square of the length. */
+function isTooLongForBase58(size: number, context: FunctionContext): boolean {
+  const maximum = Number(context.setting('function_base58_max_input_size') ?? 10_000);
+  return maximum > 0 && size > maximum;
+}
+
+function checkBase58Size(size: number, context: FunctionContext): void {
+  if (isTooLongForBase58(size, context)) {
+    throw new ClickHouseError('TOO_LARGE_STRING_SIZE', `Too large input for function ${context.name}: ${size} bytes, ` +
+      `maximum is ${String(context.setting('function_base58_max_input_size') ?? 10_000)} bytes`);
+  }
+}
+
 function baseEncoder(name: string, encode: (data: Uint8Array) => string): ScalarFunction {
   return {
     name,
@@ -19,7 +32,11 @@ function baseEncoder(name: string, encode: (data: Uint8Array) => string): Scalar
       checkArguments(args, [TEXT_ARGUMENT], 1, context);
       return 'String';
     },
-    prepare: () => ([value]) => encode(bytesOf(value)),
+    prepare: (_args, context) => ([value]) => {
+      const data = bytesOf(value);
+      if (name === 'base58Encode') checkBase58Size(data.length, context);
+      return encode(data);
+    },
   };
 }
 
@@ -41,6 +58,8 @@ function baseDecoder(name: string, decode: (text: Uint8Array) => Buffer | undefi
       const size = args.length > 1 ? plainNumber(args[1]!.value) : 0;
       return ([value]) => {
         const text = bytesOf(value);
+        if (name === 'base58Decode') checkBase58Size(text.length, context);
+        else if (name === 'tryBase58Decode' && isTooLongForBase58(text.length, context)) return '';
         const data = decode(text);
         if (data !== undefined && (size === 0 || data.length === size)) return stringFromBytes(data);
         if (name.startsWith('try')) return '';

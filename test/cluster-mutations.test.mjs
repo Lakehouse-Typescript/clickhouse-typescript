@@ -198,7 +198,7 @@ test('cluster DDL reports errors and honors output settings', async () => {
     assert.notEqual(result.rows[0].status, 0n);
     assert.match(result.rows[0].error, /failed on 127\.0\.0\.1/);
     await assert.rejects(engine.execute(sql, settings('allow_distributed_ddl', '0')), /prohibited/);
-    await assert.rejects(engine.execute(sql, settings('distributed_ddl_output_mode', 'invalid')), /Invalid value/);
+    await assert.rejects(engine.execute(sql, settings('distributed_ddl_output_mode', 'invalid')), { code: 36, message: /Must be one of \['never_throw'/ });
     const empty = await engine.execute("KILL MUTATION ON CLUSTER local WHERE table='t'",
       settings('distributed_ddl_output_mode', 'none'));
     assert.equal(empty.kind, 'command');

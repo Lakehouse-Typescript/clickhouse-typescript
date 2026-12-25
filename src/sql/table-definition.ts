@@ -26,6 +26,8 @@ export interface ExpressionTools {
   checkAggregates(expression: Expression, columns: ReadonlyMap<string, DataType>): void;
   hasSubquery(expression: Expression): boolean;
   setting(name: string): unknown;
+  /** Refuses a type that is probably a mistake, unless the settings allow it. */
+  checkType(type: DataType): void;
 }
 
 /** The error of an expression that reads a column that the table does not have. */
@@ -55,16 +57,28 @@ export function compileColumns(columns: readonly ColumnDeclaration[], tools: Exp
     names.add(name);
   }
   const types = new Map(flat.flatMap((column) => column.type === undefined ? [] : [[column.name, column.type] as const]));
-  return flat.map((column) => compileColumn(column, types, tools));
+  for (const column of columns) checkIgnoredWords(column, tools);
+  const compiled = flat.map((column) => compileColumn(column, types, tools));
+  for (const { type } of compiled) tools.checkType(type);
+  return compiled;
+}
+
+/** Refuses the words of MySQL in the declaration of a column that the settings do not allow to ignore. */
+function checkIgnoredWords(column: Pick<ColumnDeclaration, 'collated' | 'autoIncrement'>, tools: ExpressionTools): void {
+  if (column.collated === true && tools.setting('compatibility_ignore_collation_in_create_table') === false) {
+    throw new ClickHouseError('NOT_IMPLEMENTED', 'Cannot support collation, please set compatibility_ignore_collation_in_create_table=true.');
+  }
+  if (column.autoIncrement === true && tools.setting('compatibility_ignore_auto_increment_in_create_table') !== true) {
+    throw new ClickHouseError('SYNTAX_ERROR', 'AUTO_INCREMENT is not supported. To ignore the keyword in column declaration, set ' +
+      '`compatibility_ignore_auto_increment_in_create_table` to true.');
+  }
 }
 
 /** `types` are the types of the other columns. The type of a column without one is added. */
 export function compileColumn(column: ColumnDeclaration, types: Map<string, DataType>, tools: ExpressionTools): ColumnDefinition {
   const { name, defaultKind, defaultExpression } = column;
   const type = columnType(column, types, tools);
-  if (/^(?:Nullable\(Nothing\)|Nothing)$/.test(type)) {
-    throw new ClickHouseError('DATA_TYPE_CANNOT_BE_USED_IN_TABLES', `Data type ${type} of column '${name}' cannot be used in tables.`);
-  }
+  checkStorable(name, type);
   if (column.codecs !== undefined && defaultKind === 'ALIAS') {
     throw bad(`Cannot specify codec for column type ${column.ephemeral === true ? 'EPHEMERAL' : 'ALIAS'}.`);
   }
@@ -82,6 +96,18 @@ export function compileColumn(column: ColumnDeclaration, types: Map<string, Data
     ...(column.statistics === undefined ? {} : { statistics: column.statistics.map((kind) => kind.toLowerCase()).join(', ') }),
     ...(column.settings === undefined ? {} : { settings: column.settings }),
   };
+}
+
+function checkStorable(name: string, type: string): void {
+  if (/\bNothing\b/.test(type)) {
+    throw new ClickHouseError('DATA_TYPE_CANNOT_BE_USED_IN_TABLES', `Data type ${type} of column '${name}' cannot be used in tables.`);
+  }
+}
+
+/** Checks the columns that a table takes from the result of a query. */
+export function checkResultColumns(columns: readonly ColumnDefinition[], tools: ExpressionTools): void {
+  for (const { name, type } of columns) checkStorable(name, type);
+  for (const { type } of columns) tools.checkType(type);
 }
 
 function columnType(column: ColumnDeclaration, types: Map<string, DataType>, tools: ExpressionTools): DataType {

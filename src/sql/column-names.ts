@@ -173,7 +173,8 @@ function boundName(bound: WindowFrameBound, identifier: IdentifierName): string 
 }
 
 function orderName(item: OrderItem, identifier: IdentifierName): string {
-  return `${expressionColumnName(item.expression, identifier)} ${item.direction}${item.nulls === undefined ? '' : ` NULLS ${item.nulls}`}`;
+  return `${expressionColumnName(item.expression, identifier)} ${item.direction}${item.nulls === undefined ? '' : ` NULLS ${item.nulls}`}` +
+    (item.collation === undefined ? '' : ` COLLATE ${item.collation}`);
 }
 
 function mergedOperands(expression: Expression, operator: string): Expression[] {

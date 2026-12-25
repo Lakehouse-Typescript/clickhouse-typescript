@@ -208,11 +208,11 @@ export function* writeValues(sink: ByteSink, table: FormatTable, source: FormatS
 
 export function* writeSqlInsert(sink: ByteSink, table: FormatTable, source: FormatSettings): FormatSteps {
   const settings = textOutputSettings(source);
-  const batch = source.number('output_format_sql_insert_max_batch_size', 65_409);
+  const batch = Math.max(1, source.number('output_format_sql_insert_max_batch_size', 65_409));
   const quoteNames = source.flag('output_format_sql_insert_quote_names', true);
   const writers = table.types.map((type) => typeText(type, settings));
   for (let row = 0; row < table.rowCount || (yield* hasRow(table, row)); row += 1) {
-    const inBatch = batch > 0 ? row % batch : row;
+    const inBatch = row % batch;
     if (inBatch === 0) {
       if (row !== 0) sink.ascii(';\n');
       sink.ascii(source.flag('output_format_sql_insert_use_replace') ? 'REPLACE INTO ' : 'INSERT INTO ');
@@ -322,6 +322,7 @@ export function* writeXml(sink: ByteSink, table: FormatTable, source: FormatSett
   }
   element('\t', 'rows', String(table.rowCount));
   if (table.rowsBeforeLimit !== undefined) element('\t', 'rows_before_limit_at_least', String(table.rowsBeforeLimit));
+  if (table.rowsBeforeAggregation !== undefined) element('\t', 'rows_before_aggregation', String(table.rowsBeforeAggregation));
   if (source.flag('output_format_write_statistics', true)) {
     sink.ascii('\t<statistics>\n');
     element('\t\t', 'elapsed', elapsedText(table.elapsedSeconds));

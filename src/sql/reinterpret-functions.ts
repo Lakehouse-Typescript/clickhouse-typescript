@@ -6,6 +6,7 @@ import {
   arrayElementDataType, baseDataType, isArrayDataType, isDataType, isLowCardinalityDataType,
   isNullableDataType, lowCardinalityElementDataType, type ColumnValue, type DataType,
 } from '../storage/types.js';
+import { removeLowCardinalityFromType } from '../storage/low-cardinality.js';
 import { parseDataType } from './parser.js';
 
 const targets: Readonly<Record<string, DataType>> = {
@@ -78,7 +79,7 @@ export function reinterpretFunctionType(
   const lowCardinality = isLowCardinalityDataType(source);
   const element = lowCardinality ? lowCardinalityElementDataType(source) : source;
   const nullable = isNullableDataType(element);
-  const scalar = unwrappedType(source);
+  const scalar = removeLowCardinalityFromType(unwrappedType(source));
   if (scalar === 'Nothing') return 'Nullable(Nothing)';
   if (name === 'reinterpretasfixedstring') {
     const width = fixedByteWidth(scalar);

@@ -54,7 +54,8 @@ export type Expression =
   | { readonly kind: 'queryParameter'; readonly name: string; readonly dataType: DataType; readonly typeText?: string }
   | { readonly kind: 'identifier'; readonly name: string }
   | { readonly kind: 'star'; readonly qualifier?: string }
-  | { readonly kind: 'tuple'; readonly elements: readonly Expression[] }
+  /** The names are those that enable_named_columns_in_function_tuple gives the elements. */
+  | { readonly kind: 'tuple'; readonly elements: readonly Expression[]; readonly elementNames?: readonly string[] }
   | {
       readonly kind: 'case';
       readonly operand?: Expression;
@@ -68,7 +69,11 @@ export type Expression =
       readonly parameters?: readonly Expression[]; readonly displayName?: string; readonly originalName?: string;
       readonly arrayLiteral?: true; readonly correlated?: CorrelatedValues;
       /** Column names of the arguments, only for formatRow. */
-      readonly argumentNames?: readonly string[] }
+      readonly argumentNames?: readonly string[];
+      /** As in a tuple, only for the function `tuple`. */
+      readonly elementNames?: readonly string[];
+      /** What follows a column matcher inside an expression, such as EXCEPT. Only for the function `columns`. */
+      readonly modifiers?: readonly SelectModifier[] }
   | { readonly kind: 'lambda'; readonly parameters: readonly string[]; readonly body: Expression }
   | {
       readonly kind: 'windowFunction';
@@ -134,6 +139,8 @@ export interface OrderItem {
   readonly direction: 'ASC' | 'DESC';
   readonly all?: true;
   readonly nulls?: 'FIRST' | 'LAST';
+  /** The language whose order texts have. */
+  readonly collation?: string;
   readonly fill?: FillSpecification;
 }
 
@@ -211,6 +218,14 @@ export interface NumbersTableFunction {
   readonly step: bigint;
 }
 
+/** A table function inside remote() and cluster(), which the other server runs. */
+export interface RemoteSource {
+  readonly text: string;
+  readonly tableFunction?: SelectTableFunction;
+  /** The query of view(). */
+  readonly query?: SelectStatement;
+}
+
 export type RemoteTableFunction =
   | {
       readonly kind: 'cluster';
@@ -219,6 +234,7 @@ export type RemoteTableFunction =
       readonly allReplicas?: boolean;
       readonly database: string;
       readonly table: string;
+      readonly source?: RemoteSource;
       readonly shardingKey?: Expression;
     }
   | {
@@ -226,6 +242,8 @@ export type RemoteTableFunction =
       readonly address: string;
       readonly database: string;
       readonly table: string;
+      /** What is read on the other server instead of a table. */
+      readonly source?: RemoteSource;
       readonly user: string;
       readonly password: string;
       readonly secure?: boolean;
@@ -374,6 +392,7 @@ export interface SelectStatement {
 /** `SYSTEM DROP REPLICA 'r'`, `SYSTEM RESTART REPLICA` and `SYSTEM RESTORE REPLICA`. */
 export interface ReplicaActionStatement {
   readonly kind: 'replicaAction';
+  readonly clusterName?: string;
   readonly action: 'DROP' | 'RESTART' | 'RESTORE';
   /** The replica that DROP removes. */
   readonly replica?: string;
@@ -414,6 +433,9 @@ export type Statement = (
       readonly kind: 'createDictionary';
       readonly database?: string;
       readonly name: string;
+      readonly onClusterName?: string;
+      /** The text after the name and the cluster. */
+      readonly definitionSql: string;
       readonly ifNotExists: boolean;
       readonly orReplace: boolean;
       readonly columns: readonly {
@@ -533,6 +555,9 @@ export type Statement = (
       readonly kind: 'mutateTable';
       readonly database?: string;
       readonly name: string;
+      readonly onClusterName?: string;
+      /** The text after the name and the cluster. */
+      readonly changesSql?: string;
       readonly operation: 'update' | 'delete';
       readonly alterCommand?: string;
       readonly lightweight?: boolean;

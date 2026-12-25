@@ -7,8 +7,10 @@ import {
   bsonSchema, msgPackSchema, npySchema, readBson, readBuffers, readMsgPack, readNative, readNpy, readRowBinary, rowBinarySchema,
 } from './binary-input.js';
 import { ByteReader, fail } from './byte-reader.js';
+import { checkCsvDelimiter } from './csv-field.js';
 import {
-  type Inferred, inferenceOptions, inferEscapedField, inferJsonValue, inferLiteral, inferredTypeName, hasUnknown, mergeInferred, UNKNOWN,
+  finalInferred, givenColumnNames, hasUnknown, type InferenceOptions, inferenceOptions, inferEscapedField, inferJsonValue, inferLiteral,
+  type Inferred, inferredTypeName, mergeOrVariant, type MergeRule, UNKNOWN,
 } from './infer.js';
 import { type InputSettings, inputSettings } from './input-settings.js';
 import {
@@ -50,7 +52,11 @@ function layoutOf(name: string, reader: ByteReader, settings: FormatSettings): R
   switch (name) {
     case 'TSV': return new TsvLayout(reader, inputSettings(settings), false);
     case 'TSVRaw': return new TsvLayout(reader, inputSettings(settings), true);
-    case 'CSV': return new CsvLayout(reader, inputSettings(settings));
+    case 'CSV': {
+      const input = inputSettings(settings);
+      checkCsvDelimiter(input);
+      return new CsvLayout(reader, input);
+    }
     case 'HiveText': return new CsvLayout(reader, inputSettings(settings, hiveOverrides(settings)), 'hive_text');
     case 'CustomSeparated': return new CustomLayout(reader, settings, false);
     case 'CustomSeparatedIgnoreSpaces': return new CustomLayout(reader, settings, true);
@@ -150,11 +156,29 @@ export function readValuesRows(
   return readAllRows(new ValuesRows(textReader(data), table, expression), table);
 }
 
+/** The place of a column whose name comes before its first value. */
+const UNSEEN: Inferred = { ...UNKNOWN };
+
 class SchemaCollector {
   readonly fields = new Map<string, Inferred>();
   private rows = 0;
 
-  constructor(private readonly json: boolean) {}
+  private readonly options: InferenceOptions;
+  private readonly rowLimit: number;
+  private readonly byteLimit: number;
+  private readonly start: number;
+
+  constructor(private readonly rule: MergeRule, private readonly settings: FormatSettings, private readonly reader?: ByteReader) {
+    this.options = inferenceOptions(settings);
+    this.rowLimit = settings.number('input_format_max_rows_to_read_for_schema_inference', 25_000);
+    this.byteLimit = settings.number('input_format_max_bytes_to_read_for_schema_inference', 32 * 1024 * 1024);
+    this.start = reader?.position ?? 0;
+  }
+
+  /** Whether the settings allow to read one more row. */
+  get wantsRow(): boolean {
+    return this.rows < this.rowLimit && (this.reader?.position ?? 0) - this.start < this.byteLimit;
+  }
 
   nextRow(): void {
     this.rows += 1;
@@ -162,11 +186,12 @@ class SchemaCollector {
 
   add(name: string, value: Inferred): void {
     const known = this.fields.get(name);
-    if (known === undefined) {
+    if (known === undefined || known === UNSEEN) {
       this.fields.set(name, value);
       return;
     }
-    const merged = mergeInferred(known, value, this.json);
+    const merged = mergeOrVariant(known, value, this.rule, this.options) ??
+      (this.rule === 'text' ? { kind: 'scalar', type: 'String' } as const : undefined);
     if (merged === undefined) {
       fail('CANNOT_EXTRACT_TABLE_STRUCTURE', 'The table structure cannot be extracted from the data. Automatically defined type ' +
         `${inferredTypeName(value, true)} for column '${name}' in row ${this.rows} differs from type defined by previous rows: ` +
@@ -174,14 +199,21 @@ class SchemaCollector {
     }
     this.fields.set(name, merged);
   }
-}
 
-function schemaColumns(fields: ReadonlyMap<string, Inferred>, settings: FormatSettings): InputColumn[] {
-  if (fields.size === 0) {
-    fail('CANNOT_EXTRACT_TABLE_STRUCTURE', 'The table structure cannot be extracted from the file: there is no data');
+  /** The columns; `unnamed` ones take their names from a setting. */
+  columns(unnamed = false): InputColumn[] {
+    const { fields, options } = this;
+    if (fields.size === 0) {
+      fail('CANNOT_EXTRACT_TABLE_STRUCTURE', 'The table structure cannot be extracted from the file: there is no data');
+    }
+    const names = unnamed ? givenColumnNames(this.settings, fields.size) : undefined;
+    return [...fields].map(([name, value], index) => {
+      if (this.rule !== 'text' && !options.incompleteAsText && hasUnknown(value)) {
+        fail('CANNOT_EXTRACT_TABLE_STRUCTURE', `Cannot determine type for column '${name}': it contains only nulls or empty arrays or objects`);
+      }
+      return { name: names?.[index] ?? name, type: inferredTypeName(finalInferred(value, options), options.nullable, options.nullableTuples) };
+    });
   }
-  const { nullable } = inferenceOptions(settings);
-  return [...fields].map(([name, value]) => ({ name, type: inferredTypeName(value, nullable) }));
 }
 
 function jsonField(reader: ByteReader): string {
@@ -199,8 +231,7 @@ function needRows(name: string, count: number): void {
 
 function jsonSchema(reader: ByteReader, name: string, header: HeaderOptions, settings: FormatSettings): InputColumn[] {
   const options = inferenceOptions(settings);
-  const collector = new SchemaCollector(true);
-  const limit = settings.number('input_format_max_rows_to_read_for_schema_inference', 25_000);
+  const collector = new SchemaCollector('rows', settings, reader);
   const add = (field: string): void => {
     const text = jsonField(reader);
     collector.add(field, inferJsonValue(text, options) ?? badJson(text));
@@ -215,43 +246,43 @@ function jsonSchema(reader: ByteReader, name: string, header: HeaderOptions, set
       if (nameColumn !== '') collector.fields.set(nameColumn, { kind: 'scalar', type: 'String' });
       reader.skipSpaces();
       readObject(reader, object);
-      const columns = schemaColumns(collector.fields, settings);
+      const columns = collector.columns();
       return nameColumn === '' ? columns : [{ name: nameColumn, type: 'String' }, ...columns.slice(1)];
     }
     case 'JSONColumns':
       reader.skipSpaces();
       readObject(reader, (field) => {
-        collector.fields.set(field, UNKNOWN);
+        collector.fields.set(field, UNSEEN);
         needRows(field, readArray(reader, () => add(field)));
       });
-      return schemaColumns(collector.fields, settings);
+      return collector.columns();
     case 'JSONCompactColumns':
       reader.skipSpaces();
       readArray(reader, (position) => {
         const field = `c${position + 1}`;
-        collector.fields.set(field, UNKNOWN);
+        collector.fields.set(field, UNSEEN);
         needRows(field, readArray(reader, () => add(field)));
       });
-      return schemaColumns(collector.fields, settings);
+      return collector.columns(true);
   }
   const compact = name.startsWith('JSONCompact');
   const list = new JsonRowList(reader, compact);
   if (compact && header.names) {
-    if (list.atEnd()) schemaColumns(new Map(), settings);
+    if (list.atEnd()) collector.columns();
     const names = readJsonHeaderRow(reader);
     if (header.types) {
       const types = list.atEnd() ? [] : readJsonHeaderRow(reader);
       if (types.length !== names.length) fail('INCORRECT_DATA', 'The numbers of names and types in the header are different');
       return names.map((field, index) => ({ name: field, type: types[index]! }));
     }
-    for (const field of names) collector.fields.set(field, UNKNOWN);
-    for (let count = 0; count < limit && !list.atEnd(); count += 1) {
+    for (const field of names) collector.fields.set(field, UNSEEN);
+    while (collector.wantsRow && !list.atEnd()) {
       collector.nextRow();
       readArray(reader, (position) => add(names[position] ?? fail('INCORRECT_DATA', 'A row has more values than the header')));
     }
-    return schemaColumns(collector.fields, settings);
+    return collector.columns();
   }
-  for (let count = 0; count < limit && !list.atEnd(); count += 1) {
+  while (collector.wantsRow && !list.atEnd()) {
     if (!compact) {
       object();
       continue;
@@ -260,13 +291,13 @@ function jsonSchema(reader: ByteReader, name: string, header: HeaderOptions, set
     const width = readArray(reader, (position) => add(`c${position + 1}`));
     if (width !== collector.fields.size) fail('CANNOT_EXTRACT_TABLE_STRUCTURE', 'Rows have different amount of values');
   }
-  return schemaColumns(collector.fields, settings);
+  return collector.columns(compact);
 }
 
 function valuesSchema(reader: ByteReader, settings: FormatSettings): InputColumn[] {
   const options = inferenceOptions(settings);
-  const collector = new SchemaCollector(false);
-  for (reader.skipSpaces(); !reader.eof && reader.peek() !== 59; reader.skipSpaces()) {
+  const collector = new SchemaCollector('text', settings, reader);
+  for (reader.skipSpaces(); collector.wantsRow && !reader.eof && reader.peek() !== 59; reader.skipSpaces()) {
     if (collector.fields.size > 0 && reader.take(44)) reader.skipSpaces();
     collector.nextRow();
     reader.expect('(');
@@ -277,8 +308,7 @@ function valuesSchema(reader: ByteReader, settings: FormatSettings): InputColumn
       const name = `c${position + 1}`;
       const value = inferLiteral(text, options) ??
         fail('CANNOT_EXTRACT_TABLE_STRUCTURE', `Cannot determine type for expression ${text} in Values format`);
-      const known = collector.fields.get(name);
-      collector.fields.set(name, known === undefined ? value : mergeInferred(known, value, false) ?? { kind: 'scalar', type: 'String' });
+      collector.add(name, value);
       reader.skipSpaces();
     }
     reader.expect(')');
@@ -288,45 +318,45 @@ function valuesSchema(reader: ByteReader, settings: FormatSettings): InputColumn
       fail('CANNOT_EXTRACT_TABLE_STRUCTURE', `Cannot determine type for column '${name}': it contains only nulls or empty arrays/maps`);
     }
   }
-  return schemaColumns(collector.fields, settings);
+  return collector.columns(true);
 }
 
 function tskvSchema(reader: ByteReader, settings: FormatSettings): InputColumn[] {
   const options = inferenceOptions(settings);
-  const collector = new SchemaCollector(false);
-  while (!reader.eof) {
+  const collector = new SchemaCollector('text', settings, reader);
+  while (collector.wantsRow && !reader.eof) {
+    collector.nextRow();
     do {
       const hasValue = TskvRows.readName(reader);
       const name = reader.text();
       if (!hasValue) continue;
       reader.readEscaped();
       const value = inferEscapedField(reader.text(), options);
-      const known = collector.fields.get(name);
-      collector.fields.set(name, known === undefined ? value : mergeInferred(known, value, false) ?? { kind: 'scalar', type: 'String' });
+      collector.add(name, value);
     } while (reader.take(9));
     if (!reader.take(10)) {
       fail('CANNOT_EXTRACT_TABLE_STRUCTURE', 'The table structure cannot be extracted: unexpected end of stream while parsing TSKV format');
     }
   }
-  return schemaColumns(collector.fields, settings);
+  return collector.columns();
 }
 
 function regexpSchema(data: Buffer, settings: FormatSettings): InputColumn[] {
   const pattern = regexpPattern(settings);
   const rule = escapingRule(settings.text('format_regexp_escaping_rule', 'Raw'));
-  const collector = new SchemaCollector(false);
+  const collector = new SchemaCollector('text', settings);
   for (const line of data.toString('latin1').split('\n')) {
+    if (!collector.wantsRow) break;
+    collector.nextRow();
     const match = line === '' ? null : pattern.exec(line.replace(/\r$/, ''));
     match?.slice(1).forEach((text, index) => {
       const field = Buffer.from(text ?? '', 'latin1').toString('utf8');
       const quoted = (rule === 'CSV' || rule === 'JSON') && field.length > 1 && field.startsWith('"');
       const value = inferField({ text: quoted ? field.slice(1, -1) : field, quoted }, rule, settings);
-      const known = collector.fields.get(`c${index + 1}`);
-      collector.fields.set(`c${index + 1}`, known === undefined ? value :
-        mergeInferred(known, value, false) ?? { kind: 'scalar', type: 'String' });
+      collector.add(`c${index + 1}`, value);
     });
   }
-  return schemaColumns(collector.fields, settings);
+  return collector.columns(true);
 }
 
 /** Finds the column names and types of data without a declared structure. */
@@ -387,9 +417,9 @@ async function formatSchema(data: Buffer, format: string, values: SettingsMap): 
     return notImplemented(name);
   }
   const { names, types } = inferSeparatedSchema(layout, settings, header);
-  const { nullable } = inferenceOptions(settings);
+  const { nullable, nullableTuples } = inferenceOptions(settings);
   return names.map((column, index) => {
     const type = types[index]!;
-    return { name: column, type: typeof type === 'string' ? type : inferredTypeName(type, nullable) };
+    return { name: column, type: typeof type === 'string' ? type : inferredTypeName(type, nullable, nullableTuples) };
   });
 }

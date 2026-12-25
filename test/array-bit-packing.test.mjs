@@ -68,10 +68,10 @@ test('array bit-packing functions pack bits and groups across output forms', asy
     await assert.rejects(engine.execute('SELECT arrayPackBitGroupsToString(x -> x,0,[1])'), /between 1 and 64/);
     await assert.rejects(engine.execute('SELECT arrayPackBitsToFixedString(x -> x,0,[1])'), /at least 1/);
     await assert.rejects(engine.execute('SELECT arrayPackBitsToString(x -> toFloat64(x),[1])'), /must return an integer/);
-    await assert.rejects(engine.execute('SELECT arrayPackBitsToString(x -> x,[1],[0])'), /parameter count/);
+    await assert.rejects(engine.execute('SELECT arrayPackBitsToString(x -> x,[1],[0])'), /must be a function with 2 arguments/);
     await assert.rejects(
       engine.execute('SELECT arrayPackBitsToString((x,y) -> x+y,[1],[0,1])'),
-      /same size/,
+      /must have equal size/,
     );
     await assert.rejects(
       engine.execute('SELECT arrayPackBitGroupsToString(x -> x,number+1,[1]) FROM numbers(2)'),

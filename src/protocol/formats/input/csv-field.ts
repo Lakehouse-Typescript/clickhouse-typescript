@@ -1,10 +1,20 @@
-import type { ByteReader } from './byte-reader.js';
+import { type ByteReader, fail } from './byte-reader.js';
 import type { InputSettings } from './input-settings.js';
 
 const NEWLINE = 10;
 const RETURN = 13;
 const DOUBLE_QUOTE = 34;
 const SINGLE_QUOTE = 39;
+
+const isBlank = (byte: number): boolean => byte === 32 || byte === 9;
+
+/** Refuses delimiters that the start of a CSV value can be taken for. */
+export function checkCsvDelimiter(settings: InputSettings): void {
+  const delimiter = settings.csvDelimiter;
+  if (delimiter.length !== 1 || !' \t"\'.UL'.includes(String.fromCharCode(delimiter[0]!)) ||
+      (isBlank(delimiter[0]!) && settings.csvBlankDelimiter)) return;
+  fail('BAD_ARGUMENTS', `CSV format may not work correctly with delimiter '${delimiter.toString()}'. Try use CustomSeparated format instead`);
+}
 
 export function atCsvDelimiter(reader: ByteReader, settings: InputSettings): boolean {
   const delimiter = settings.csvDelimiter;
@@ -54,7 +64,7 @@ function readCsvQuoted(reader: ByteReader, quote: number): void {
 }
 
 /** Reads one CSV field into the reader's field. Types other than String take single quotes as well. */
-export function readCsvField(reader: ByteReader, settings: InputSettings, anyQuote = false): void {
+export function readCsvField(reader: ByteReader, settings: InputSettings, anyQuote = false, trimsLast = false): void {
   const first = reader.peek();
   if ((first === DOUBLE_QUOTE && (anyQuote || settings.csvDoubleQuotes)) ||
       (first === SINGLE_QUOTE && (anyQuote || settings.csvSingleQuotes))) {
@@ -71,6 +81,9 @@ export function readCsvField(reader: ByteReader, settings: InputSettings, anyQuo
     if (byte === lead && (delimiter.length === 1 ||
         (index + delimiter.length <= end && delimiter.compare(data, index, index + delimiter.length) === 0))) break;
   }
-  reader.setField(from, index);
+  let stop = index;
+  // As in ClickHouse, blanks before a delimiter do not belong to a text, but those at the end of all data do.
+  if (settings.csvTrimWhitespaces && (trimsLast || index < end)) while (stop > from && isBlank(data[stop - 1]!)) stop -= 1;
+  reader.setField(from, stop);
   reader.position = index;
 }

@@ -1,5 +1,6 @@
 import { GrowingResultWriter, isGrowingFormat } from '../protocol/text-formats.js';
 import type { QueryResult } from '../sql/engine.js';
+import { chosenFormat } from '../sql/result-settings.js';
 import { RESULT_BLOCK_BYTES, RESULT_BLOCK_ROWS, type ResultStream } from '../sql/result-stream.js';
 import { withSessionTimeZone } from '../storage/timezone-context.js';
 import type { HttpReply } from './http-reply.js';
@@ -8,7 +9,7 @@ const DEFAULT_FORMAT = 'TabSeparated';
 
 /** The format that a result is written in. */
 export function resultFormat(result: QueryResult, defaultFormat: string | undefined): string {
-  return String(result.outputSettings?.settings?.get('output_format') ?? '') || (result.format ?? defaultFormat ?? DEFAULT_FORMAT);
+  return chosenFormat(result.outputSettings?.settings, 'output_format') ?? result.format ?? defaultFormat ?? DEFAULT_FORMAT;
 }
 
 /** Sends a large result over HTTP while its query still runs. */

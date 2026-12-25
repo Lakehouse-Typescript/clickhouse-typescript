@@ -73,6 +73,12 @@ export function buildTable(request: TableRequest, tools: TableBuilderTools): Tab
   const fields = request.fields.joinTable === undefined ? request.fields :
     { ...request.fields, joinTable: withJoinSettings(request.fields.joinTable, storage) };
   checkEngineColumns(engine, fields, columns, compiled.orderBy);
+  if (request.isNew === true && tools.setting('allow_suspicious_primary_key') !== true) {
+    const suspicious = compiled.orderBy.map((name) => types.get(name)).find((type) => type?.startsWith('SimpleAggregateFunction('));
+    if (suspicious !== undefined) {
+      throw new ClickHouseError('DATA_TYPE_CANNOT_BE_USED_IN_KEY', `Column with type ${suspicious} is not allowed in key expression.`);
+    }
+  }
   if (request.isNew === true && engine === 'AggregatingMergeTree') checkDimensions(columns, compiled.keyColumns, settings);
   for (const projection of projections) checkProjection(projection, columns, tools);
   checkProjectionMode(engine, projections, settings);
@@ -190,7 +196,7 @@ const TTL_TYPE = /^(?:LowCardinality\()?(?:Date|Date32|DateTime|DateTime64)(?:\(
 function checkTtlExpression(sql: string, types: ReadonlyMap<string, DataType>, tools: ExpressionTools): void {
   const expression = tools.parse(sql);
   checkScalar(sql, expression, types, tools);
-  if (tools.columns(expression, types).length === 0) {
+  if (tools.columns(expression, types).length === 0 && tools.setting('allow_suspicious_ttl_expressions') !== true) {
     throw new ClickHouseError('BAD_ARGUMENTS', `TTL expression ${expressionText(sql)} does not depend on any of the columns of the table.`);
   }
   const type = tools.type(expression, types);

@@ -7,13 +7,16 @@ import {
   zookeeperErrorCode, type ZooKeeperNodeData, type ZooKeeperTransactionOperation,
 } from '../protocol/zookeeper.js';
 import type { ColumnValue, PartMetadata, TableMetadata } from './types.js';
-import type { TableTtl } from './table-description.js';
-import { groupTtls, type SharedTtl } from './ttl-groups.js';
 import {
-  isPartOf, type MergeTreeStore, type ReplicatedPartFile, type ReplicatedTableHooks, type ReplicatedTtlMerge, type ReplicatedTableMutation,
+  insertText, isForgotten, isInForgottenPartition, parseInsert, type ForgottenInserts, type RememberedInsert,
+} from './insert-deduplication.js';
+import {
+  isPartOf, type MergeTreeStore, type ReplicatedChange, type ReplicatedPartFile, type ReplicatedTableHooks, type ReplicatedTtlMerge,
+  type ReplicatedTableMutation,
 } from './merge-tree.js';
+import { definitionVersion, matchesSchema, sharedColumns, sharedDefinition, sharedTtlRules } from './shared-definition.js';
 import {
-  EMPTY_LOG_STATE, NotPublishedError, foldLog, numberedNames, queueType, readLogEntry, readLogState, replacesParts, sequenceOf,
+  EMPTY_LOG_STATE, NotPublishedError, foldLog, numberedNames, queueType, readLogEntry, readLogState, dependsOnEarlier, replacesParts, sequenceOf,
   sequentialName, type LogState, type NumberedName, type ReplicationLogEntry,
 } from './replication-log.js';
 import type { SyncReplicaMode } from './background-actions.js';
@@ -31,8 +34,9 @@ interface ActiveReplica extends PartSource {
 }
 
 interface QueueAttempt {
-  /** Since when no replica has the part of an insert. */
+  /** Since when no replica has a part of the entry. */
   lostSince?: number;
+  failure?: { readonly error: unknown; readonly retryAt: number };
   executing: boolean;
   tries: number;
   lastException: string;
@@ -77,6 +81,8 @@ interface RegisteredTable {
   readonly logState: { version: number; pointer: number };
   logSize: number;
   lostParts: number;
+  /** The last poll reached Keeper, and an entry of the queue failed. */
+  hasFailedEntry: boolean;
   /** Queue entries that are done here, while Keeper does not know it yet. */
   readonly applied: Set<string>;
 }
@@ -235,13 +241,14 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
     process.emitWarning(error instanceof Error ? error : new Error(String(error)));
   }
 
-  /** Keeper is back. With a new session it has forgotten which replicas run here and which leases they hold. */
+  /**
+   * Keeper is back. With a new session the nodes that show the replicas of this server end, now or when the old session times
+   * out. Until then the leases of the old session count, so those that could not be given back are removed in any case.
+   */
   private sessionChanged(isNew: boolean): void {
     if (this.closed) return;
     this.isOutageReported = false;
     if (isNew) {
-      this.abandonedLeases.clear();
-      this.unknownLeases.clear();
       for (const registered of this.registeredTables.values()) registered.isActive = false;
     }
     void this.finishCleanup().catch((error: unknown) => this.reportFailure(error));
@@ -344,12 +351,13 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
 
     const { database, name } = registered.metadata;
     registered.metadata = await this.store.describeTable(database, name);
-    const signature = (await this.keeper.getData(`${root}/metadata`)).data;
-    if (!matchesSchemaSignature(signature, registered.metadata)) {
-      const rules = sharedTtlRules(signature, registered.metadata);
-      await this.store.applyReplicatedTableTtl(database, name, rules);
+    const shared = (await this.keeper.getData(`${root}/metadata`)).data;
+    // A newer definition comes with the log, together with the parts that fit to it.
+    if (!isNewer(shared, registered.metadata) && !matchesSchema(shared, registered.metadata)) {
+      const ttl = definitionVersion(shared) === 0 ? sharedTtlRules(shared, registered.metadata) : undefined;
+      if (ttl === undefined) throw wrongSchema(shared, registered);
+      await this.store.applyReplicatedTableTtl(database, name, ttl);
       registered.metadata = await this.store.describeTable(database, name);
-      if (!matchesSchemaSignature(signature, registered.metadata)) throw wrongSchema(signature, registered);
     }
     registered.isPrepared = true;
   }
@@ -385,7 +393,7 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
     const deadline = Date.now() + REPLICATION_CREATE_TIMEOUT_MS;
     for (;;) {
       await this.createSharedNodes(root, [
-        { kind: 'create', path: `${root}/metadata`, data: Buffer.from(schemaSignature(metadata), 'utf8') },
+        { kind: 'create', path: `${root}/metadata`, data: Buffer.from(sharedDefinition(metadata), 'utf8') },
         { kind: 'create', path: `${root}/log` },
         { kind: 'create', path: `${root}/log_state`, data: jsonData(EMPTY_LOG_STATE) },
         { kind: 'create', path: `${root}/blocks` },
@@ -402,13 +410,15 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
     }
   }
 
-  private async createReplicaNodes(registered: RegisteredTable, pointer: number): Promise<void> {
+  private async createReplicaNodes(registered: RegisteredTable, pointer: number, hasParts = false): Promise<void> {
     const { root, replicaPath, token } = registered;
     const creatorPath = `${replicaPath}/creator_info`;
     const data = Buffer.from(String(pointer), 'utf8');
     for (;;) {
-      const signature = (await this.keeper.getData(`${root}/metadata`)).data;
-      if (!matchesSchemaSignature(signature, registered.metadata)) throw wrongSchema(signature, registered);
+      const shared = (await this.keeper.getData(`${root}/metadata`)).data;
+      // The files of columns can have other names in a table that was altered. A new replica gets them with the first parts.
+      const fits = hasParts ? isNewer(shared, registered.metadata) || matchesSchema(shared, registered.metadata) : matchesSchema(shared, registered.metadata, false);
+      if (!fits) throw wrongSchema(shared, registered);
       try {
         await this.keeper.transaction([
           { kind: 'create', path: replicaPath },
@@ -537,7 +547,7 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
   /** SYSTEM RESTORE REPLICA: writes a table to Keeper again after Keeper has lost it. */
   async restoreReplica(metadata: TableMetadata): Promise<void> {
     const registered = this.foundTable(metadata);
-    if (registered.isPrepared && registered.refusal === undefined) throw new ClickHouseError('BAD_ARGUMENTS', 'Replica must be readonly');
+    if (registered.isPrepared && registered.refusal === undefined) throw new ClickHouseError('BAD_ARGUMENTS', 'Replica must be readonly.');
     await this.runReplicationTask(registered.key, async () => {
       const { root, replicaPath } = registered;
       if (await this.keeper.exists(replicaPath) !== undefined) {
@@ -546,20 +556,21 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
       }
       const parts = await this.store.activePartNames(metadata.database, metadata.name);
       const { block, dataVersion } = this.store.nextPartNumbers(parts);
+      const definition = sharedDefinition(metadata);
       const start: ReplicationLogEntry = { kind: 'metadata', database: metadata.database, table: metadata.name, parts: [],
         createdAt: Date.now(), source: this.ownSource(registered) };
       const isFirst = await this.createSharedNodes(root, [
-        { kind: 'create', path: `${root}/metadata`, data: Buffer.from(schemaSignature(metadata), 'utf8') },
+        { kind: 'create', path: `${root}/metadata`, data: Buffer.from(definition, 'utf8') },
         { kind: 'create', path: `${root}/log` },
         // Replicas that come later take over the parts of the log state, since they did not read this entry.
         { kind: 'create', path: `${root}/log/entry-`, data: jsonData(start), mode: 'persistentSequential' },
-        { kind: 'create', path: `${root}/log_state`, data: jsonData({ pointer: 0, parts } satisfies LogState) },
+        { kind: 'create', path: `${root}/log_state`, data: jsonData({ pointer: 0, parts, definition } satisfies LogState) },
         { kind: 'create', path: `${root}/blocks` },
         { kind: 'create', path: `${root}/blocks/next_block`, data: Buffer.from(String(block), 'utf8') },
         { kind: 'create', path: `${root}/blocks/next_data_version`, data: Buffer.from(String(dataVersion), 'utf8') },
       ]);
       if (!isFirst) await this.checkPartsAreShared(registered, parts);
-      await this.createReplicaNodes(registered, isFirst ? 0 : -1);
+      await this.createReplicaNodes(registered, isFirst ? 0 : -1, true);
       this.importedTableMutations.delete(registered.key);
       this.acknowledgedTableMutations.delete(registered.key);
       registered.applied.clear();
@@ -649,13 +660,13 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
     const leasePath = await this.acquireQueuedLease(registered, registered.operationLockPath, 'insert');
     this.operationLeases.set(key, leasePath);
     try {
-      const isCurrent = async (): Promise<boolean> => {
+      const hasSharedDefinition = async (): Promise<boolean> => {
         const current = await this.store.describeTable(metadata.database, metadata.name);
-        return matchesSchemaSignature((await this.keeper.getData(`${metadata.replicationPath}/metadata`)).data, current);
+        return isCurrent((await this.keeper.getData(`${metadata.replicationPath}/metadata`)).data, current);
       };
-      if (!await isCurrent()) {
+      if (!await hasSharedDefinition()) {
         await this.pollTable(key);
-        if (!await isCurrent()) throw new Error('Replicated table metadata is waiting for the replication queue');
+        if (!await hasSharedDefinition()) throw new Error('Replicated table metadata is waiting for the replication queue');
       }
     } catch (error) {
       await this.releaseInsert(metadata);
@@ -667,10 +678,7 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
     await this.releaseLease(metadata, this.operationLeases);
   }
 
-  async isDuplicateInsert(metadata: TableMetadata, deduplicationKey: string): Promise<boolean> {
-    if (!/^[0-9a-f]{64}$/.test(deduplicationKey)) {
-      throw new Error('Replicated insert has an invalid deduplication key');
-    }
+  async knownInserts(metadata: TableMetadata, keys: readonly string[]): Promise<ReadonlySet<string>> {
     const registered = this.registeredTable(metadata);
     if (this.operationLeases.get(tableKey(metadata.database, metadata.name)) === undefined) {
       throw new NotPublishedError('Keeper session ended during the INSERT');
@@ -679,30 +687,23 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
       await this.pruneInsertDeduplicationLog(registered);
       registered.insertsUntilPruning = INSERTS_BETWEEN_PRUNING;
     }
-    registered.insertsUntilPruning -= 1;
-    return await this.keeper.exists(`${registered.deduplicationPath}/${deduplicationKey}`) !== undefined;
+    registered.insertsUntilPruning -= keys.length;
+    const nodes = await Promise.all(keys.map((key) => this.keeper.exists(`${registered.deduplicationPath}/${key}`)));
+    return new Set(keys.filter((_, index) => nodes[index] !== undefined));
   }
 
-  async publishParts(
-    metadata: TableMetadata,
-    parts: readonly PartMetadata[],
-    deduplicationKey: string,
-  ): Promise<void> {
+  async publishParts(metadata: TableMetadata, parts: readonly string[], inserts: readonly RememberedInsert[]): Promise<void> {
     if (parts.length === 0) return;
-    if (!/^[0-9a-f]{64}$/.test(deduplicationKey)) {
-      throw new Error('Replicated insert has an invalid deduplication key');
-    }
     const registered = this.registeredTable(metadata);
     const operationLease = this.operationLeases.get(tableKey(metadata.database, metadata.name));
     if (operationLease === undefined) throw new NotPublishedError('Keeper session ended during the INSERT');
     const entry: ReplicationLogEntry = {
-      kind: 'insert',
-      database: metadata.database,
-      table: metadata.name,
-      parts: parts.map((part) => part.name),
-      source: this.ownSource(registered),
+      kind: 'insert', database: metadata.database, table: metadata.name, parts, source: this.ownSource(registered),
     };
-    await this.publishWithLeases(registered, entry, [operationLease], deduplicationKey);
+    await this.publishWithLeases(registered, entry, [operationLease], inserts.flatMap((insert) => [
+      { kind: 'create', path: `${registered.deduplicationPath}/${insert.key}`, data: Buffer.from(String(insert.block ?? ''), 'utf8') },
+      { kind: 'create', path: `${registered.deduplicationLogPath}/entry-`, data: Buffer.from(insertText(insert), 'utf8'), mode: 'persistentSequential' },
+    ]));
   }
 
   async acquireMerge(metadata: TableMetadata): Promise<boolean> {
@@ -715,8 +716,8 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
     if (leasePath === undefined) return false;
     this.mergeLeases.set(key, leasePath);
     try {
-      const signature = await this.keeper.getData(`${metadata.replicationPath}/metadata`);
-      if (matchesSchemaSignature(signature.data, metadata) && await this.allReplicasCaughtUp(registered) &&
+      const shared = await this.keeper.getData(`${metadata.replicationPath}/metadata`);
+      if (isCurrent(shared.data, metadata) && await this.allReplicasCaughtUp(registered) &&
           !await this.hasPendingTableMutations(registered)) return true;
     } catch (error) {
       await this.releaseMerge(metadata);
@@ -858,14 +859,24 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
       if (mode === 'PULL') return new Set<string>();
       const names = await this.queueEntries(registered);
       const result = new Set<string>();
+      /** Entries that only have to be done if others need a definition that comes with them or after them, or attach what they detach. */
+      const skipped: string[] = [];
+      let needed = 0;
       for (const entry of names) {
         if (mode === 'LIGHTWEIGHT') {
           const data = await this.keeper.getData(`${registered.queuePath}/${entry.name}`);
           const log = readLogEntry(data.data);
-          if (log.kind === 'merge' || log.kind === 'mutation' || log.kind === 'metadata') continue;
-          if (sourceReplicas !== undefined && sourceReplicas.length > 0 &&
-              !sourceReplicas.includes(log.source.replicaName) && replicas?.includes(log.source.replicaName)) continue;
+          if (log.kind === 'merge' || log.kind === 'mutation' || log.kind === 'metadata' ||
+              sourceReplicas !== undefined && sourceReplicas.length > 0 &&
+              !sourceReplicas.includes(log.source.replicaName) && replicas?.includes(log.source.replicaName)) {
+            skipped.push(entry.name);
+            if (log.definition !== undefined) needed = skipped.length;
+            continue;
+          }
+          if (log.attached !== undefined) needed = skipped.length;
         }
+        for (const name of skipped.splice(0, needed)) result.add(name);
+        needed = 0;
         result.add(entry.name);
       }
       return result;
@@ -1001,7 +1012,7 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
     replacedParts: readonly string[],
     parts: readonly PartMetadata[],
     ttl?: ReplicatedTtlMerge,
-  ): Promise<void> {
+  ): Promise<number> {
     const registered = this.registeredTable(metadata);
     const mergeLease = this.mergeLeases.get(tableKey(metadata.database, metadata.name));
     if (mergeLease === undefined) throw new Error('Replicated merge is missing its Keeper merge lease');
@@ -1014,7 +1025,7 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
       ...(ttl === undefined ? {} : { ttl }),
       source: this.ownSource(registered),
     };
-    await this.publishWithLeases(registered, entry, [mergeLease]);
+    return this.publishWithLeases(registered, entry, [mergeLease]);
   }
 
   async publishMutation(
@@ -1074,39 +1085,54 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
     ]);
   }
 
-  async publishTableTtl(metadata: TableMetadata, updated: TableMetadata, mutation?: ReplicatedTableMutation): Promise<void> {
+  async publishChange(
+    metadata: TableMetadata, { next, replacedParts, parts, removedIndexes, detached, attached, forgotten }: ReplicatedChange,
+  ): Promise<number | undefined> {
     const registered = this.registeredTable(metadata);
-    const key = tableKey(metadata.database, metadata.name);
-    const operationLease = this.operationLeases.get(key);
-    const mergeLease = this.mergeLeases.get(key);
-    if (operationLease === undefined || mergeLease === undefined) {
-      throw new Error('Replicated TTL change is missing its Keeper leases');
-    }
-    const path = `${registered.metadata.replicationPath}/metadata`;
-    const previous = await this.keeper.getData(path);
-    if (!matchesSchemaSignature(previous.data, metadata)) throw new Error('Replicated table metadata changed');
-    const operations = [
-      { kind: 'check' as const, path: operationLease },
-      { kind: 'check' as const, path: mergeLease },
-      { kind: 'setData' as const, path, data: Buffer.from(schemaSignature(updated), 'utf8'), version: previous.stat.version },
-    ];
-    const entry: ReplicationLogEntry = {
-      kind: 'metadata', database: metadata.database, table: metadata.name, parts: [], createdAt: Date.now(),
-      source: this.ownSource(registered),
-    };
-    const logOperation = { kind: 'create' as const, path: `${registered.logPath}/entry-`,
-      data: Buffer.from(JSON.stringify(entry), 'utf8'), mode: 'persistentSequential' as const };
-    if (mutation !== undefined) {
-      if (!/^mutation_\d+\.txt$/.test(mutation.id) || mutation.id !== `mutation_${mutation.cutoff}.txt`) {
-        throw new Error('Invalid replicated mutation identifier');
+    const leases = [this.operationLeases.get(registered.key), this.mergeLeases.get(registered.key)].filter((lease) => lease !== undefined);
+    if (leases.length < 2) throw new NotPublishedError('Keeper session ended during the change of the table');
+    const operations: ZooKeeperTransactionOperation[] = [];
+    let definition: string | undefined;
+    try {
+      if (next !== undefined) {
+        const path = `${registered.root}/metadata`;
+        const previous = await this.keeper.getData(path);
+        if (!isCurrent(previous.data, metadata)) throw new Error('Replicated table metadata changed');
+        definition = sharedDefinition(next);
+        operations.push({ kind: 'setData', path, data: Buffer.from(definition, 'utf8'), version: previous.stat.version });
       }
-      await this.keeper.transaction([...operations, logOperation, {
-        kind: 'create', path: `${registered.metadata.replicationPath}/ttl_mutations/${mutation.id}`,
-        data: Buffer.from(JSON.stringify(mutation), 'utf8'),
-      }]);
-    } else {
-      await this.keeper.transaction([...operations, logOperation]);
+      if (forgotten !== undefined) operations.push(...await this.forgetInserts(registered, forgotten));
+    } catch (error) {
+      throw new NotPublishedError(error);
     }
+    if (definition === undefined && replacedParts.length + parts.length === 0) {
+      if (operations.length > 0) await this.keeper.transaction([...leases.map((path) => ({ kind: 'check' as const, path })), ...operations]);
+      return undefined;
+    }
+    const entry: ReplicationLogEntry = {
+      kind: definition !== undefined ? 'metadata' : replacedParts.length > 0 ? 'mutation' : 'insert',
+      database: metadata.database, table: metadata.name, parts, ...(replacedParts.length === 0 ? {} : { replacedParts }),
+      ...(definition === undefined ? {} : { definition }), ...(removedIndexes === undefined ? {} : { removedIndexes }),
+      ...(detached === undefined ? {} : { detached }), ...(attached === undefined ? {} : { attached }), source: this.ownSource(registered),
+    };
+    try {
+      return await this.publishWithLeases(registered, entry, leases, operations);
+    } catch (error) {
+      // Keeper has refused all of it.
+      throw error instanceof ZooKeeperError && !isConnectionError(error) ? new NotPublishedError(error) : error;
+    }
+  }
+
+  /** What removes the nodes of forgotten inserts. A transaction has a limit, so the ones beyond it go first. */
+  private async forgetInserts({ deduplicationPath }: RegisteredTable, forgotten: ForgottenInserts): Promise<readonly ZooKeeperTransactionOperation[]> {
+    const keys = (await this.keeper.getChildren(deduplicationPath)).filter((name) => name !== 'log' && isInForgottenPartition(forgotten, name));
+    const operations: ZooKeeperTransactionOperation[] = [];
+    await Promise.all(keys.map(async (key) => {
+      const path = `${deduplicationPath}/${key}`;
+      if (isForgotten(forgotten, { key }) || isForgotten(forgotten, { key, ...insertBlock(await this.dataIfExists(path)) })) operations.push({ kind: 'delete', path });
+    }));
+    while (operations.length > REPLICATED_DEDUPLICATION_WINDOW) await this.keeper.transaction(operations.splice(0, REPLICATED_DEDUPLICATION_WINDOW));
+    return operations;
   }
 
   private foundTable(metadata: TableMetadata): RegisteredTable {
@@ -1304,36 +1330,15 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
     registered: RegisteredTable,
     entry: ReplicationLogEntry,
     leasePaths: readonly string[],
-    deduplicationKey?: string,
+    others: readonly ZooKeeperTransactionOperation[] = [],
   ): Promise<number> {
-    const operations = [];
-    for (const path of leasePaths) {
-      operations.push({ kind: 'check' as const, path });
-    }
-    if (deduplicationKey !== undefined) {
-      operations.push({
-        kind: 'create' as const,
-        path: `${registered.deduplicationPath}/${deduplicationKey}`,
-        data: Buffer.from(deduplicationKey, 'utf8'),
-      });
-      operations.push({
-        kind: 'create' as const,
-        path: `${registered.deduplicationLogPath}/entry-`,
-        data: Buffer.from(deduplicationKey, 'utf8'),
-        mode: 'persistentSequential' as const,
-      });
-    }
+    const operations: ZooKeeperTransactionOperation[] = [...leasePaths.map((path) => ({ kind: 'check' as const, path })), ...others];
     // The leases allow one insert and one merge or mutation at a time. So these nodes tell which one was published last.
     const markerPath = publishedPath(registered, entry.kind === 'insert' ? 'insert' : 'merge');
     const marker = Buffer.from(randomUUID(), 'utf8');
-    operations.push({ kind: 'setData' as const, path: markerPath, data: marker });
+    operations.push({ kind: 'setData', path: markerPath, data: marker });
     const data = jsonData({ ...entry, createdAt: entry.createdAt ?? Date.now() });
-    operations.push({
-      kind: 'create' as const,
-      path: `${registered.logPath}/entry-`,
-      data,
-      mode: 'persistentSequential' as const,
-    });
+    operations.push({ kind: 'create', path: `${registered.logPath}/entry-`, data, mode: 'persistentSequential' });
     try {
       const path = (await this.keeper.transaction(operations)).at(-1)?.path;
       const sequence = path === undefined ? undefined : sequenceOf(path.slice(path.lastIndexOf('/') + 1), 'entry-');
@@ -1359,11 +1364,15 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
       const entryPath = `${registered.deduplicationLogPath}/${name}`;
       const node = await this.dataIfExists(entryPath);
       if (node === undefined) continue;
-      const key = node.data.toString('utf8');
-      if (!/^[0-9a-f]{64}$/.test(key)) {
-        throw new Error(`Invalid replicated insert deduplication record at ${entryPath}`);
-      }
+      const insert = parseInsert(node.data.toString('utf8'));
+      if (insert === undefined) throw new Error(`Invalid replicated insert deduplication record at ${entryPath}`);
+      const { key, block } = insert;
       try {
+        // The same rows can have been inserted again after their partition was dropped.
+        if (insertBlock(await this.dataIfExists(`${registered.deduplicationPath}/${key}`)).block !== block) {
+          await this.keeper.deleteTree(entryPath);
+          continue;
+        }
         await this.keeper.transaction([
           { kind: 'delete', path: `${registered.deduplicationPath}/${key}` },
           { kind: 'delete', path: entryPath },
@@ -1406,7 +1415,7 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
     const start = (): void => {
       this.waitingPolls.delete(key);
       this.changedTables.delete(key);
-      void this.pollTable(key).then(
+      void this.pollTable(key, true).then(
         () => {
           this.pollFailureCounts.delete(key);
           this.reportedFailures.delete(key);
@@ -1437,9 +1446,9 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
       this.waitingPolls.delete(key);
       startAfter(Math.max(0, REPLICATION_CHANGES_MS - (Date.now() - scheduledAt)));
     };
-    if (failures === 0 && this.changedTables.has(key)) startEarly();
+    if (this.canPollSoon(key) && this.changedTables.has(key)) startEarly();
     else {
-      startAfter(Math.min(REPLICATION_POLL_INTERVAL_MS * 2 ** failures, REPLICATION_RETRY_MS));
+      startAfter(retryDelay(failures));
       this.waitingPolls.set(key, startEarly);
     }
   }
@@ -1448,15 +1457,21 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
     this.pollSoon(tableKey(database, table));
   }
 
-  /** Keeper has something new for a table. After failures the table still waits for its turn. */
+  /** Keeper has something new for a table. */
   private pollSoon(key: string): void {
     if (this.closed || !this.registeredTables.has(key)) return;
     this.changedTables.add(key);
-    if ((this.pollFailureCounts.get(key) ?? 0) === 0) this.waitingPolls.get(key)?.();
+    if (this.canPollSoon(key)) this.waitingPolls.get(key)?.();
   }
 
-  private async pollTable(key: string): Promise<void> {
-    await this.runReplicationTask(key, () => this.pollTableOnce(key));
+  /** After a failure the table waits for its turn, unless only an entry of its queue has failed: the others do not depend on that one. */
+  private canPollSoon(key: string): boolean {
+    return (this.pollFailureCounts.get(key) ?? 0) === 0 || this.registeredTables.get(key)?.hasFailedEntry === true;
+  }
+
+  /** With `onlyDue`, entries of the queue that failed a short time ago are not tried again. */
+  private async pollTable(key: string, onlyDue = false): Promise<void> {
+    await this.runReplicationTask(key, () => this.pollTableOnce(key, onlyDue));
   }
 
   private async runReplicationTask<T>(key: string, operation: () => Promise<T>): Promise<T> {
@@ -1472,25 +1487,30 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
     }
   }
 
-  private async pollTableOnce(key: string): Promise<void> {
+  private async pollTableOnce(key: string, onlyDue: boolean): Promise<void> {
     const registered = this.registeredTables.get(key);
     if (!this.running || registered === undefined) return;
+    registered.hasFailedEntry = false;
     if (!registered.isActive) await this.activate(registered);
     await this.pullLogs(registered, false);
     if (this.closed) return;
-    await this.processQueue(registered);
+    await this.processQueue(registered, undefined, onlyDue);
     if (this.closed) return;
     await this.syncTableMutations(registered);
     await this.shortenLog(registered);
     await this.store.scheduleMergeIfNeeded(registered.metadata.database, registered.metadata.name);
   }
 
+  /** For entries of servers that shared nothing but the TTL. */
   private async syncTtlMetadata(registered: RegisteredTable): Promise<void> {
     const { database, name, replicationPath } = registered.metadata;
     const metadata = await this.store.describeTable(database, name);
     const shared = (await this.keeper.getData(`${replicationPath}/metadata`)).data;
-    if (matchesSchemaSignature(shared, metadata)) return;
-    await this.store.applyReplicatedTableTtl(database, name, sharedTtlRules(shared, metadata));
+    // Otherwise the whole definition follows in another entry.
+    if (definitionVersion(shared) > 0 || matchesSchema(shared, metadata)) return;
+    const ttl = sharedTtlRules(shared, metadata);
+    if (ttl === undefined) throw wrongSchema(shared, registered);
+    await this.store.applyReplicatedTableTtl(database, name, ttl);
   }
 
   private async syncTableMutations(registered: RegisteredTable): Promise<void> {
@@ -1510,7 +1530,7 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
     if (pending.length > 0) {
       const metadata = await this.store.describeTable(database, name);
       const shared = await this.keeper.getData(`${replicationPath}/metadata`);
-      if (matchesSchemaSignature(shared.data, metadata)) {
+      if (isCurrent(shared.data, metadata)) {
         const mutations: unknown[] = [];
         for (const id of pending) {
           if (!/^mutation_\d+\.txt$/.test(id)) throw new Error('Invalid replicated mutation identifier');
@@ -1604,11 +1624,13 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
         const [lastPulled, names, version] = await Promise.all([
           this.readPointer(registered.pullPointerPath), this.childrenOfTable(registered.key, registered.logPath), this.logStateVersion(registered),
         ]);
-        if (registered.logState.pointer > lastPulled) {
+        const log = numberedNames(names, 'entry-');
+        // Parts from before a change of the definition do not fit to it. So a new replica begins with the parts after the last change.
+        if (registered.logState.pointer > lastPulled || lastPulled === -1 && log.length > 0 &&
+            definitionVersion((await this.keeper.getData(`${registered.root}/metadata`)).data) > 0) {
           await this.startFromLogState(registered);
           continue;
         }
-        const log = numberedNames(names, 'entry-');
         registered.logSize = log.length;
         const children = log.filter(({ sequence }) => sequence > lastPulled);
         for (let first = 0; first < children.length; first += REPLICATION_BATCH) {
@@ -1630,7 +1652,11 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
         return;
       } catch (error) {
         const code = zookeeperErrorCode(error);
-        if (code !== ZOOKEEPER_BAD_VERSION && code !== ZOOKEEPER_NO_NODE || attempt >= REPLICATION_PULL_ATTEMPTS) throw error;
+        if (code !== ZOOKEEPER_BAD_VERSION && code !== ZOOKEEPER_NO_NODE) throw error;
+        if (attempt < REPLICATION_PULL_ATTEMPTS) continue;
+        // The other replicas keep on shortening the log. The next poll goes on here.
+        if (code === ZOOKEEPER_BAD_VERSION && !requested) return;
+        throw error;
       }
     }
   }
@@ -1654,17 +1680,19 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
     // Read before the log, which already has everything that this server published by now.
     const local = await this.store.activePartNames(database, name);
     const node = await this.keeper.getData(registered.logStatePath);
-    const state = readLogState(node.data);
+    let state = readLogState(node.data);
     const names = numberedNames(await this.keeper.getChildren(logPath), 'entry-').filter(({ sequence }) => sequence > state.pointer);
-    const known = new Set(state.parts);
-    for (const entry of await Promise.all(names.map(async (child) => readLogEntry((await this.keeper.getData(`${logPath}/${child.name}`)).data)))) {
-      for (const part of entry.parts) known.add(part);
-    }
+    const entries = await Promise.all(names.map(async (child) => readLogEntry((await this.keeper.getData(`${logPath}/${child.name}`)).data)));
+    const folded = entries.findLastIndex((entry) => entry.definition !== undefined) + 1;
+    if (folded > 0) state = foldLog(state, entries.slice(0, folded), names[folded - 1]!.sequence);
+    const known = new Set([...state.parts, ...entries.slice(folded).flatMap((entry) => entry.parts)]);
     const entry: ReplicationLogEntry = {
       kind: 'state', database, table: name, parts: state.parts, replacedParts: local.filter((part) => !known.has(part)),
+      ...(state.definition === undefined ? {} : { definition: state.definition }), ...(state.attached === undefined ? {} : { attached: state.attached }),
       createdAt: Date.now(), source: this.ownSource(registered),
     };
     const queue = (await this.keeper.getChildren(queuePath)).map((child) => ({ kind: 'delete' as const, path: `${queuePath}/${child}` }));
+    if (state.pointer < 0) throw new Error('The replication log has no entry with the definition of the table');
     for (; queue.length > REPLICATION_FOLD_BATCH;) await this.keeper.transaction(queue.splice(0, REPLICATION_FOLD_BATCH));
     await this.keeper.transaction([
       { kind: 'check', path: registered.logStatePath, version: node.stat.version }, ...queue,
@@ -1705,12 +1733,14 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
     }
   }
 
-  private async processQueue(registered: RegisteredTable, until?: ReadonlySet<string>): Promise<void> {
-    while (await this.processQueueOnce(registered, until) === 'again');
+  private async processQueue(registered: RegisteredTable, until?: ReadonlySet<string>, onlyDue = false): Promise<void> {
+    while (await this.processQueueOnce(registered, until, onlyDue) === 'again');
   }
 
   /** Tells to begin again when parts are gone, and the log shows what took their place. */
-  private async processQueueOnce(registered: RegisteredTable, until: ReadonlySet<string> | undefined): Promise<'done' | 'again'> {
+  private async processQueueOnce(
+    registered: RegisteredTable, until: ReadonlySet<string> | undefined, onlyDue: boolean,
+  ): Promise<'done' | 'again'> {
     const { applied, key, metadata: { database, name } } = registered;
     const entries = await this.queueEntries(registered);
     if (entries.length === 0) return 'done';
@@ -1733,11 +1763,16 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
       }
       return nodes.get(entries[index]!.name)!;
     };
-    let replacedAt: ReadonlyMap<string, number> | undefined;
+    let replacements: Awaited<ReturnType<ReplicatedMergeTreeRuntime['replacedParts']>> | undefined;
     const replacedLater = async (part: string, index: number): Promise<number | undefined> => {
-      replacedAt ??= await this.replacedParts(registered, entries);
-      const later = replacedAt.get(part);
+      replacements ??= await this.replacedParts(registered, entries);
+      const later = replacements.replacedAt.get(part);
       return later !== undefined && later > index ? later : undefined;
+    };
+    /** Such a part has to be here before its DETACH. An older one has other rows, and nobody would know its copy. */
+    const isDetachedLater = async (part: string): Promise<boolean> => {
+      replacements ??= await this.replacedParts(registered, entries);
+      return replacements.detached.has(part);
     };
     // A replica that has much to catch up with fetches only what is still in use at the end.
     const skipsReplaced = until === undefined && entries.length > REPLICATION_BATCH;
@@ -1753,7 +1788,8 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
       while (fetches.size < PARTS_AHEAD) {
         const next = planned.shift();
         if (next !== undefined) {
-          fetches.set(next.part, this.fetchPart(registered, next.entry, next.part, false).then(() => undefined, (error: unknown) => error));
+          fetches.set(next.part, isDetachedLater(next.part).then((detached) => this.fetchPart(registered, next.entry, next.part, false, detached))
+            .then(() => undefined, (error: unknown) => error));
           continue;
         }
         if (nextPlanned >= entries.length) return;
@@ -1762,7 +1798,7 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
         if (applied.has(entries[at]!.name)) continue;
         const entry = await readEntry(at);
         for (const part of entry.parts) {
-          if (!skipsReplaced || await replacedLater(part, at) === undefined) planned.push({ entry, part });
+          if (!skipsReplaced || await isDetachedLater(part) || await replacedLater(part, at) === undefined) planned.push({ entry, part });
         }
       }
     };
@@ -1771,7 +1807,7 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
       const error = await fetches.get(part);
       fetches.delete(part);
       if (error !== undefined) throw error;
-      await this.fetchPart(registered, entry, part, !replacesParts(entry));
+      await this.fetchPart(registered, entry, part, !replacesParts(entry), await isDetachedLater(part));
     };
 
     let finished: string[] = [];
@@ -1834,8 +1870,17 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
         }
         const entry = await readEntry(index);
         const replacement = replacesParts(entry);
-        if (blocked && (replacement || entry.kind === 'metadata')) continue;
+        // What follows a change of the definition can need it.
+        const isBarrier = entry.definition !== undefined;
+        if (blocked && isBarrier) break;
+        if (blocked && dependsOnEarlier(entry)) continue;
         const attempt = this.queueAttempt(key, child.name);
+        if (onlyDue && attempt.failure !== undefined && Date.now() < attempt.failure.retryAt) {
+          blocked = true;
+          firstError ??= attempt.failure.error;
+          if (isBarrier) break;
+          continue;
+        }
         if (isStopped('FETCHES')) {
           let needsFetch = false;
           for (const part of entry.parts) {
@@ -1846,6 +1891,7 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
             attempt.postponeReason = 'Part fetching is stopped';
             attempt.lastPostponeTime = Date.now();
             blocked = true;
+            if (isBarrier) break;
             continue;
           }
         }
@@ -1853,11 +1899,12 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
         attempt.lastAttemptTime = Date.now();
         let doneWith = index;
         try {
-          if (entry.kind === 'metadata' || entry.kind === 'state') await this.syncTtlMetadata(registered);
+          if (!isBarrier && (entry.kind === 'metadata' || entry.kind === 'state')) await this.syncTtlMetadata(registered);
+          const converts = isBarrier && await this.store.convertsColumns(database, name, entry.definition!);
           const parts: string[] = [];
           const missing = new Map<string, number>();
           for (const part of entry.parts) {
-            let later = skipsReplaced ? await replacedLater(part, index) : undefined;
+            let later = skipsReplaced && !converts && !await isDetachedLater(part) ? await replacedLater(part, index) : undefined;
             if (later === undefined) {
               try {
                 await fetchInTurn(entry, index, part);
@@ -1872,6 +1919,8 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
                   if (!this.isLostForever(registered, entry, attempt, part)) throw error;
                   continue;
                 }
+                // A replica that is away can have it. After some time the DETACH leaves no copy here, but there.
+                if (await isDetachedLater(part) && !(error instanceof LostPartError) && !hasWaited(attempt)) throw error;
               }
             }
             missing.set(part, later);
@@ -1884,20 +1933,31 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
             for (const [part, later] of missing) {
               const kept = keptUntil.get(later) ?? new Set();
               keptUntil.set(later, kept);
-              for (const source of replaced) {
+              for (const source of converts ? [] : replaced) {
                 if (!isPartOf(source, part)) continue;
                 kept.add(source);
                 replaced.delete(source);
               }
             }
-            await this.store.replaceReplicatedParts(database, name, parts, [...replaced], entry.ttl, entry.ttlMutationId, entry.partialMutation);
+            // Values of the old type cannot be read any more.
+            if (converts) for (const kept of keptUntil.values()) for (const part of kept) replaced.add(part);
+            if (entry.detached === true) await this.store.detachReplicatedParts(database, name, entry.replacedParts ?? []);
+            if (isBarrier) {
+              await this.store.applyReplicatedDefinition(database, name, entry.definition!, parts, [...replaced], entry.kind === 'state' ? undefined : entry.removedIndexes ?? []);
+              registered.metadata = await this.store.describeTable(database, name);
+            } else {
+              await this.store.replaceReplicatedParts(database, name, parts, [...replaced], entry.ttl, entry.ttlMutationId, entry.partialMutation);
+            }
           }
+          if (entry.attached !== undefined) await this.store.forgetAttachedParts(database, name, entry.attached);
         } catch (error) {
+          attempt.failure = { error, retryAt: Date.now() + retryDelay(attempt.tries) };
           attempt.tries++;
           attempt.lastException = messageOf(error);
           attempt.lastExceptionTime = Date.now();
           blocked = true;
           firstError ??= error;
+          if (isBarrier) break;
           continue;
         } finally {
           attempt.executing = false;
@@ -1916,30 +1976,41 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
     } finally {
       await Promise.all(fetches.values());
     }
-    if (firstError !== undefined) throw firstError;
+    if (firstError !== undefined) {
+      registered.hasFailedEntry = true;
+      throw firstError;
+    }
     // The wanted entries depend on others.
     if (until !== undefined && waiting.size > 0 && remainingTargets > 0) await this.processQueue(registered);
     return 'done';
   }
 
-  /** The position of the queue entry that takes a part away. */
-  private async replacedParts(registered: RegisteredTable, entries: readonly NumberedName[]): Promise<ReadonlyMap<string, number>> {
-    const result = new Map<string, number>();
+  /** The positions of the queue entries that take parts away, and the parts that are in `detached` after all entries. */
+  private async replacedParts(
+    registered: RegisteredTable, entries: readonly NumberedName[],
+  ): Promise<{ readonly replacedAt: ReadonlyMap<string, number>; readonly detached: ReadonlySet<string> }> {
+    const replacedAt = new Map<string, number>();
+    const detached = new Set<string>();
     for (let first = 0; first < entries.length; first += REPLICATION_LOG_KEPT_FOR_ALL) {
       const nodes = await Promise.all(entries.slice(first, first + REPLICATION_LOG_KEPT_FOR_ALL)
         .map((entry) => this.dataIfExists(`${registered.queuePath}/${entry.name}`)));
       nodes.forEach((node, index) => {
-        for (const part of node === undefined ? [] : readLogEntry(node.data).replacedParts ?? []) result.set(part, first + index);
+        if (node === undefined) return;
+        const entry = readLogEntry(node.data);
+        for (const part of entry.replacedParts ?? []) {
+          replacedAt.set(part, first + index);
+          if (entry.detached === true) detached.add(part);
+        }
+        for (const { name } of entry.attached ?? []) detached.delete(name);
       });
     }
-    return result;
+    return { replacedAt, detached };
   }
 
   /** Without this, one insert whose server is gone for good would stop all merges and updates. */
   private isLostForever(registered: RegisteredTable, entry: ReplicationLogEntry, attempt: QueueAttempt, part: string): boolean {
     if ((entry.kind ?? 'insert') !== 'insert') return false;
-    attempt.lostSince ??= Date.now();
-    if (Date.now() - attempt.lostSince < LOST_PART_MS) return false;
+    if (!hasWaited(attempt)) return false;
     registered.lostParts += 1;
     process.emitWarning(`Part ${part} of ${entry.database}.${entry.table} is lost forever: no replica has it`);
     return true;
@@ -1961,6 +2032,7 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
     entry: ReplicationLogEntry,
     part: string,
     activate: boolean,
+    detached: boolean,
   ): Promise<void> {
     const { database, name: table } = registered.metadata;
     if (await this.store.hasActivePart(database, table, part)) return;
@@ -1985,6 +2057,7 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
       baseUrl.searchParams.set('database', source.database);
       baseUrl.searchParams.set('table', source.table);
       baseUrl.searchParams.set('part', part);
+      if (detached) baseUrl.searchParams.set('detached', '1');
       try {
         const manifestResponse = await fetch(baseUrl, {
           headers,
@@ -1994,7 +2067,7 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
         if (!manifestResponse.ok) {
           throw new Error(`Part manifest request failed with HTTP ${manifestResponse.status}`);
         }
-        const manifest = await manifestResponse.json() as { readonly files?: unknown };
+        const manifest = await manifestResponse.json() as { readonly files?: unknown; readonly definition?: unknown };
         if (!Array.isArray(manifest.files) || manifest.files.some((file) =>
           typeof file !== 'object' || file === null ||
           typeof (file as { readonly name?: unknown }).name !== 'string' ||
@@ -2005,7 +2078,8 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
         }
         const stop = new AbortController();
         try {
-          await this.store.installReplicatedPart(database, table, part, this.partFiles(baseUrl, manifest.files, headers, stop.signal), activate);
+          await this.store.installReplicatedPart(database, table, part, this.partFiles(baseUrl, manifest.files, headers, stop.signal), activate,
+            typeof manifest.definition === 'number' ? manifest.definition : 0);
         } finally {
           stop.abort();
         }
@@ -2115,83 +2189,20 @@ async function* responseBody(request: () => Promise<Response>): AsyncIterable<Ui
   }
 }
 
-function schemaSignature(metadata: TableMetadata): string {
-  const {
-    database: _database,
-    name: _name,
-    formatVersion: _formatVersion,
-    replicationPath: _replicationPath,
-    replicaName: _replicaName,
-    ttlUnmaterializedParts: _unmaterializedParts,
-    nonReplicatedDeduplicationWindowExplicit: _explicitWindow,
-    mergeWithTtlTimeout: _ttlTimeout,
-    materializeTtlRecalculateOnly: _recalculateOnly,
-    ttlOnlyDropParts: _onlyDropParts,
-    description,
-    ...schema
-  } = metadata;
-  return JSON.stringify(canonicalJson({ ...schema, ...sharedTexts(schema), ...sharedDescription(description), ...sharedTtlGroups(metadata) }));
+/** Whether a shared definition replaces the one of a replica. */
+function isNewer(shared: Buffer, metadata: TableMetadata): boolean {
+  return definitionVersion(shared) > (metadata.definitionVersion ?? 0);
 }
 
-/** Columns and indexes without the texts that only SHOW CREATE TABLE needs. Older versions did not write them. */
-function sharedTexts({ columns, skipIndexes }: Pick<TableMetadata, 'columns' | 'skipIndexes'>): Pick<TableMetadata, 'columns' | 'skipIndexes'> {
-  return {
-    columns: columns.map(({ codecText: _codec, comment: _comment, ...column }) => column),
-    skipIndexes: skipIndexes.map(({ expressionSql: _expression, typeSql: _type, ...index }) => index),
-  };
+/** Whether a replica has the shared definition, and has made all changes that led to it. */
+function isCurrent(shared: Buffer, metadata: TableMetadata): boolean {
+  return definitionVersion(shared) === (metadata.definitionVersion ?? 0) && matchesSchema(shared, metadata);
 }
 
-/** The parts of a description that all replicas have to agree on. Each replica has its own UUID and comment. */
-function sharedDescription(description: TableMetadata['description']): Pick<NonNullable<TableMetadata['description']>, 'constraints' | 'projections'> {
-  const { constraints, projections } = description ?? {};
-  return { ...(constraints === undefined ? {} : { constraints }), ...(projections === undefined ? {} : { projections }) };
-}
-
-function canonicalJson(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonicalJson);
-  if (typeof value !== 'object' || value === null) return value;
-  return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
-    .map(([key, entry]) => [key, canonicalJson(entry)]));
-}
-
-function matchesSchemaSignature(stored: Buffer, metadata: TableMetadata): boolean {
-  const expected = schemaSignature(metadata);
-  const actual = stored.toString('utf8');
-  if (actual === expected) return true;
-  try {
-    const previous: unknown = JSON.parse(actual);
-    return typeof previous === 'object' && previous !== null &&
-      schemaSignature(previous as TableMetadata) === expected;
-  } catch {
-    return false;
-  }
-}
-
-interface SharedTtlGroups {
-  readonly ttlGroups?: readonly TableTtl[];
-}
-
-function sharedTtlGroups(metadata: Pick<TableMetadata, 'description'>): SharedTtlGroups {
-  const ttlGroups = groupTtls(metadata);
-  return ttlGroups.length === 0 ? {} : { ttlGroups };
-}
-
-function sharedTtlRules(stored: Buffer, metadata: TableMetadata): SharedTtl {
-  const parsed: unknown = JSON.parse(stored.toString('utf8'));
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    throw new Error('Invalid replicated table metadata');
-  }
-  const shared = parsed as TableMetadata;
-  const { ttlRules: _localRules, ...rest } = metadata;
-  const { ttlGroups } = shared as SharedTtlGroups;
-  const candidate: TableMetadata = {
-    ...rest, ...(shared.ttlRules === undefined ? {} : { ttlRules: shared.ttlRules }),
-    description: { ...metadata.description, ttl: ttlGroups ?? [] },
-  };
-  if (schemaSignature(candidate) !== schemaSignature(shared)) {
-    throw new Error(`ReplicatedMergeTree schema does not match ${metadata.database}.${metadata.name}`);
-  }
-  return { rules: shared.ttlRules, groups: ttlGroups };
+/** The block number that the node of an insert has. Older versions wrote the key instead. */
+function insertBlock(node: ZooKeeperNodeData | undefined): { readonly block?: number } {
+  const text = node?.data.toString('utf8') ?? '';
+  return /^\d{1,15}$/.test(text) ? { block: Number(text) } : {};
 }
 
 function tableKey(database: string, table: string): string {
@@ -2210,7 +2221,7 @@ function unpreparedTable(metadata: TableMetadata): RegisteredTable {
     mergeLockPath: `${root}/merge_locks`, operationLockPath: `${root}/operation_locks`,
     deduplicationPath: `${root}/blocks/deduplication`, deduplicationLogPath: `${root}/blocks/deduplication/log`,
     insertsUntilPruning: 0, isPrepared: false, isActive: false, refusal: undefined, logState: { version: -1, pointer: -1 }, logSize: 0,
-    lostParts: 0, applied: new Set(),
+    lostParts: 0, hasFailedEntry: false, applied: new Set(),
   };
 }
 
@@ -2241,10 +2252,10 @@ function missingReplica({ replicaPath }: RegisteredTable): ClickHouseError {
     `Table is in readonly mode since table metadata was not found in zookeeper: replica_path=${replicaPath}`);
 }
 
-function wrongSchema(stored: Buffer, { root, metadata }: RegisteredTable): ClickHouseError {
-  const columns = (JSON.parse(stored.toString('utf8')) as Partial<TableMetadata>).columns;
-  const own = (JSON.parse(schemaSignature(metadata)) as TableMetadata).columns;
-  return new ClickHouseError(JSON.stringify(columns) === JSON.stringify(own) ? 'METADATA_MISMATCH' : 'INCOMPATIBLE_COLUMNS',
+function wrongSchema(shared: Buffer, { root, metadata }: RegisteredTable): ClickHouseError {
+  const own = Buffer.from(sharedDefinition(metadata), 'utf8');
+  const hasSameColumns = JSON.stringify(sharedColumns(shared)) === JSON.stringify(sharedColumns(own));
+  return new ClickHouseError(hasSameColumns ? 'METADATA_MISMATCH' : 'INCOMPATIBLE_COLUMNS',
     `ReplicatedMergeTree schema at ${root} does not match ${metadata.database}.${metadata.name}`);
 }
 
@@ -2268,6 +2279,16 @@ function seconds(milliseconds: number): number {
 
 function urlHost(host: string): string {
   return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+}
+
+/** Whether a part has been missing for so long that the table goes on without it. */
+function hasWaited(attempt: QueueAttempt): boolean {
+  attempt.lostSince ??= Date.now();
+  return Date.now() - attempt.lostSince >= LOST_PART_MS;
+}
+
+function retryDelay(failures: number): number {
+  return Math.min(REPLICATION_POLL_INTERVAL_MS * 2 ** failures, REPLICATION_RETRY_MS);
 }
 
 function waitingTime(attempt: number): number {

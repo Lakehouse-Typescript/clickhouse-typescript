@@ -17,6 +17,13 @@ export class ClickHouseError extends Error {
   }
 }
 
+/** A table got another definition than the one that a statement was prepared for. The statement can be prepared again. */
+export class TableChangedError extends ClickHouseError {
+  constructor(database: string, table: string, statement: string) {
+    super('ABORTED', `Table ${database}.${table} changed during ${statement}; retry the statement`);
+  }
+}
+
 /** A state ended before its last field. `required` is the byte length that the reader needs to get past this point. */
 export class IncompleteStateError extends ClickHouseError {
   constructor(readonly required: number) {

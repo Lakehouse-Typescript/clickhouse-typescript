@@ -51,8 +51,8 @@ export interface ValueSetLayout {
   order(values: Iterable<unknown>, initialCapacity: number, rawText?: boolean): unknown[];
 }
 
-export function valueSetLayout(type: DataType): ValueSetLayout {
-  const plain = isPlainElement(type);
+export function valueSetLayout(type: DataType, asBytes = false): ValueSetLayout {
+  const plain = !asBytes && isPlainElement(type);
   const codec = plain ? numberCodec(type) : arenaCodec(type);
   const bytesOf = (value: unknown): Buffer => {
     if (!plain) return arenaBytes(type, value);

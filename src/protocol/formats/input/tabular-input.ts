@@ -6,7 +6,7 @@ import { type ByteReader, fail } from './byte-reader.js';
 import { atCsvDelimiter, readCsvField } from './csv-field.js';
 import {
   hasUnknown, type Inferred, inferCsvField, inferenceOptions, inferEscapedField, inferJsonValue, inferLiteral, inferRawField,
-  mergeInferred, UNKNOWN,
+  givenColumnNames, mergeOrVariant, UNKNOWN,
 } from './infer.js';
 import { type InputSettings, inputSettings } from './input-settings.js';
 import type { InputRow, InputTable, RowReader } from './row-input.js';
@@ -166,6 +166,8 @@ export class TsvLayout extends RowLayout {
   }
 }
 
+const NULLABLE_TEXT = /^(?:LowCardinality\()?Nullable\(String\)/;
+
 export class CsvLayout extends RowLayout {
   readonly rule = 'CSV';
 
@@ -174,7 +176,7 @@ export class CsvLayout extends RowLayout {
   }
 
   override beforeField(): void {
-    if (this.input.csvTrimWhitespaces) this.blanks();
+    if (this.input.csvTrimWhitespaces && !this.input.csvBlankDelimiter) this.blanks();
   }
 
   private blanks(): void {
@@ -489,7 +491,8 @@ export class SeparatedRows implements RowReader {
         continue;
       }
       if (layout.emptyAsDefault() && (position === last ? layout.atRowEnd() : layout.atFieldDelimiter())) {
-        table.set(row, index, DEFAULT_INSERT_VALUE);
+        const isText = input.csvMissingAsEmptyText && rule === 'CSV' && NULLABLE_TEXT.test(table.columns[index]!.type);
+        table.set(row, index, isText ? '' : DEFAULT_INSERT_VALUE);
         continue;
       }
       table.set(row, index, this.field(index, reader, rule, input));
@@ -539,8 +542,13 @@ export function inferSeparatedSchema(
 ): { readonly names: readonly string[]; readonly types: readonly Inferred[] | readonly string[] } {
   layout.prefix();
   for (let skip = settings.number(`input_format_${layout.family}_skip_first_lines`, 0); skip > 0; skip -= 1) layout.reader.skipLine();
+  const options = inferenceOptions(settings);
+  const byteLimit = layout.reader.position + settings.number('input_format_max_bytes_to_read_for_schema_inference', 32 * 1024 * 1024);
+  let rowsLeft = settings.number('input_format_max_rows_to_read_for_schema_inference', 25_000);
+  if (rowsLeft > 0) rowsLeft += Number(header.names) + Number(header.types);
   const next = (): FieldText[] | undefined => {
-    if (layout.atEnd()) return undefined;
+    if (rowsLeft <= 0 || layout.reader.position >= byteLimit || layout.atEnd()) return undefined;
+    rowsLeft -= 1;
     const row = readTextRow(layout);
     if (!layout.atEnd()) layout.rowBetween();
     return row;
@@ -564,22 +572,17 @@ export function inferSeparatedSchema(
       types = undefined;
     }
   }
-  const limit = settings.number('input_format_max_rows_to_read_for_schema_inference', 25_000);
-  for (let count = 0; row !== undefined && count < limit; count += 1) {
+  while (row !== undefined) {
     const current = infer(row);
     if ((types ?? names ?? current).length !== current.length) {
       fail('CANNOT_EXTRACT_TABLE_STRUCTURE', 'Rows have different amount of values');
     }
-    types = types === undefined ? current : types.map((type, index) => mergeText(type, current[index]!));
+    types = types === undefined ? current : types.map((type, index) => mergeOrVariant(type, current[index]!, 'text', options) ?? { kind: 'scalar', type: 'String' });
     row = next();
   }
   types ??= names!.map(() => UNKNOWN);
   return {
-    names: names ?? types.map((_type, index) => `c${index + 1}`),
+    names: names ?? givenColumnNames(settings, types.length) ?? types.map((_type, index) => `c${index + 1}`),
     types: types.map((type): Inferred => hasUnknown(type) ? { kind: 'scalar', type: 'String' } : type),
   };
-}
-
-function mergeText(left: Inferred, right: Inferred): Inferred {
-  return mergeInferred(left, right, false) ?? { kind: 'scalar', type: 'String' };
 }

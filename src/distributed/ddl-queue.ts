@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { describeError, errorText } from '../error-classification.js';
 import { ZooKeeperClient, type ZooKeeperEndpoint } from '../protocol/zookeeper.js';
@@ -34,9 +34,20 @@ interface DdlQueueOptions {
   readonly serverId?: string;
   readonly isLocal: (host: string, port: number) => Promise<boolean>;
   readonly execute: (query: string, settings: string | undefined, user: string | undefined) => Promise<void>;
+  /** The table that a statement changes on all replicas when one of them runs it. */
+  readonly sharedTable?: (query: string) => Promise<SharedTable | undefined>;
+}
+
+export interface SharedTable {
+  /** The path of the table in Keeper. */
+  readonly path: string;
+  /** Waits until this replica has the changes of the others. */
+  readonly catchUp: (milliseconds: number) => Promise<void>;
 }
 
 const POLL_MS = 250;
+/** How long a server waits for a change that another replica has made before it says that the statement is finished. */
+const CATCH_UP_MS = 5_000;
 
 export interface DdlCatalogRow {
   readonly entry: string;
@@ -128,6 +139,9 @@ function writeEntry(query: string, hosts: readonly string[], settings: string, i
   return Buffer.from(lines.join('\n') + '\n');
 }
 
+const DISTRIBUTED_STATEMENTS: ReadonlySet<string> = new Set(['CREATE', 'DROP', 'TRUNCATE', 'RENAME', 'EXCHANGE', 'ALTER', 'OPTIMIZE', 'DELETE', 'UPDATE',
+  'DETACH', 'ATTACH', 'UNDROP', 'SYSTEM', 'KILL']);
+
 function localQuery(query: string): { readonly sql: string; readonly cluster: string } {
   const tokens = tokenize(query);
   let depth = 0;
@@ -172,15 +186,7 @@ function localQuery(query: string): { readonly sql: string; readonly cluster: st
   for (const { start, end } of removals.sort((left, right) => right.start - left.start)) {
     sql = sql.slice(0, start) + ' ' + sql.slice(end);
   }
-  const first = tokens[0]?.text.toUpperCase();
-  const second = tokens[1]?.text.toUpperCase();
-  const createView = second === 'OR' && tokens[2]?.text.toUpperCase() === 'REPLACE' && tokens[3]?.text.toUpperCase() === 'VIEW' ||
-    second === 'MATERIALIZED' && tokens[2]?.text.toUpperCase() === 'VIEW';
-  const supported = first === 'CREATE' && (['DATABASE', 'TABLE', 'VIEW'].includes(second ?? '') || createView) ||
-    first === 'DROP' && ['DATABASE', 'TABLE', 'VIEW'].includes(second ?? '') ||
-    first === 'TRUNCATE' || first === 'RENAME' && second === 'TABLE' ||
-    first === 'SYSTEM' && (second === 'START' || second === 'STOP') || first === 'KILL' && second === 'MUTATION';
-  if (!supported) throw new Error('Unsupported distributed DDL query');
+  if (!DISTRIBUTED_STATEMENTS.has(tokens[0]?.text.toUpperCase() ?? '')) throw new Error('Unsupported distributed DDL query');
   return { sql: sql.trim(), cluster: clusterToken.text };
 }
 
@@ -462,7 +468,12 @@ export class DistributedDdlQueue {
         if (!await this.createStatusDirs(path)) continue;
         if ((await this.keeper.getChildren(path + '/active')).length !== 0) continue;
         const finished = await this.keeper.getChildren(path + '/finished');
+        const shared = await this.childrenIfExists(path + '/shared');
+        const nodes = await Promise.all(shared.map(async (table) =>
+          [...(await this.keeper.getChildren(`${path}/shared/${table}`)).map((name) => `${path}/shared/${table}/${name}`), `${path}/shared/${table}`]));
+        if (shared.length > 0) nodes.push([path + '/shared']);
         await this.keeper.transaction([
+          ...nodes.flat().map((node) => ({ kind: 'delete' as const, path: node })),
           { kind: 'delete', path: path + '/active' },
           ...finished.map((id) => ({ kind: 'delete' as const, path: path + '/finished/' + id })),
           { kind: 'delete', path: path + '/finished' }, { kind: 'delete', path },
@@ -471,6 +482,36 @@ export class DistributedDdlQueue {
         // A concurrent worker or cleanup can change an entry before the transaction.
       }
     }
+  }
+
+  /** Lets one replica of a table run a statement. All get its result, or undefined if this server stops before that. */
+  private async executeOnce(path: string, table: SharedTable, execute: () => Promise<string>): Promise<string | undefined> {
+    const directory = `${path}/${createHash('sha256').update(table.path).digest('hex').slice(0, 32)}`;
+    const [lock, executed] = [`${directory}/lock`, `${directory}/executed`];
+    for (const node of [path, directory]) await this.keeper.createPersistent(node);
+    while (this.running) {
+      if (await this.keeper.exists(executed) !== undefined) {
+        const result = (await this.keeper.getData(executed)).data.toString('utf8');
+        // A replica that is far behind must not hold up the statements after this one.
+        if (result === '0\n') await table.catchUp(CATCH_UP_MS).catch(() => undefined);
+        return result;
+      }
+      if (await this.claim(lock)) {
+        if (await this.keeper.exists(executed) !== undefined) {
+          await this.keeper.delete(lock);
+          continue;
+        }
+        const result = await execute();
+        // The lock is gone if the session has ended meanwhile. Another replica can then have a result already.
+        await this.keeper.transaction([{ kind: 'delete', path: lock }, { kind: 'create', path: executed, data: Buffer.from(result) }]).catch(async (error: unknown) => {
+          if (await this.keeper.exists(lock) !== undefined) throw error;
+          if (await this.keeper.exists(executed) === undefined) await this.keeper.createPersistent(executed, Buffer.from(result));
+        });
+        return result;
+      }
+      await delay(POLL_MS / 5);
+    }
+    return undefined;
   }
 
   private async process(path: string, id: string, entry: DdlEntry): Promise<boolean> {
@@ -497,8 +538,10 @@ export class DistributedDdlQueue {
           if (definition === undefined || !definition.shards.some((shard) => shard.replicas.some((host) => ddlHostId(host) === id))) {
             throw new Error('Cluster definition does not contain this host');
           }
-          await this.options.execute(sql, entry.settings, entry.user);
-          result = '0\n';
+          const execute = () => this.options.execute(sql, entry.settings, entry.user).then(() => '0\n', ddlError);
+          const table = await this.options.sharedTable?.(sql);
+          result = table === undefined ? await execute() : await this.executeOnce(`${path}/shared`, table, execute);
+          if (result === undefined) return false;
         } catch (error) {
           result = ddlError(error);
         }

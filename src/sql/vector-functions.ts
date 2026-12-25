@@ -3,6 +3,7 @@ import {
   arrayElementDataType, baseDataType, isArrayDataType, isNullableDataType, isTupleDataType,
   tupleDataType, tupleFields, type DataType,
 } from '../storage/types.js';
+import { removeLowCardinalityFromType } from '../storage/low-cardinality.js';
 
 type Operator = '+' | '-' | '*' | '/';
 type Metric = '1' | '2' | '2squared' | 'inf' | 'p';
@@ -216,7 +217,7 @@ export function vectorFunctionResult(
   const hasP = spec.metric === 'p';
   if (hasParameters || argumentTypes.length !== (binary ? 2 : 1) + Number(hasP)) throw new Error(`Invalid arguments for ${name}`);
   if (argumentTypes.some((type) => type === undefined)) return undefined;
-  const types = argumentTypes as readonly DataType[];
+  const types = (argumentTypes as readonly DataType[]).map((type) => type.includes('LowCardinality(') ? removeLowCardinalityFromType(type) : type);
   const isTuple = isTupleDataType(types[0]!);
   if (!isTuple && !isArrayDataType(types[0]!)) throw new Error(`${name} expects a vector`);
   const emptyTuple = isTuple && tupleFields(types[0]!).length === 0;

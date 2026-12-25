@@ -1,5 +1,6 @@
 import { ClickHouseError } from '../error-definitions.js';
 import type { ColumnDefinition } from '../storage/types.js';
+import { expressionSetting } from './expression-settings.js';
 import type { StatementCursor } from './statement-cursor.js';
 
 /** A part of the column list of INSERT: a name, or a group of columns such as `* EXCEPT(a)` and `COLUMNS('^a')`. */
@@ -78,7 +79,7 @@ function plainName(name: string, columns: readonly ColumnDefinition[], database:
   if (column === undefined || column.defaultKind === 'ALIAS' && column.ephemeral !== true) {
     throw new ClickHouseError('NO_SUCH_COLUMN_IN_TABLE', `No such column ${name} in table ${database}.${table}.`);
   }
-  if (column.defaultKind === 'MATERIALIZED') {
+  if (column.defaultKind === 'MATERIALIZED' && expressionSetting('insert_allow_materialized_columns') !== true) {
     throw new ClickHouseError('ILLEGAL_COLUMN', `Cannot insert column ${column.name}, because it is MATERIALIZED column.`);
   }
   return column.name;

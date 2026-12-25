@@ -1,4 +1,5 @@
 import type { CommonTableExpression, SelectStatement } from './ast.js';
+import { currentQuery } from './query-control.js';
 
 export interface ScopedCteBinding {
   readonly query: SelectStatement;
@@ -25,18 +26,23 @@ export function extendCteBindings<T>(
 ): ReadonlyMap<string, T> {
   if (definitions.length === 0) return inherited;
   const scope = new Map(inherited);
-  const dependencies = new Map<string, Map<string, T>>();
+  const names = new Set<string>();
+  const dependencies: { readonly name: string; readonly local: Map<string, T>; readonly previous: T | undefined }[] = [];
   for (const definition of definitions) {
-    if (dependencies.has(definition.name)) throw new Error(`Duplicate CTE name ${definition.name}`);
+    const { name } = definition;
+    if (names.has(name) && currentQuery().settings.get('analyzer_compatibility_allow_cte_redefinition') !== true) {
+      throw new Error(`Duplicate CTE name ${name}`);
+    }
+    names.add(name);
     const local = new Map<string, T>();
-    dependencies.set(definition.name, local);
-    scope.set(definition.name, create(definition, local));
+    // Within its own query the name still means what it meant before.
+    dependencies.push({ name, local, previous: scope.get(name) });
+    scope.set(name, create(definition, local));
   }
-  for (const [name, local] of dependencies) {
+  for (const { name, local, previous } of dependencies) {
     for (const [otherName, binding] of scope) {
       if (otherName !== name) local.set(otherName, binding);
     }
-    const previous = inherited.get(name);
     if (previous !== undefined) local.set(name, previous);
   }
   return scope;

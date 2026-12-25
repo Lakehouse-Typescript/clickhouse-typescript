@@ -1,14 +1,14 @@
 import { randomInt } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { hostname } from 'node:os';
-import type { Transform } from 'node:stream';
+import { Duplex, type Transform } from 'node:stream';
 import { describeError, errorText, httpStatusForError } from '../error-classification.js';
 import type { QueryResult } from '../sql/engine.js';
 import type { QueryControl } from '../sql/query-control.js';
 import { sessionTimeZone } from '../storage/timezone-context.js';
 import { systemTimeZone } from '../storage/types.js';
 import { type BlockCompression, encodeCompressedBlocks } from '../protocol/compressed-block.js';
-import { chooseContentEncoding, compressContent, compressionStream } from './http-compression.js';
+import { chooseContentEncoding, compressContent, compressionStream, fileCompression } from './http-compression.js';
 
 const EXPOSED_HEADERS = ['Query-Id', 'Summary', 'Server-Display-Name', 'Format', 'Timezone', 'Exception-Code', 'Exception-Tag']
   .map((name) => `X-ClickHouse-${name}`).join(',');
@@ -64,7 +64,9 @@ export class HttpReply {
     if (settings?.get('send_progress_in_http_headers') === true && performance.now() - this.startedAt >= progressInterval) {
       this.response.setHeader('X-ClickHouse-Progress', this.summary(result));
     }
-    const body = typeof content.body === 'string' ? Buffer.from(content.body) : content.body;
+    let body = typeof content.body === 'string' ? Buffer.from(content.body) : content.body;
+    const file = fileCompression(settings?.get('compression'));
+    if (file !== undefined) body = compressContent(body, file.method, this.compressionLevel());
     this.finish(200, compressBlocks && body.byteLength > 0 ? encodeCompressedBlocks(body, this.blockCompression()) : body, content.contentType,
       result, settings?.get('http_response_headers'));
   }
@@ -76,12 +78,14 @@ export class HttpReply {
     this.setAnswerHeaders(contentType);
     const encoding = this.contentEncoding();
     for (const [name, value] of responseHeaders(query?.settings.get('http_response_headers'))) response.setHeader(name, value);
-    let compressor: Transform | undefined;
+    const file = fileCompression(query?.settings.get('compression'));
+    let compressor = file === undefined ? undefined : compressionStream(file.method, this.compressionLevel());
     if (encoding !== undefined) {
       response.setHeader('Content-Encoding', encoding);
-      compressor = compressionStream(encoding, this.compressionLevel());
-      compressor.pipe(response, { end: false });
+      const encoder = compressionStream(encoding, this.compressionLevel());
+      compressor = compressor === undefined ? encoder : pair(compressor, encoder);
     }
+    compressor?.pipe(response, { end: false });
     response.statusCode = 200;
     this.parts = { compressor, blocks: compressBlocks ? this.blockCompression() : undefined };
   }
@@ -168,8 +172,9 @@ export class HttpReply {
     this.setQueryHeaders();
     if (result.kind === 'command') return;
     this.response.setHeader('X-ClickHouse-Format', format);
-    if (contentType === 'application/octet-stream') {
-      this.response.setHeader('Content-Disposition', `attachment; filename="result.${format}"`);
+    const file = fileCompression(this.query?.settings.get('compression'));
+    if (file !== undefined || contentType === 'application/octet-stream') {
+      this.response.setHeader('Content-Disposition', `attachment; filename="result.${format}${file === undefined ? '' : `.${file.ending}`}"`);
     }
   }
 
@@ -233,6 +238,11 @@ export class HttpReply {
     response.statusCode = status;
     response.end(request.method === 'HEAD' ? undefined : data);
   }
+}
+
+/** One stream that compresses what the first one has compressed. */
+function pair(first: Transform, second: Transform): Transform {
+  return Duplex.from({ writable: first, readable: first.pipe(second) }) as Transform;
 }
 
 /** Removes characters that could end a header line. */

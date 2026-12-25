@@ -56,7 +56,7 @@ test('array slicing, flattening and unique-count edge cases', async () => {
       zero: [], early: [], open_end: [2, 3], unchanged: [1, 2, 3], float_count: 3,
       float_values: [NaN, -0, 0],
     });
-    await assert.rejects(engine.execute('SELECT arrayZip([1],[2,3])'), /equal sizes/);
+    await assert.rejects(engine.execute('SELECT arrayZip([1],[2,3])'), /different array sizes/);
     await assert.rejects(engine.execute('SELECT arraySlice([1,2],1.5)'), /integer/);
   });
 });

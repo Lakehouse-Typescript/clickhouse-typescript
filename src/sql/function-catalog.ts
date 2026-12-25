@@ -40,6 +40,16 @@ export function isBuiltinFunctionName(name: string, exactOnly = false): boolean 
 const COMBINATORS = ['If', 'Array', 'Distinct', 'OrDefault', 'OrNull', 'Resample', 'SimpleState', 'State', 'Merge', 'MergeState',
   'ForEach', 'ArgMin', 'ArgMax', 'Map', 'Null'];
 let loweredNames: ReadonlySet<string> | undefined;
+let writtenNames: ReadonlyMap<string, string> | undefined;
+
+/** The name of a function as the documentation writes it. */
+export function writtenFunctionName(name: string): string {
+  if (writtenNames === undefined) {
+    isBuiltinFunctionName('');
+    writtenNames = new Map([...builtinNames!.exact].map((item) => [item.toLowerCase(), item]));
+  }
+  return writtenNames.get(name.toLowerCase()) ?? name;
+}
 
 /**
  * True for a name such as TOSTRING that differs only in letter case from a function whose name needs the exact spelling.

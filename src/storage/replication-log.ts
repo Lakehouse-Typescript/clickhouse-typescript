@@ -1,5 +1,6 @@
 import { ClickHouseError } from '../error-definitions.js';
 import type { ReplicatedTtlMerge } from './merge-tree.js';
+import type { AttachedPart } from './table-partitions.js';
 
 export interface ReplicationLogEntry {
   readonly createdAt?: number;
@@ -12,6 +13,14 @@ export interface ReplicationLogEntry {
   readonly ttl?: ReplicatedTtlMerge;
   readonly ttlMutationId?: string;
   readonly partialMutation?: true;
+  /** The new definition of the table, in an entry of the kind `metadata`. The parts fit to it, and the replaced parts did not. */
+  readonly definition?: string;
+  /** The indexes whose files in the parts are not valid any more. */
+  readonly removedIndexes?: readonly string[];
+  /** The replaced parts go to the directory `detached`. */
+  readonly detached?: true;
+  /** The detached parts that have come back. */
+  readonly attached?: readonly AttachedPart[];
   readonly source: {
     readonly replicaName: string;
     readonly host: string;
@@ -23,7 +32,13 @@ export interface ReplicationLogEntry {
 export interface LogState {
   readonly pointer: number;
   readonly parts: readonly string[];
+  /** The definition after the last entry that changed it. Without one it is still the first definition. */
+  readonly definition?: string;
+  /** The parts that were attached last. A replica that comes back can still have them as detached ones. */
+  readonly attached?: readonly AttachedPart[];
 }
+
+const ATTACHED_PARTS_KEPT = 1_000;
 
 export const EMPTY_LOG_STATE: LogState = { pointer: -1, parts: [] };
 
@@ -35,9 +50,14 @@ export class NotPublishedError extends ClickHouseError {
   }
 }
 
-/** Whether an entry takes parts away. It has to wait for the entries before it. */
+/** Whether an entry takes parts away. */
 export function replacesParts({ kind }: ReplicationLogEntry): boolean {
-  return kind === 'merge' || kind === 'mutation' || kind === 'state';
+  return kind === 'merge' || kind === 'mutation' || kind === 'metadata' || kind === 'state';
+}
+
+/** Whether an entry has to wait for the ones before it. An ATTACH ends what a DETACH has begun: after it no replica has the detached parts. */
+export function dependsOnEarlier(entry: ReplicationLogEntry): boolean {
+  return replacesParts(entry) || entry.attached !== undefined;
 }
 
 export function readLogEntry(data: Buffer): ReplicationLogEntry {
@@ -46,7 +66,10 @@ export function readLogEntry(data: Buffer): ReplicationLogEntry {
   const entry = value as Partial<ReplicationLogEntry>;
   if ((entry.createdAt !== undefined && (!Number.isSafeInteger(entry.createdAt) || entry.createdAt < 0)) ||
       (entry.kind !== undefined && !['insert', 'merge', 'mutation', 'metadata', 'state'].includes(entry.kind)) ||
-      (entry.kind === 'metadata' && (!Array.isArray(entry.parts) || entry.parts.length !== 0 || entry.replacedParts !== undefined)) ||
+      (entry.definition !== undefined && (typeof entry.definition !== 'string' || entry.kind !== 'metadata' && entry.kind !== 'state')) ||
+      (entry.replacedParts !== undefined && !isListOfNames(entry.replacedParts)) ||
+      (entry.removedIndexes !== undefined && !isListOfNames(entry.removedIndexes)) ||
+      (entry.attached !== undefined && !isListOfAttachedParts(entry.attached)) || (entry.detached !== undefined && entry.detached !== true) ||
       (entry.ttlMutationId !== undefined && (entry.kind !== 'mutation' ||
         typeof entry.ttlMutationId !== 'string' || !/^mutation_\d+\.txt$/.test(entry.ttlMutationId))) ||
       (entry.partialMutation !== undefined && (entry.partialMutation !== true || entry.ttlMutationId === undefined)) ||
@@ -68,7 +91,8 @@ export function readLogEntry(data: Buffer): ReplicationLogEntry {
 
 export function readLogState(data: Buffer): LogState {
   const state = JSON.parse(data.toString('utf8')) as Partial<LogState>;
-  if (!Number.isSafeInteger(state.pointer) || state.pointer! < -1 || !isListOfNames(state.parts)) {
+  if (!Number.isSafeInteger(state.pointer) || state.pointer! < -1 || !isListOfNames(state.parts) ||
+      state.definition !== undefined && typeof state.definition !== 'string' || state.attached !== undefined && !isListOfAttachedParts(state.attached)) {
     throw new Error('Invalid state of the Keeper replication log');
   }
   return state as LogState;
@@ -78,14 +102,21 @@ function isListOfNames(value: unknown): value is readonly string[] {
   return Array.isArray(value) && value.every((name) => typeof name === 'string');
 }
 
+function isListOfAttachedParts(value: unknown): value is readonly AttachedPart[] {
+  return Array.isArray(value) && value.every((part: Partial<AttachedPart> | null) => typeof part?.name === 'string' && typeof part.uuid === 'string');
+}
+
 /** The state after more entries, in the order of the log. */
 export function foldLog(state: LogState, entries: readonly ReplicationLogEntry[], pointer: number): LogState {
   const parts = new Set(state.parts);
+  let { definition } = state;
   for (const entry of entries) {
+    definition = entry.definition ?? definition;
     for (const part of entry.replacedParts ?? []) parts.delete(part);
     for (const part of entry.parts) parts.add(part);
   }
-  return { pointer, parts: [...parts] };
+  const attached = [...state.attached ?? [], ...entries.flatMap((entry) => entry.attached ?? [])].slice(-ATTACHED_PARTS_KEPT);
+  return { pointer, parts: [...parts], ...(definition === undefined ? {} : { definition }), ...(attached.length === 0 ? {} : { attached }) };
 }
 
 export function queueType({ kind }: ReplicationLogEntry): string {

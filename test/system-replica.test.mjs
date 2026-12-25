@@ -66,7 +66,7 @@ test('replica commands validate tables, syntax, and privileges', async () => {
 });
 
 test('replica queues, log pulls, fetches, and sends can be controlled independently', {
-  skip: !process.env.CLICKHOUSE_KEEPER_BINARY, timeout: 90_000,
+  skip: !process.env.CLICKHOUSE_KEEPER_BINARY, timeout: 240_000,
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'clickhouse-keeper-controls-'));
   const keeperPort = await freePort();

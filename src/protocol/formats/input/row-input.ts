@@ -2,7 +2,7 @@ import type { ErrorName } from '../../../error-codes.js';
 import { ClickHouseError } from '../../../error-definitions.js';
 import { DEFAULT_INSERT_VALUE } from '../../../sql/ast.js';
 import type { DataType } from '../../../storage/types.js';
-import { defaultValueForType } from '../../../storage/merge-tree.js';
+import { blankValueForType } from '../../../storage/merge-tree.js';
 import type { FormatSettings } from '../settings.js';
 import { fail } from './byte-reader.js';
 import { type InputSettings, inputSettings } from './input-settings.js';
@@ -36,9 +36,12 @@ export class InputTable {
   readonly readers: readonly TypeReader[];
   private readonly positions = new Map<string, number>();
   private readonly lowerPositions = new Map<string, number>();
+  /** Lower case names that several columns have. */
+  private readonly ambiguous = new Set<string>();
   private readonly omittedDefaults: boolean;
   private readonly matching: string;
   readonly skipUnknown: boolean;
+  private readonly omittedNull: boolean;
 
   constructor(readonly columns: readonly InputColumn[], readonly settings: FormatSettings, overrides: Partial<InputSettings> = {}) {
     this.input = inputSettings(settings, overrides);
@@ -46,15 +49,21 @@ export class InputTable {
     columns.forEach((column, index) => {
       this.positions.set(column.name, index);
       const lower = column.name.toLowerCase();
-      if (!this.lowerPositions.has(lower)) this.lowerPositions.set(lower, index);
+      if (this.lowerPositions.has(lower)) this.ambiguous.add(lower);
+      else this.lowerPositions.set(lower, index);
     });
     this.omittedDefaults = settings.flag('input_format_defaults_for_omitted_fields', true);
     this.matching = settings.text('input_format_column_name_matching_mode', 'auto');
     this.skipUnknown = settings.flag('input_format_skip_unknown_fields', true);
+    this.omittedNull = settings.flag('input_format_force_null_for_omitted_fields');
   }
 
   position(name: string): number | undefined {
-    if (this.matching === 'ignore_case') return this.lowerPositions.get(name.toLowerCase());
+    if (this.matching === 'ignore_case') {
+      const lower = name.toLowerCase();
+      if (this.ambiguous.has(lower)) fail('INCORRECT_DATA', `Ambiguous field (\`${name}\`) when processing data`);
+      return this.lowerPositions.get(lower);
+    }
     return this.positions.get(name) ?? (this.matching === 'match_case' ? undefined : this.lowerPositions.get(name.toLowerCase()));
   }
 
@@ -69,13 +78,23 @@ export class InputTable {
       row[column.name] = null;
       return;
     }
-    row[column.name] = value === DEFAULT_INSERT_VALUE && !this.omittedDefaults ? defaultValueForType(column.type as DataType) : value;
+    row[column.name] = value === DEFAULT_INSERT_VALUE && !this.omittedDefaults ? blankValueForType(column.type as DataType) : value;
+  }
+
+  private setOmittedNull(row: InputRow, index: number): void {
+    const { name, type } = this.columns[index]!;
+    if (!/^(?:LowCardinality\()?Nullable\(/.test(type)) {
+      fail('TYPE_MISMATCH', `Cannot insert NULL value into a column \`${name}\` of type '${type}'`);
+    }
+    row[name] = DEFAULT_INSERT_VALUE;
   }
 
   /** Gives the columns without a value their default. */
   finish(row: InputRow): void {
     for (let index = 0; index < this.columns.length; index += 1) {
-      if (row[this.columns[index]!.name] === undefined) this.set(row, index, DEFAULT_INSERT_VALUE);
+      if (row[this.columns[index]!.name] !== undefined) continue;
+      if (this.omittedNull) this.setOmittedNull(row, index);
+      else this.set(row, index, DEFAULT_INSERT_VALUE);
     }
   }
 

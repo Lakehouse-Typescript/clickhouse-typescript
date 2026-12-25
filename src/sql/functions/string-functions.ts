@@ -1,7 +1,7 @@
 import { ClickHouseError } from '../../error-definitions.js';
 import { decimalTypeInfo } from '../../storage/decimal.js';
 import {
-  arrayElementDataType, isArrayDataType, isNullableDataType, type DataType,
+  arrayElementDataType, isArrayDataType, isDynamicValue, isNullableDataType, isVariantDataType, type DataType,
 } from '../../storage/types.js';
 import { ANY_COUNT, checkArguments, NATIVE_INTEGER_RULE, STRING_RULE, wrongArgument,
   type ArgumentRule } from './argument-errors.js';
@@ -410,7 +410,34 @@ const validateNestedArraySizes: ScalarFunction = {
   },
 };
 
+const arrayStringConcat: ScalarFunction = {
+  name: 'arrayStringConcat', arguments: [0, Infinity],
+  result: (args, context) => {
+    checkArguments(args, context, [{ name: 'arr', expected: 'Array', accepts: isArrayDataType }], [rule('separator', STRING_RULE, true)]);
+    return 'String';
+  },
+  prepare: (args, context) => {
+    const { type } = args[0]!;
+    const element = isArrayDataType(type) ? arrayElementDataType(type) : type;
+    const separator = bytesOf(args[1]?.value ?? '');
+    const isText = withoutNullable(element) === 'String';
+    const holdsAnything = element === 'Dynamic' || isVariantDataType(element);
+    return ([values]) => {
+      const parts: Uint8Array[] = [];
+      for (const value of values as readonly unknown[]) {
+        // A NULL is left out, but within a Variant or Dynamic it is an empty text.
+        if (value === null && !holdsAnything) continue;
+        if (parts.length > 0) parts.push(separator);
+        parts.push(value === null || isDynamicValue(value) && value.value === null ? new Uint8Array()
+          : bytesOf(isText ? value : context.text(value, element)));
+      }
+      return stringFromBytes(Buffer.concat(parts));
+    };
+  },
+};
+
 export const STRING_FUNCTIONS: readonly ScalarFunction[] = [
+  arrayStringConcat,
   tokensFunction('alphaTokens', isLetter),
   tokensFunction('splitByWhitespace', (byte) => !isSpace(byte)),
   appendTrailingCharIfAbsent,

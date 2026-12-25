@@ -4,6 +4,7 @@ import {
   clickHouseTimeZoneOffsetAt,
 } from '../storage/types.js';
 import { calendarFormatParts, monthNames, weekdayNames, type CalendarFormatPart } from './calendar-format.js';
+import { expressionSetting } from './expression-settings.js';
 
 export function validateCalendarParseFormat(parts: readonly CalendarFormatPart[]): void {
   if (parts.some((part) => typeof part !== 'string' && part.code === 'Q')) {
@@ -57,6 +58,7 @@ export function parseCalendar(
     if (position === start || !variable && position - start !== width) fail();
     return Number(input.slice(start, position));
   };
+  const canBeShort = (): boolean => expressionSetting('parsedatetime_parse_without_leading_zeros') !== false;
   const range = (value: number, min: number, max: number): number => {
     if (value < min || value > max) fail();
     return value;
@@ -124,12 +126,17 @@ export function parseCalendar(
         case 'n': literal('\n'); break;
         case 't': literal('\t'); break;
         case 'a': case 'W': setWeekday((readName(weekdayNames, code === 'a') + 6) % 7 + 1); break;
-        case 'b': case 'M': setMonth(readName(monthNames, code === 'b') + 1); break;
-        case 'c': setMonth(number(2, true)); break;
+        case 'M':
+          if (expressionSetting('formatdatetime_parsedatetime_m_is_month_name') === false) minute = range(number(2), 0, 59);
+          else setMonth(readName(monthNames, false) + 1);
+          break;
+        case 'b': setMonth(readName(monthNames, true) + 1); break;
+        case 'c': setMonth(number(2, canBeShort())); break;
         case 'm': setMonth(number(2)); break;
         case 'C': year = number(2) * 100; hasYear = true; break;
         case 'd': setDay(number(2)); break;
         case 'e':
+          if (expressionSetting('parsedatetime_e_requires_space_padding') === true && input.length - position < 2) fail();
           while (input[position] === ' ') position++;
           setDay(number(2, true));
           break;
@@ -163,9 +170,9 @@ export function parseCalendar(
           break;
         }
         case 'h': case 'I': setHour(number(2), true); break;
-        case 'l': setHour(number(2, true), true); break;
+        case 'l': setHour(number(2, canBeShort()), true); break;
         case 'H': setHour(number(2), false); break;
-        case 'k': setHour(number(2, true), false); break;
+        case 'k': setHour(number(2, canBeShort()), false); break;
         case 'i': minute = range(number(2), 0, 59); break;
         case 's': case 'S': second = range(number(2), 0, 59); break;
         case 'p': readAmPm(); break;

@@ -117,7 +117,7 @@ test('distributed subqueries use shard-local and global sets', { timeout: 60_000
     assert.deepEqual((await coordinator.execute(
       'SELECT n, (SELECT max(n) FROM rights) AS m FROM all_lefts ORDER BY n',
     )).rows, [{ n: 1n, m: 3n }, { n: 2n, m: 3n }, { n: 3n, m: 3n }, { n: 4n, m: 3n }]);
-    await assert.rejects(values(distributed + " SETTINGS distributed_product_mode = 'invalid'"), /Invalid value/);
+    await assert.rejects(values(distributed + " SETTINGS distributed_product_mode = 'invalid'"), { code: 283, message: /Must be one of \['allow'/ });
   } finally {
     await Promise.all(servers.map((server) => closeNativeTcpServer(server)));
     await rm(root, { recursive: true, force: true });

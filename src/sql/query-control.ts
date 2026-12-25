@@ -28,10 +28,18 @@ interface Limits {
   readonly rowsToRead: number;
   readonly bytesToRead: number;
   readonly stopAtReadLimit: boolean;
+  /** The limits for one server of a distributed query, which hold here as well. */
+  readonly leafRowsToRead: number;
+  readonly leafBytesToRead: number;
+  readonly stopAtLeafLimit: boolean;
+  /** Whether any of the limits for reading is set, because reading reports every row. */
+  readonly limitsReading: boolean;
 }
 
+const READ_LIMITS = ['max_rows_to_read', 'max_bytes_to_read', 'max_rows_to_read_leaf', 'max_bytes_to_read_leaf'];
 const NO_LIMITS: Limits = {
   executionMilliseconds: 0, stopAtTimeout: false, rowsToRead: 0, bytesToRead: 0, stopAtReadLimit: false,
+  leafRowsToRead: 0, leafBytesToRead: 0, stopAtLeafLimit: false, limitsReading: false,
 };
 
 /** One running query: what it may use, how far it is, and whether somebody has cancelled it. */
@@ -52,6 +60,8 @@ export class QueryControl implements MemoryUser {
   /** The format of the result, if the query has one. */
   format: string | undefined;
   settings: ReadonlyMap<string, SettingValue> = new Map();
+  /** How many rows went into GROUP BY and aggregate functions, for queries that count them. */
+  groupedRows: number | undefined;
   readonly finished: Promise<void>;
   private limits = NO_LIMITS;
   private stopReason: ClickHouseError | undefined;
@@ -93,6 +103,10 @@ export class QueryControl implements MemoryUser {
       rowsToRead: number('max_rows_to_read'),
       bytesToRead: number('max_bytes_to_read'),
       stopAtReadLimit: settings.get('read_overflow_mode') === 'break',
+      leafRowsToRead: number('max_rows_to_read_leaf'),
+      leafBytesToRead: number('max_bytes_to_read_leaf'),
+      stopAtLeafLimit: settings.get('read_overflow_mode_leaf') === 'break',
+      limitsReading: READ_LIMITS.some((name) => number(name) > 0),
     };
   }
 
@@ -101,19 +115,24 @@ export class QueryControl implements MemoryUser {
     const { limits } = this;
     return limits.stopAtTimeout && limits.executionMilliseconds > 0 && this.elapsedMilliseconds > limits.executionMilliseconds ||
       limits.stopAtReadLimit && (limits.rowsToRead > 0 && this.readRows > limits.rowsToRead ||
-        limits.bytesToRead > 0 && this.readBytes > limits.bytesToRead);
+        limits.bytesToRead > 0 && this.readBytes > limits.bytesToRead) ||
+      limits.stopAtLeafLimit && (limits.leafRowsToRead > 0 && this.readRows > limits.leafRowsToRead ||
+        limits.leafBytesToRead > 0 && this.readBytes > limits.leafBytesToRead);
   }
 
   recordRead(rows: number, bytes: number): void {
     this.readRows += rows;
     this.readBytes += bytes;
     const { limits } = this;
-    if (limits.stopAtReadLimit) return;
-    if (limits.rowsToRead > 0) this.checkRowsToRead(this.readRows);
-    if (limits.bytesToRead > 0 && this.readBytes > limits.bytesToRead) {
-      throw new ClickHouseError('TOO_MANY_BYTES', 'Limit for rows or bytes to read exceeded, max bytes: ' +
-        `${readableSize(limits.bytesToRead)}, current bytes: ${readableSize(this.readBytes)}`);
-    }
+    if (!limits.limitsReading) return;
+    this.checkRowsToRead(this.readRows);
+    const checkBytes = (maximum: number, place: string): void => {
+      if (maximum === 0 || this.readBytes <= maximum) return;
+      throw new ClickHouseError('TOO_MANY_BYTES', `Limit for rows or bytes to read${place} exceeded, max bytes: ` +
+        `${readableSize(maximum)}, current bytes: ${readableSize(this.readBytes)}`);
+    };
+    if (!limits.stopAtReadLimit) checkBytes(limits.bytesToRead, '');
+    if (!limits.stopAtLeafLimit) checkBytes(limits.leafBytesToRead, ' on leaf node');
   }
 
   recordWritten(rows: number, bytes: number): void {
@@ -124,14 +143,18 @@ export class QueryControl implements MemoryUser {
   /** Reports a table that has too many rows before any of them is read. */
   announceRows(rows: number): void {
     this.totalRows += rows;
-    if (!this.limits.stopAtReadLimit && this.limits.rowsToRead > 0) this.checkRowsToRead(this.totalRows);
+    if (this.limits.limitsReading) this.checkRowsToRead(this.totalRows);
   }
 
   private checkRowsToRead(rows: number): void {
-    if (rows > this.limits.rowsToRead) {
-      throw new ClickHouseError('TOO_MANY_ROWS', "Limit for rows (controlled by 'max_rows_to_read' setting) exceeded, max rows: " +
-        `${readableQuantity(this.limits.rowsToRead)}, current rows: ${readableQuantity(rows)}`);
-    }
+    const { limits } = this;
+    const check = (maximum: number, setting: string): void => {
+      if (maximum === 0 || rows <= maximum) return;
+      throw new ClickHouseError('TOO_MANY_ROWS', `Limit for rows (controlled by '${setting}' setting) exceeded, max rows: ` +
+        `${readableQuantity(maximum)}, current rows: ${readableQuantity(rows)}`);
+    };
+    if (!limits.stopAtReadLimit) check(limits.rowsToRead, 'max_rows_to_read');
+    if (!limits.stopAtLeafLimit) check(limits.leafRowsToRead, 'max_rows_to_read_leaf');
   }
 
   /** Throws when the query was cancelled or has run for too long. */
@@ -284,7 +307,8 @@ export function limitedResultRows(
   return rows;
 }
 
-function readableQuantity(value: number): string {
+/** Writes a number of rows the way ClickHouse does in its messages. */
+export function readableQuantity(value: number): string {
   const units = ['', ' thousand', ' million', ' billion', ' trillion', ' quadrillion'];
   let unit = 0;
   while (value >= 1000 && unit < units.length - 1) {

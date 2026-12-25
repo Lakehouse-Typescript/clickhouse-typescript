@@ -31,21 +31,45 @@ export interface PartitionHost {
   readonly root: string;
   tablePath(table: TableName): string;
   describe(table: TableName): Promise<TableMetadata>;
-  /** Runs an operation while nothing else changes the tables. */
-  lock<T>(tables: readonly TableName[], operation: () => Promise<T>): Promise<T>;
+  /** Runs an operation while nothing else changes the tables. `changed` are the ones whose parts it exchanges, if not all. */
+  lock<T>(tables: readonly TableName[], operation: () => Promise<T>, changed?: readonly TableName[]): Promise<T>;
   activeParts(metadata: TableMetadata): Promise<readonly ActivePart[]>;
   /** The identifier of a partition in the metadata of its parts. */
   partitionId(metadata: TableMetadata, value: PartitionValue): string;
+  /** The name of a partition, which ClickHouse calls its ID. */
+  partitionName(metadata: TableMetadata, value: PartitionValue): string;
   partitionNameOf(part: string): string | undefined;
   blockNumbers(table: TableName, count: number): Promise<readonly number[]>;
   /** Takes parts out of a table and puts others in, all at once. */
-  exchangeParts(table: TableName, removed: ReadonlySet<string>, added: readonly { readonly name: string; readonly deleteMask?: string }[]): Promise<void>;
+  exchangeParts(
+    table: TableName, removed: ReadonlySet<string>, added: readonly { readonly name: string; readonly deleteMask?: string }[], options?: Detachment & Clearance,
+  ): Promise<void>;
   /** Writes a part again whose columns had other types. Without rows there is no part. */
   convertPart(part: StoredPart, target: TableMetadata, block: number, convert: ConvertValue): Promise<string | undefined>;
   /** Writes the rows of a part of one table as a part of another table. Without rows there is no part. */
   copyPart(source: TableMetadata, part: PartMetadata, target: TableMetadata, block: number): Promise<string | undefined>;
   removeParts(table: TableName, parts: readonly string[]): Promise<void>;
+  bytesOnDisk(table: TableName, parts: ReadonlySet<string>): Promise<number>;
   writeJson(path: string, value: unknown): Promise<void>;
+}
+
+/** What an exchange of parts means for the directories `detached` of the replicas. */
+export interface Detachment {
+  /** The removed parts go there. */
+  readonly detached?: true;
+  /** The parts that came from there. */
+  readonly attached?: readonly AttachedPart[];
+}
+
+/** An exchange that removes whole partitions. The same rows can be inserted there again. */
+interface Clearance {
+  readonly cleared?: 'all' | { readonly partitionName: string };
+}
+
+/** The name can also be the one of a part that somebody has copied there from another table. */
+export interface AttachedPart {
+  readonly name: string;
+  readonly uuid: string;
 }
 
 /** Converts a stored value to the new type of its column. */
@@ -58,8 +82,10 @@ interface DetachedPartInfo {
 }
 
 const DETACHED = 'detached';
-const DETACHED_INFO = 'detached.json';
+/** What a detached copy has in addition to the files of the part. */
+export const DETACHED_INFO = 'detached.json';
 const ATTACHING = '.attaching_';
+const DETACHING = '.detaching_';
 const BACKUPS = '.shadow';
 
 function isMissing(error: unknown): boolean {
@@ -144,14 +170,21 @@ export class TablePartitions {
     } else if (selection.value !== undefined && selection.byId !== true) this.host.partitionId(await this.host.describe(table), selection.value);
   }
 
+  /** The size of the parts on the disk. */
+  async bytes(table: TableName, selection: PartSelection): Promise<number> {
+    const names = new Set((await this.select(await this.host.describe(table), selection)).map((part) => part.metadata.name));
+    return names.size === 0 ? 0 : this.host.bytesOnDisk(table, names);
+  }
+
   async isEmpty(table: TableName, selection: PartSelection): Promise<boolean> {
     return (await this.select(await this.host.describe(table), selection)).length === 0;
   }
 
   async drop(table: TableName, selection: PartSelection): Promise<void> {
     await this.host.lock([table], async () => {
-      const parts = await this.select(await this.host.describe(table), selection);
-      if (parts.length > 0) await this.host.exchangeParts(table, new Set(parts.map(({ metadata }) => metadata.name)), []);
+      const metadata = await this.host.describe(table);
+      const parts = await this.select(metadata, selection);
+      await this.host.exchangeParts(table, new Set(parts.map((part) => part.metadata.name)), [], this.clearanceOf(metadata, selection));
     });
   }
 
@@ -160,26 +193,53 @@ export class TablePartitions {
       const metadata = await this.host.describe(table);
       const parts = await this.select(metadata, selection);
       const directory = join(this.host.tablePath(table), DETACHED);
-      const copied: string[] = [];
+      const existing = await directories(directory);
+      const known = parts.find((part) => existing.includes(part.metadata.name));
+      if (known !== undefined) throw new ClickHouseError('DIRECTORY_ALREADY_EXISTS', `Detached part ${known.metadata.name} already exists`);
       try {
-        // The parts leave the table after their copies are complete, so a crash cannot lose them.
-        for (const { metadata: { name }, deleteMask } of parts) {
-          const path = join(directory, name);
-          if ((await directories(directory)).includes(name)) {
-            throw new ClickHouseError('DIRECTORY_ALREADY_EXISTS', `Detached part ${name} already exists`);
-          }
-          await mkdir(directory, { recursive: true });
-          await linkPart(join(this.host.tablePath(table), name), path);
-          copied.push(path);
-          const info: DetachedPartInfo = { columns: fileTypes(metadata.columns), ...(deleteMask === undefined ? {} : { deleteMask }) };
-          await this.host.writeJson(join(path, DETACHED_INFO), info);
-        }
-        if (parts.length > 0) await this.host.exchangeParts(table, new Set(parts.map((part) => part.metadata.name)), []);
-      } catch (error) {
-        for (const path of copied) await rm(path, { recursive: true, force: true });
-        throw error;
+        // The parts leave the table after their copies are complete, and nobody can attach these before. So a crash neither loses nor doubles rows.
+        for (const part of parts) await this.copyToDetached(table, metadata, part);
+        await this.host.exchangeParts(table, new Set(parts.map((part) => part.metadata.name)), [],
+          { ...(parts.length === 0 ? {} : { detached: true }), ...this.clearanceOf(metadata, selection) });
+      } finally {
+        await this.recover(table);
       }
     });
+  }
+
+  /** Makes a hidden copy. Its part has to leave the table before the copy gets its name. */
+  private async copyToDetached(table: TableName, metadata: TableMetadata, { metadata: { name }, deleteMask }: ActivePart): Promise<void> {
+    const directory = join(this.host.tablePath(table), DETACHED);
+    const copy = join(directory, DETACHING + name);
+    await mkdir(directory, { recursive: true });
+    await rm(copy, { recursive: true, force: true });
+    await linkPart(join(this.host.tablePath(table), name), copy);
+    const info: DetachedPartInfo = { columns: fileTypes(metadata.columns), ...(deleteMask === undefined ? {} : { deleteMask }) };
+    await this.host.writeJson(join(copy, DETACHED_INFO), info);
+  }
+
+  /** Copies active parts that are about to leave the table to `detached`. The caller has locked the table. */
+  async keepCopies(table: TableName, names: readonly string[]): Promise<void> {
+    const metadata = await this.host.describe(table);
+    const directory = join(this.host.tablePath(table), DETACHED);
+    const existing = new Set(await directories(directory));
+    for (const part of await this.host.activeParts(metadata)) {
+      const { name } = part.metadata;
+      if (!names.includes(name) || existing.has(name)) continue;
+      await this.copyToDetached(table, metadata, part);
+      // ATTACH waits until this replica has read the log, so the part has left the table before.
+      await rename(join(directory, DETACHING + name), join(directory, name));
+    }
+  }
+
+  /** Deletes detached parts that another replica has attached for all of them. */
+  async forgetDetached(table: TableName, parts: readonly AttachedPart[]): Promise<void> {
+    const directory = join(this.host.tablePath(table), DETACHED);
+    const existing = await directories(directory);
+    for (const { name, uuid } of parts) {
+      if (!existing.includes(name) || this.host.partitionNameOf(name) === undefined) continue;
+      if ((await this.readJson<PartMetadata>(join(directory, name, 'part.json'))).uuid === uuid) await rm(join(directory, name), { recursive: true, force: true });
+    }
   }
 
   async attach(table: TableName, selection: PartSelection, convert: ConvertValue): Promise<readonly PartChange[]> {
@@ -215,7 +275,9 @@ export class TablePartitions {
           await this.host.writeJson(join(path, 'part.json'), attached);
           await updateChecksum(path, 'part.json', await readFile(join(path, 'part.json')));
         }
-        if (added.length > 0) await this.host.exchangeParts(table, new Set(), added);
+        if (added.length > 0) await this.host.exchangeParts(table, new Set(), added, {
+          attached: parts.flatMap(({ name, part: { uuid } }) => uuid === undefined ? [] : [{ name, uuid }]),
+        });
       } catch (error) {
         await this.host.removeParts(table, added.map(({ name }) => name));
         await this.recover(table);
@@ -229,13 +291,20 @@ export class TablePartitions {
     });
   }
 
-  /** Puts detached parts back whose ATTACH did not finish. */
+  /** Decides about the parts that a DETACH or an ATTACH has moved: they are either in the table or detached. */
   async recover(table: TableName): Promise<void> {
     const directory = join(this.host.tablePath(table), DETACHED);
-    const waiting = (await directories(directory)).filter((name) => name.startsWith(ATTACHING));
-    if (waiting.length === 0) return;
-    const active = new Set((await this.host.activeParts(await this.host.describe(table))).map((part) => part.metadata.uuid));
-    for (const name of waiting) {
+    const moved = (await directories(directory)).filter((name) => name.startsWith(ATTACHING) || name.startsWith(DETACHING));
+    if (moved.length === 0) return;
+    const parts = await this.host.activeParts(await this.host.describe(table));
+    const names = new Set(parts.map((part) => part.metadata.name));
+    for (const copy of moved.filter((name) => name.startsWith(DETACHING))) {
+      const name = copy.slice(DETACHING.length);
+      if (names.has(name)) await rm(join(directory, copy), { recursive: true });
+      else await rename(join(directory, copy), join(directory, name));
+    }
+    const active = new Set(parts.map((part) => part.metadata.uuid));
+    for (const name of moved.filter((moving) => moving.startsWith(ATTACHING))) {
       const { uuid } = await this.readJson<PartMetadata>(join(directory, name, 'part.json'));
       if (active.has(uuid)) await rm(join(directory, name), { recursive: true });
       else await rename(join(directory, name), join(directory, name.slice(ATTACHING.length)));
@@ -248,7 +317,7 @@ export class TablePartitions {
       for (const name of await this.selectDetached(table, await this.host.describe(table), selection)) {
         await rm(join(directory, name), { recursive: true });
       }
-    });
+    }, []);
   }
 
   /** Copies the parts of a partition from another table, in place of the parts that the partition has. */
@@ -259,7 +328,7 @@ export class TablePartitions {
       const parts = await this.select(sourceMetadata, selection);
       const replaced = replace ? await this.select(metadata, selection) : [];
       return this.copy(sourceMetadata, parts, metadata, new Set(replaced.map((part) => part.metadata.name)));
-    });
+    }, [table]);
   }
 
   async moveTo(table: TableName, target: TableName, selection: PartSelection): Promise<readonly PartChange[]> {
@@ -295,7 +364,7 @@ export class TablePartitions {
       }
       if (parts.length > 0) await this.host.writeJson(join(path, 'metadata.json'), metadata);
       return changes;
-    });
+    }, []);
   }
 
   async unfreeze(table: TableName, selection: PartSelection, name: string): Promise<readonly PartChange[]> {
@@ -313,7 +382,7 @@ export class TablePartitions {
       }
       if (changes.length === parts.length) await rm(path, { recursive: true, force: true });
       return changes;
-    });
+    }, []);
   }
 
   /** Replaces all rows of `target` by the ones of `source`. The caller has locked both tables. */
@@ -338,6 +407,12 @@ export class TablePartitions {
       throw error;
     }
     return changes;
+  }
+
+  private clearanceOf(metadata: TableMetadata, selection: PartSelection): Clearance {
+    if ('part' in selection) return {};
+    if (selection.value === undefined) return { cleared: 'all' };
+    return { cleared: { partitionName: selection.byId === true ? String(selection.value) : this.host.partitionName(metadata, selection.value) } };
   }
 
   private matches(metadata: TableMetadata, part: PartMetadata, selection: PartSelection): boolean {

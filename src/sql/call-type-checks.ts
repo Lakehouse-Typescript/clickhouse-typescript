@@ -12,7 +12,10 @@ type Check = (types: Types, shown: string) => void;
 const checks = new Map<string, Check>();
 
 function check(names: string, verify: Check): void {
-  for (const name of names.split(' ')) checks.set(name, verify);
+  for (const name of names.split(' ')) {
+    const before = checks.get(name);
+    checks.set(name, before === undefined ? verify : (types, shown) => { before(types, shown); verify(types, shown); });
+  }
 }
 
 const wrongType = (message: string): ClickHouseError => new ClickHouseError('ILLEGAL_TYPE_OF_ARGUMENT', message);
@@ -24,6 +27,13 @@ check('arrayslice slice arraypushback arraypushfront arraypopback arraypopfront 
   if (isNotArray(array) && !isMissing(array)) {
     throw wrongType(`First argument for function ${shown} must be an array but it has type ${array}`);
   }
+});
+
+check('arrayslice slice', (types, shown) => {
+  types.slice(1).forEach((type, index) => {
+    if (type === undefined || isMissing(type) || /^(?:U?Int(?:8|16|32|64|128|256)|Bool|Dynamic|Variant\(.*\))$/s.test(plainType(type))) return;
+    throw wrongType(`Argument ${index + 1} for function ${shown} must be integer but it has type ${type}`);
+  });
 });
 
 check('arrayremove array_remove', ([array], shown) => {
@@ -43,6 +53,16 @@ check('splitbychar', ([separator, text], shown) => {
 
 check('length', ([type], shown) => {
   if (type !== undefined && isTupleDataType(plainType(type))) throw wrongType(`Illegal type ${type} of argument of function ${shown}`);
+});
+
+check('tupleelement', ([tuple], shown) => {
+  // The NULL of a Dynamic column comes here as a NULL without a type.
+  if (tuple === undefined || isMissing(tuple)) return;
+  let item = tuple;
+  while (isArrayDataType(item)) item = arrayElementDataType(item);
+  const type = plainType(item);
+  if (isTupleDataType(type) || isJsonDataType(type) || /^(?:Dynamic|Variant\(|Nested\(|Point|Ring|LineString|MultiLineString|Polygon|MultiPolygon|Geometry)/.test(type)) return;
+  throw wrongType(`First argument for function ${shown} must be Tuple, Nullable(Tuple), QBit, JSON, Nullable(JSON) or array of these. Actual ${tuple}`);
 });
 
 check('arraydistinct', ([array], shown) => {
@@ -167,6 +187,21 @@ export const argumentCheck = (name: string): Check | undefined => checks.get(nam
 function countOfNumbers(name: string): number {
   if (/partial|topk|bottomk/.test(name)) return 1;
   return Number(name.startsWith('arraypackbitgroups')) + Number(/^arraypackbit.*tofixedstring$/.test(name));
+}
+
+/** How many arrays a function with a lambda takes when it is called with this many arguments. */
+export const lambdaArrayCount = (name: string, count: number): number => count - 1 - countOfNumbers(name) - Number(name === 'arrayfold');
+
+/** Checks that the lambda of an array function has a parameter for each array. arrayFold has one more for its result so far. */
+export function checkLambdaParameters(name: string, parameters: number, count: number, shown: string): void {
+  if (!name.startsWith('array') || name === 'arrayreduce') return;
+  const expected = lambdaArrayCount(name, count) + Number(name === 'arrayfold');
+  if (parameters === expected) return;
+  const marks = Array(parameters).fill('?').join(', ');
+  const found = `found Function(${parameters === 1 ? marks : `(${marks})`} -> ?) instead`;
+  throw wrongType(name === 'arrayfold'
+    ? `First argument of function ${shown} must be a lambda function with ${expected} arguments, ${found}`
+    : `First argument for this overload of ${shown} must be a function with ${expected} arguments, ${found}`);
 }
 
 /** Checks what a function gets after its lambda: nothing but arrays or maps, where even NULL is an error. */

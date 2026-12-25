@@ -1,4 +1,8 @@
-import { argumentCheck, checkLambdaOperands } from './call-type-checks.js';
+import {
+  checkQuantileParameters, nonConstantArgument, nonConstantParameter, nonConstantTimeZone, numericParameter, quantileLevel,
+  withoutParameters, wrongIntervalSize, wrongParameterCount,
+} from './argument-errors.js';
+import { argumentCheck, checkLambdaOperands, checkLambdaParameters, lambdaArrayCount } from './call-type-checks.js';
 import { checksTypeFirst, lambdaArgumentError, textConversionOnly, wrongCount, wrongDefaultType } from './call-errors.js';
 import { argumentCountError, functionTraits, nullComesBeforeCount, nullDecides } from './function-traits.js';
 import { requireTimeZone, unknownTimeZone } from './functions/typed-arguments.js';
@@ -8,6 +12,7 @@ import type { ParquetInputSettings, ParquetOutputSettings } from '../protocol/pa
 import { isUtf8 } from 'node:buffer';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
+import { statfs } from 'node:fs/promises';
 import { availableParallelism, hostname, networkInterfaces } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { deserialize, getHeapStatistics, serialize } from 'node:v8';
@@ -61,8 +66,9 @@ import type {
   WindowIntervalUnit,
   ReplicaActionStatement,
 } from './ast.js';
-import { CONVERSION_FAILED as ACCURATE_CAST_FAILED, scalarCast } from './scalar-casts.js';
+import { CONVERSION_FAILED as ACCURATE_CAST_FAILED, outOfBounds, scalarCast, type DateTimeOverflow } from './scalar-casts.js';
 import { DEFAULT_INSERT_VALUE } from './ast.js';
+import { lowCardinalityIfAllowed, removeLowCardinalityFromType } from '../storage/low-cardinality.js';
 import { decompressFile, fileTableFormat, fileTablePaths, readFileTable, writeFileTable } from './file-table.js';
 import { mergeTablePattern } from './merge-table.js';
 import { estimateRandomRowSize, generateRandomBlock, randomTableStream, type RandomTableOptions } from './generate-random.js';
@@ -80,8 +86,10 @@ import {
   type ExplainRelation, type ExplainSource,
 } from './explain.js';
 import { parseExplainAstHeader, renderExplainAst } from './explain-ast.js';
+import type { ExplainAstParameters } from './explain-ast-parameters.js';
 import { parseExplainSyntaxHeader, renderExplainSyntax } from './explain-syntax.js';
 import { queryResultColumnValue } from './result-columns.js';
+import { InsertDeduplication } from '../storage/insert-deduplication.js';
 import { mergeColumnExtremes, queryColumnExtremes, type ColumnExtremes } from './query-extremes.js';
 import { tokenize } from './lexer.js';
 import { exactQuantileValues, exactQuantileVariant } from '../storage/exact-quantiles.js';
@@ -104,9 +112,21 @@ import { evaluateSqlJsonPath, isSqlJsonPathFunction, sqlJsonPathType } from './j
 import { jsonOptions, serializeSqlJson, type JsonOptions } from './json-serialization.js';
 import { divideRoundHalfToEven, formatTimeValue, limitTimeArithmetic, normalizeTimeFloat, normalizeTimeSeconds, parseTimeText, rescaleTimeValue, time64PrecisionOf } from '../storage/time-value.js';
 import {
-  catalogSetting, parseCatalogSetting, settingDefinition, settingsCatalog, settingValueText, unknownSetting, type SettingValue,
+  catalogSetting, checkCatalogSetting, parseCatalogSetting, settingDefinition, settingsCatalog, settingValueText, unknownSetting, type SettingValue,
+  settingSpellings,
 } from './settings-catalog.js';
-import { FUNCTION_CATALOG_SCHEMA, functionCatalogRows, isBuiltinFunctionName } from './function-catalog.js';
+import {
+  checkColumnsToRead, checkQueryLength, checkSimultaneousQueries, checkSpillRatios, checkSubqueryDepth, checkSyntaxLimits, hasSyntaxLimits, hashTableBytes,
+  limitPart,
+} from './size-limits.js';
+import { checkIndexUsage, checkProjectionUsage, demandsIndex } from './index-usage.js';
+import { expressionSetting, expressionSettings } from './expression-settings.js';
+import { rewriteForSettings, type RewriteTools } from './setting-rewrites.js';
+import { styledJson, styledText } from './styled-text.js';
+import { applyResultSettings, checkResponseSetting, chosenFormat, hasResultSettings } from './result-settings.js';
+import { defaultsOfVersion, settingsHistory } from './settings-history.js';
+import { expandUntuple, usesUntuple } from './untuple.js';
+import { FUNCTION_CATALOG_SCHEMA, functionCatalogRows, isBuiltinFunctionName, writtenFunctionName } from './function-catalog.js';
 import { evaluateTextSearch, isPhraseSearch, isTextSearchFunction, supportsPhraseTokenizer, textSearchFunctionType, textSearchNeedles,
   type IndexedTextSearch } from './text-search.js';
 import { isWordByte, parseTextTokenizer, textBytes } from '../storage/text-tokenizer.js';
@@ -121,7 +141,7 @@ import { noSupertypeError } from './supertype.js';
 import { comparisonKind, planComparison, plainType, type ComparisonPlan, type ComparisonSide } from './comparison-types.js';
 import { compositeCast, compositeRefusal, isCompositeCast } from './composite-casts.js';
 import { distinctValues, identityKey } from '../storage/value-identity.js';
-import { valueSetLayout } from '../storage/aggregates/value-set.js';
+import { valueSetLayout, type ValueSetLayout } from '../storage/aggregates/value-set.js';
 import { decimalToDecimal, floatToDecimal, type FloatTypeName, integerToDecimal } from './decimal-casts.js';
 import { castText, fixedTextFor, readsCastText, textCaster, tryTextCaster } from './text-casts.js';
 import { constantForSet, constantSetRows, hasConstantSetKey, NEVER_EQUAL, setKey, type CastValue } from './constant-set.js';
@@ -189,7 +209,9 @@ import {
 } from '../storage/decimal.js';
 import {
   MergeTreeStore,
+  isPreparedFor,
   type ColumnBlock,
+  blankValueForType,
   defaultValueForType as defaultValueForStorageType,
   type DefaultColumnResolver,
   type EarlyReadFilter,
@@ -210,7 +232,7 @@ import {
   type ViewDescription,
 } from '../storage/merge-tree.js';
 import {
-  aggregateFunctionDataType,
+  aggregateFunctionDataType, aggregateFunctionDisplayName,
   aggregateFunctionInfo,
   canonicalAggregateFunctionName,
   normalizeAggregateFunctionAlias,
@@ -328,7 +350,8 @@ import {
   mergeAggregateFunctionStateValuesAs,
   mergeAggregateFunctionStateValues,
 } from '../storage/aggregate-state.js';
-import { ClickHouseError } from '../error-definitions.js';
+import { ClickHouseError, TableChangedError } from '../error-definitions.js';
+import { isStored, storageNameOf } from '../storage/table-alteration.js';
 import { decodeByteString } from '../storage/byte-string.js';
 import { extractKeyValuePairs } from './key-value-pairs.js';
 import {
@@ -350,7 +373,7 @@ import { convertPlainUuid } from './uuid-cast.js';
 import {
   fixedStringLength, isFixedStringDataType, normalizeFixedStringValue, trimFixedStringPadding,
 } from '../storage/fixed-string.js';
-import { assertCompatibleEnums, enumCodeForValue, enumDataType, enumDefaultValue, enumLabelForValue, isEnumDataType, enumTypeInfo } from '../storage/enums.js';
+import { assertCompatibleEnums, enumCodeForValue, enumDataType, enumDefaultValue, enumLabelForValue, isEnumDataType, enumTypeInfo, unknownEnumElement } from '../storage/enums.js';
 import { aggregateIntegerLayout, aggregateIntegerValue, wrapAggregateInteger } from '../storage/aggregate-sum.js';
 import { unlessDropped } from '../storage/concurrent-drop.js';
 import { formatFloatText, parseFloatText } from '../storage/float-text.js';
@@ -367,8 +390,11 @@ import { SYSTEM_REPLICAS_SCHEMA, SYSTEM_REPLICATION_QUEUE_SCHEMA } from './repli
 import { SYSTEM_DISTRIBUTED_DDL_QUEUE_SCHEMA } from './distributed-ddl-catalog.js';
 import { SYSTEM_MUTATIONS_SCHEMA } from './mutation-catalog.js';
 import { describeError, SERVER_VERSION } from '../error-classification.js';
+import { checkCollation, collationComparator, compareCollated } from './collation.js';
+import { fillRows, readFillColumns, type FillColumn, type FillSource } from './order-fill.js';
+import { ExpressionCheck, checkEnumLiterals, type CheckTools } from './expression-check.js';
 import { accessTexts } from './access-text.js';
-import type { AlterTableStatement } from './alter-commands.js';
+import type { AlterCommand, AlterTableStatement, DefinitionCommand } from './alter-commands.js';
 import { alterTable, mutatedTable, type AlterHost } from './alter-execution.js';
 import { checkSameStructure, partitionResultTable } from './alter-partitions.js';
 import { BufferTables } from './buffer-tables.js';
@@ -402,9 +428,9 @@ import {
   buildTable, inheritStorage, partsOfTable, resultTableColumns, storedTypes, withDefaultEngine,
   type TableBuilderTools, type TableParts, type TableRequest, type TableSource,
 } from './table-builder.js';
-import { compileColumns, compileIndex, definedValues } from './table-definition.js';
+import { checkResultColumns, compileColumns, compileIndex, definedValues } from './table-definition.js';
 import { compileEngineArguments } from './table-engines.js';
-import { isMergeTreeEngine } from './table-settings.js';
+import { isMergeTreeEngine, tableSettingValue } from './table-settings.js';
 import {
   completeSystemRows, INFORMATION_SCHEMA_DATABASES, informationSchemaView, informationSchemaViews, type SystemColumn, systemCatalogTable,
   systemTableColumns,
@@ -416,7 +442,9 @@ import { SETTING_TIERS, SYSTEM_MERGE_TREE_SETTINGS_SCHEMA, SYSTEM_SERVER_SETTING
 import { insertNativeRemote, nativeInsertSchemaRemote, queryNativeRemote } from '../protocol/native-client.js';
 import type { RemoteReplica, RemoteShard } from '../distributed/clusters.js';
 import { SYSTEM_FORMATS_SCHEMA, systemFormatRows } from '../protocol/formats/catalog.js';
-import { DistributedDdlQueue } from '../distributed/ddl-queue.js';
+import { inferTextType } from '../protocol/formats/input/infer.js';
+import { FormatSettings } from '../protocol/formats/settings.js';
+import { DistributedDdlQueue, type SharedTable } from '../distributed/ddl-queue.js';
 import type { NativeRemoteResult } from '../protocol/native-client.js';
 import { memoizeByText } from '../storage/memoize.js';
 import { storedValueTest } from '../storage/stored-values.js';
@@ -530,6 +558,18 @@ function applyInsertDeduplicationToken(
     if (change.name.toLowerCase() === 'insert_deduplication_token') token = change.value;
   }
   return token;
+}
+
+/** Tells another server how to recognise an insert. */
+function remoteDeduplicationSettings(deduplication: InsertDeduplication | undefined): readonly QuerySettingInput[] {
+  if (deduplication === undefined) return [{ name: 'deduplicate_insert', value: 'disable' }];
+  const token = deduplication.remoteToken;
+  return token === undefined ? [] : [{ name: 'insert_deduplication_token', value: token }];
+}
+
+/** Whether ClickHouse expects the same rows in the same order from a query each time. */
+function isRepeatableSelect({ unionHead, union, orderBy }: SelectStatement): boolean {
+  return unionHead === undefined && union === undefined && orderBy.length === 1 && orderBy[0]!.all === true;
 }
 
 type QuerySettingValue = SettingValue;
@@ -651,6 +691,9 @@ function referencedQueryParameters(sql: string, parameters: ReadonlyMap<string, 
   return [...parameters].filter(([name]) => names.has(name));
 }
 
+/** The changes of a table that its replicas do not share. */
+const LOCAL_ALTERATIONS: ReadonlySet<string> = new Set<DefinitionCommand['kind']>(['MODIFY_SETTING', 'RESET_SETTING', 'COMMENT_TABLE', 'COMMENT_COLUMN']);
+
 function distributedDdlQuery(
   query: string, command: string, cluster: string, parameters: ReadonlyMap<string, string>,
 ): string {
@@ -661,19 +704,23 @@ function distributedDdlQuery(
   let innerUuid = '';
   if (command.startsWith('CREATE ')) {
     let index = tokens.findIndex((token, index) => index > 0 && token.kind === 'word' &&
-      ['TABLE', 'DATABASE', 'VIEW'].includes(token.text.toUpperCase())) + 1;
+      ['TABLE', 'DATABASE', 'VIEW', 'DICTIONARY'].includes(token.text.toUpperCase())) + 1;
     if (tokens[index]?.text.toUpperCase() === 'IF') index += 3;
     index++;
     if (tokens[index]?.text === '.') index += 2;
     position = tokens[index]?.position ?? query.length;
-    uuid = ' UUID ' + quoteSqlString(randomUUID());
+    if (command !== 'CREATE DICTIONARY') uuid = ' UUID ' + quoteSqlString(randomUUID());
     if (command === 'CREATE MATERIALIZED VIEW' && tokens[index]?.text.toUpperCase() !== 'TO') {
       innerUuid = ' TO INNER UUID ' + quoteSqlString(randomUUID());
     }
   } else if (command.startsWith('SYSTEM ') || command === 'KILL MUTATION') {
     position = command.length;
-  } else if (command === 'ALTER TABLE') position = tokens[5]?.position ?? query.length;
-  else if (command !== 'RENAME TABLE') {
+  } else if (/^(?:ALTER|OPTIMIZE|DETACH|ATTACH|DELETE|UPDATE)\b(?!.* DATABASE$)/.test(command)) {
+    // After the words of the command, IF [NOT] EXISTS and the name with its database.
+    let index = command.split(' ').length;
+    if (tokens[index]?.text === 'IF') index += tokens[index + 1]?.text === 'NOT' ? 3 : 2;
+    position = tokens[index + 3]?.position ?? query.length;
+  } else if (!/^(?:RENAME|EXCHANGE|UNDROP)\b/.test(command)) {
     const last = tokens.at(-2);
     if (last?.kind === 'word' && last.text.toUpperCase() === 'SYNC') position = last.position;
   }
@@ -876,7 +923,7 @@ interface RangeBlock {
   readonly elementsByBlock: Map<bigint, bigint>;
 }
 
-interface ExpressionSettings {
+export interface ExpressionSettings {
   readonly settings: QuerySettings;
   readonly queryTime: bigint;
   readonly blockTimes: Map<bigint, bigint>;
@@ -934,7 +981,6 @@ interface DictionarySnapshot {
 
 type MembershipScalar = string | number | bigint | boolean | null;
 
-const expressionSettings = new AsyncLocalStorage<ExpressionSettings>();
 const randomStructureValues = new WeakMap<RandomFunctionState, WeakMap<readonly Expression[], string>>();
 const queryDatabase = new AsyncLocalStorage<string>();
 type TextIndexDefinition = TableMetadata['skipIndexes'][number];
@@ -975,6 +1021,16 @@ function parseUnsignedQuerySetting(value: unknown, name: string): bigint {
   return parsed;
 }
 
+function explainAstParameters(values: ReadonlyMap<string, string>): ExplainAstParameters {
+  return {
+    values,
+    parse: (name, type, value) => {
+      const parsedType = parseDataType(type);
+      return { type: parsedType, value: parseQueryParameterValue(name, parsedType, value) };
+    },
+  };
+}
+
 function settingsFromSession(sessionSettings: ReadonlyMap<string, string>): QuerySettings {
   const changes = [...sessionSettings].map(([name, value]) => ({ name, value, important: true }));
   return applyNativeQuerySettings(new Map(), changes);
@@ -984,6 +1040,8 @@ export function applyNativeQuerySettings(inherited: QuerySettings, changes: read
   const settings = new Map(inherited);
   for (const change of changes) {
     const name = change.name.toLowerCase();
+    checkCatalogSetting(name, change.value);
+    checkResponseSetting(name, change.value, false);
     if (name === 'session_timezone') {
       settings.set(name, parseSessionTimeZone(change.value));
     } else if (name === JSON_OBJECT_NAME_SETTING) {
@@ -1004,7 +1062,7 @@ export function applyNativeQuerySettings(inherited: QuerySettings, changes: read
     } else if (name === DATE_TIME_OVERFLOW_SETTING) {
       settings.set(name, parseDateTimeOverflowBehavior(change.value));
     } else if (booleanSettingNames.has(name)) {
-      setBooleanQuerySetting(settings, name, parseBooleanQuerySetting(change.value, change.name));
+      settings.set(name, parseBooleanQuerySetting(change.value, change.name));
     } else if (isDateTimeModeSetting(name)) {
       settings.set(name, parseDateTimeInputMode(change.value, name));
     } else if (name === JOIN_DEFAULT_STRICTNESS) {
@@ -1020,9 +1078,24 @@ export function applyNativeQuerySettings(inherited: QuerySettings, changes: read
     } else if (settingDefinition(name) !== undefined || catalogSetting('server', name) === undefined || change.important === true) {
       settings.set(name, parseCatalogSetting(name, change.value));
     }
+    setOtherSpellings(settings, name);
+    if (name === 'compatibility') applyFormerDefaults(settings, inherited);
   }
   return settings;
 }
+
+/** Gives settings that nobody has set the defaults of the version in the setting `compatibility`. */
+function applyFormerDefaults(settings: Map<string, QuerySettingValue>, inherited: QuerySettings): void {
+  const values = (version: unknown): QuerySettings => formerSettings(typeof version === 'string' ? version : '');
+  for (const [name, value] of values(inherited.get('compatibility'))) if (settings.get(name) === value) settings.delete(name);
+  for (const [name, value] of values(settings.get('compatibility'))) if (!settings.has(name)) settings.set(name, value);
+}
+
+const formerSettings = memoizeByText((version: string): QuerySettings => applyNativeQuerySettings(new Map(),
+  [...defaultsOfVersion(version)].filter(([name, value]) => {
+    const setting = settingDefinition(name);
+    return setting !== undefined && parseCatalogSetting(name, value) !== setting.defaultValue;
+  }).map(([name, value]) => ({ name, value }))));
 
 function applySelectQuerySettings(
   inherited: QuerySettings,
@@ -1033,6 +1106,8 @@ function applySelectQuerySettings(
   for (const change of changes) {
     const name = change.name.toLowerCase();
     const value = change.value === undefined ? true : evaluateQuerySettingValue(change.value, change.name, parameters);
+    checkCatalogSetting(name, value);
+    checkResponseSetting(name, value, true);
     if (name === 'session_timezone') {
       settings.set(name, parseSessionTimeZone(value));
     } else if (name === JSON_OBJECT_NAME_SETTING) {
@@ -1046,7 +1121,7 @@ function applySelectQuerySettings(
       if (typeof value !== 'string') throw new Error('Setting insert_deduplication_token must be a string');
       settings.set(name, value);
     } else {
-      if (booleanSettingNames.has(name)) setBooleanQuerySetting(settings, name, parseBooleanQuerySetting(value, change.name));
+      if (booleanSettingNames.has(name)) settings.set(name, parseBooleanQuerySetting(value, change.name));
       else if (name === TOTALS_THRESHOLD_SETTING) settings.set(name, parseFloatQuerySetting(value, name));
       else if (name === TOTALS_MODE_SETTING || name === GROUP_OVERFLOW_SETTING) settings.set(name, parseGroupingSetting(value, name));
       else if (name === DATE_TIME_OVERFLOW_SETTING) settings.set(name, parseDateTimeOverflowBehavior(value));
@@ -1059,6 +1134,8 @@ function applySelectQuerySettings(
       else if (numericSettingNames.has(name)) settings.set(name, parseUnsignedQuerySetting(value, name));
       else settings.set(name, parseCatalogSetting(name, value as SettingValue | null));
     }
+    setOtherSpellings(settings, name);
+    if (name === 'compatibility') applyFormerDefaults(settings, inherited);
   }
   return settings;
 }
@@ -1100,8 +1177,10 @@ function applyQueryOutputSettings(result: QueryResult, settings: QuerySettings):
   };
   const hasArrow = Object.keys(arrow).length > 0;
   if (result.kind === 'command') return result;
+  const { groupedRows } = currentQuery();
   return {
     ...result,
+    ...(groupedRows === undefined ? {} : { rowsBeforeAggregation: groupedRows }),
     outputSettings: {
       ...result.outputSettings,
       settings,
@@ -1121,7 +1200,7 @@ function applyQueryOutputSettings(result: QueryResult, settings: QuerySettings):
 
 function parseSessionTimeZone(value: unknown): string {
   if (typeof value === 'string' && (value === '' || isClickHouseTimeZone(value))) return value;
-  throw new Error('Invalid time zone ' + String(value) + ' for setting session_timezone');
+  throw new ClickHouseError('BAD_ARGUMENTS', `Invalid time zone: ${String(value)}: while setting 'session_timezone' to value '${String(value)}'`);
 }
 
 type TotalsMode = 'before_having' | 'after_having_exclusive' | 'after_having_inclusive' | 'after_having_auto';
@@ -1142,12 +1221,10 @@ function parseFloatQuerySetting(value: unknown, name: string): number {
   return number;
 }
 
-function setBooleanQuerySetting(settings: Map<string, QuerySettingValue>, name: string, value: boolean): void {
-  settings.set(name, value);
-  if (name === 'enable_time_time64_type' || name === 'allow_experimental_time_time64_type') {
-    settings.set('enable_time_time64_type', value);
-    settings.set('allow_experimental_time_time64_type', value);
-  }
+/** Some settings have an old and a new name. A change of one of them changes all. */
+function setOtherSpellings(settings: Map<string, QuerySettingValue>, name: string): void {
+  const value = settings.get(name);
+  if (value !== undefined) for (const spelling of settingSpellings(name)) settings.set(spelling, value);
 }
 
 function parseDateTimeInputMode(value: unknown, name: string): DateTimeInputMode {
@@ -1216,12 +1293,20 @@ function evaluateQuerySettingValue(
     if (expression.name.toLowerCase() === 'false') return false;
     if (settingName === TOTALS_MODE_SETTING || settingName === GROUP_OVERFLOW_SETTING) return expression.name;
   }
+  let value: unknown;
   try {
-    return evaluate(expression, {}, [], new Map());
+    value = evaluate(expression, {}, [], new Map());
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     throw new Error(`Setting ${settingName} must use a constant value: ${reason}`);
   }
+  // Settings keep a map the way that system.settings shows it.
+  return Array.isArray(value) && settingDefinition(settingName.toLowerCase())?.type === 'Map' ? mapSettingText(value) : value;
+}
+
+function mapSettingText(entries: readonly unknown[]): string {
+  const text = (value: unknown): string => typeof value === 'string' ? stringLiteralName(value) : String(value);
+  return `{${entries.map((entry) => Array.isArray(entry) ? `${text(entry[0])}:${text(entry[1])}` : text(entry)).join(',')}}`;
 }
 
 function parseBooleanQuerySetting(value: unknown, settingName: string): boolean {
@@ -1274,6 +1359,8 @@ interface QueryResultFields {
   readonly format?: string;
   /** The number of rows that the query would return without its LIMIT, when it has one. */
   readonly rowsBeforeLimit?: number;
+  /** The number of rows that went into GROUP BY and aggregate functions, if the query asks for it. */
+  readonly rowsBeforeAggregation?: number;
   readonly outputSettings?: {
     /** All settings of the query, by their ClickHouse names. */
     readonly settings?: ReadonlyMap<string, unknown>;
@@ -1636,7 +1723,7 @@ const SYSTEM_CATALOG_SCHEMAS = [
   ['users', SYSTEM_USER_SCHEMA],
 ] as const;
 
-registerSystemTables([...SYSTEM_CATALOG_SCHEMAS.map(([name]) => name), 'server_settings']);
+registerSystemTables([...SYSTEM_CATALOG_SCHEMAS.map(([name]) => name), 'server_settings', 'settings_changes']);
 
 type CteBinding = ScopedCteBinding;
 
@@ -1703,6 +1790,8 @@ export class ClickHouseEngine {
   private readonly querySettingContext = new AsyncLocalStorage<QuerySettings>();
   private readonly distributedSubqueryScope = new AsyncLocalStorage<DistributedQueryScope | undefined>();
   private readonly remoteShardRead = new AsyncLocalStorage<RemoteShardRead | undefined>();
+  /** How many SELECT queries surround the one that is being started. */
+  private readonly subqueryDepth = new AsyncLocalStorage<number>();
   private readonly membershipColumns = new AsyncLocalStorage<ReadonlySet<string>>();
   private readonly outerQuery = new AsyncLocalStorage<OuterQuery>();
   private correlatedSubqueries = 0;
@@ -1759,6 +1848,7 @@ export class ClickHouseEngine {
         ...(options.configuration.distributedDdl === undefined ? {} : options.configuration.distributedDdl),
         isLocal: (host, port) => this.isLocalNativeAddress(host, port),
         execute: (query, settings, user) => this.executeDistributedDdlTask(query, settings, user),
+        sharedTable: (query) => this.sharedTable(parseStatement(query)),
       }) : undefined;
     store.setReplicatedTableHooks(this.replication);
     this.accessControl = new AccessControlStore(store.root);
@@ -1865,6 +1955,27 @@ export class ClickHouseEngine {
       this.execute(sql, { currentUser: user ?? DEFAULT_ACCESS_USERNAME, querySettings: changes }), true));
   }
 
+  /** The replicated table that a statement changes on all replicas when one of them runs it. */
+  private async sharedTable(statement: Statement): Promise<SharedTable | undefined> {
+    if (statement.kind === 'alterTable') {
+      const isLocal = ({ group, command }: AlterCommand) => group === 'definition' ? LOCAL_ALTERATIONS.has(command.kind) :
+        group === 'partition' && (command.kind === 'FREEZE' || command.kind === 'UNFREEZE' || command.kind === 'DROP_DETACHED');
+      if (statement.commands.every(isLocal)) return undefined;
+    } else if (statement.kind !== 'mutateTable' && statement.kind !== 'optimizeTable' && statement.kind !== 'truncateTable') return undefined;
+    let { database = 'default', name } = statement;
+    for (const visited = new Set<string>(); !visited.has(viewKey(database, name));) {
+      visited.add(viewKey(database, name));
+      const target = (await unlessDropped(this.aliasTargets(database, name)))?.at(-1);
+      if (target !== undefined) ({ database, name } = target);
+      const view = await unlessDropped(this.store.getMaterializedView(database, name));
+      if (view !== undefined) ({ targetDatabase: database, targetTable: name } = view);
+    }
+    const metadata = await unlessDropped(this.store.describeTable(database, name));
+    const { replication } = this;
+    if (metadata?.engine !== 'ReplicatedMergeTree' || replication === undefined) return undefined;
+    return { path: metadata.replicationPath!, catchUp: (milliseconds) => replication.syncReplica(metadata, 'DEFAULT', undefined, milliseconds) };
+  }
+
   async authorizeReplicationTransfer(
     database: string,
     table: string,
@@ -1879,12 +1990,15 @@ export class ClickHouseEngine {
     return this.store.listReplicatedPartFiles(database, table, part);
   }
 
-  async getReplicatedPartManifest(database: string, table: string, part: string) {
-    return this.store.getReplicatedPartManifest(database, table, part);
+  /** With `detached` it can also be a detached copy of the part. */
+  async getReplicatedPartManifest(database: string, table: string, part: string, detached = false) {
+    // Read before the files, which can already belong to the next definition.
+    const { definitionVersion: definition = 0 } = await this.store.describeTable(database, table);
+    return { definition, files: await this.store.getReplicatedPartManifest(database, table, part, detached) };
   }
 
-  async openReplicatedPartFile(database: string, table: string, part: string, file: string) {
-    return this.store.openReplicatedPartFile(database, table, part, file);
+  async openReplicatedPartFile(database: string, table: string, part: string, file: string, detached = false) {
+    return this.store.openReplicatedPartFile(database, table, part, file, detached);
   }
 
   private runQuerySettings<T>(settings: QuerySettings, action: () => T, resetRangeBlocks = false): T {
@@ -1939,14 +2053,22 @@ export class ClickHouseEngine {
         skipInvalidTypedPaths: settings.get('type_json_skip_invalid_typed_paths') === true,
         dateTimeInputFormat: settings.get(INPUT_DATE_TIME_MODE) as DateTimeInputMode | undefined ?? 'best_effort',
         allowLiteralAndNested: settings.get('type_json_allow_duplicated_key_with_literal_and_nested_object') !== false,
+        maxDepth: Number(settings.get('input_format_json_max_depth') ?? 1000),
       }, action))));
   }
 
-  private mutationSettings(): { afterModify: boolean; wait: bigint } {
+  private checkRewrites(kind: 'alter' | 'mutation', commands: readonly string[]): void {
+    if (commands.length === 0 || this.querySettingContext.getStore()?.get('allow_non_metadata_alters') !== false) return;
+    throw new ClickHouseError('ALTER_OF_COLUMN_IS_FORBIDDEN', `The following ${kind} commands: '${commands.join(', ')}' will modify data on disk, ` +
+      'but setting `allow_non_metadata_alters` is disabled.');
+  }
+
+  private mutationSettings(): { afterModify: boolean; wait: bigint; alterWait: bigint } {
     const settings: QuerySettings = this.querySettingContext.getStore() ?? new Map();
     const sync = settings.get('mutations_sync') ?? 0n;
     if (typeof sync !== 'bigint') throw new Error('mutations_sync must be an unsigned integer');
-    return { afterModify: settings.get('materialize_ttl_after_modify') !== false, wait: sync };
+    const alterSync = settings.get('alter_sync') ?? settings.get('replication_alter_partitions_sync');
+    return { afterModify: settings.get('materialize_ttl_after_modify') !== false, wait: sync, alterWait: typeof alterSync === 'bigint' ? alterSync : 1n };
   }
 
   /** The database that USE has chosen in a session. */
@@ -2038,6 +2160,8 @@ export class ClickHouseEngine {
     const database = this.temporarySessionDatabases.get(sessionSettings);
     if (database === undefined) return;
     this.temporarySessionDatabases.delete(sessionSettings);
+    // Opening the store removes the temporary tables that are left.
+    if (!this.store.isOpen) return;
     await this.ensureTemporaryDatabasesCleaned();
     if ((await this.store.listDatabases()).includes(database)) {
       await this.store.dropDatabase(database);
@@ -2454,6 +2578,11 @@ export class ClickHouseEngine {
         control.format = parsedStatement.outputFormat ?? (parsedStatement.kind === 'select' ? parsedStatement.format : undefined) ??
           options.defaultFormat ?? 'TabSeparated';
       }
+      if (options.inputRows === undefined && !/^\s*insert\b/i.test(sql)) checkQueryLength(sql, inherited);
+      checkSimultaneousQueries(this.runningQueries.list, control.user, control.settings);
+      if (select !== undefined && hasSyntaxLimits(control.settings)) {
+        checkSyntaxLimits(await renderExplainAst(expandedSql, false, explainAstParameters(parameters)), control.settings);
+      }
       if (Number(control.settings.get('readonly') ?? 0) > 0) await this.checkInsertTarget(parsedStatement, options.defaultDatabase ?? 'default');
       checkStatementAllowed(parsedStatement, control.settings, control.user, control.origin.httpMethod === 'GET');
     }
@@ -2497,13 +2626,7 @@ export class ClickHouseEngine {
             (result) => { columns = result.map((column) => column.name); });
           return columns;
         };
-        const lines = await renderExplainAst(statement.querySql, statement.graph, {
-          values: parameters,
-          parse: (name, type, value) => {
-            const parsedType = parseDataType(type);
-            return { type: parsedType, value: parseQueryParameterValue(name, parsedType, value) };
-          },
-        }, statement.optimize
+        const lines = await renderExplainAst(statement.querySql, statement.graph, explainAstParameters(parameters), statement.optimize
           ? { columns: analyze, analyze: async (sql) => { await analyze(sql); },
             functions: this.sqlFunctionContext.getStore() ?? new Map() } : undefined);
         return applyQueryOutputSettings({
@@ -2614,13 +2737,13 @@ export class ClickHouseEngine {
       case 'dropDatabase':
         return this.dropDatabase(statement);
       case 'createTable':
-        return this.createTable(statement, defaultDatabase);
+        return this.createTable(this.withExistenceSetting(statement), defaultDatabase);
       case 'createDictionary':
-        return this.createDictionary(statement, defaultDatabase);
+        return this.createDictionary(this.withExistenceSetting(statement), defaultDatabase);
       case 'createView':
-        return this.createView(statement, defaultDatabase);
+        return this.createView(this.withExistenceSetting(statement), defaultDatabase);
       case 'createMaterializedView':
-        return this.createMaterializedView(statement, defaultDatabase);
+        return this.createMaterializedView(this.withExistenceSetting(statement), defaultDatabase);
       case 'alterTable':
         return this.alterTable(statement, defaultDatabase);
       case 'dropTable': case 'detachTable': case 'attachTable': case 'undropTable': case 'renameTable': case 'renameDatabase':
@@ -2633,8 +2756,7 @@ export class ClickHouseEngine {
       case 'syncReplica':
         return this.syncReplica(statement, defaultDatabase);
       case 'replicaAction':
-        await this.runReplicaAction(statement, defaultDatabase);
-        return commandResult();
+        return this.runReplicaAction(statement, defaultDatabase);
       case 'viewAction':
         await runViewAction({
           views: this.refreshableViews,
@@ -2677,8 +2799,17 @@ export class ClickHouseEngine {
           options,
         );
       case 'mutateTable':
-        return this.mutateTable({ ...statement, ...await this.mutationTable(statement, defaultDatabase) }, defaultDatabase, sql,
-          parsedStatement.kind === 'mutateTable' ? parsedStatement : statement);
+        if (statement.onClusterName !== undefined) {
+          const { onClusterName, changesSql } = statement;
+          const command = statement.operation === 'delete' ? 'DELETE FROM' : 'UPDATE';
+          const target = `${quoteIdentifier(statement.database ?? defaultDatabase)}.${quoteIdentifier(statement.name)}`;
+          const query = `${command} ${target} ${changesSql}`;
+          return this.executeClusterDdl(onClusterName, command, query, () => this.executeStatement(query, options));
+        }
+        return this.runQuerySettings(applySelectQuerySettings(
+          this.querySettingContext.getStore() ?? new Map(), statement.settings ?? [], this.queryParameterContext.getStore() ?? new Map(),
+        ), async () => this.mutateTable({ ...statement, ...await this.mutationTable(statement, defaultDatabase) }, defaultDatabase, sql,
+          parsedStatement.kind === 'mutateTable' ? parsedStatement : statement));
       case 'showAccess':
         return { ...rowsResult([statement.title], (await accessTexts(this.accessControl, statement, currentUser))
           .map((text) => ({ [statement.title]: text }))), columnTypes: ['String'] };
@@ -2697,7 +2828,7 @@ export class ClickHouseEngine {
         this.setSessionSettings(statement, options.sessionSettings ?? new Map());
         return commandResult();
       case 'select':
-        return limitResult(await this.select(statement, defaultDatabase, options.defaultFormat, options.nativeOutput ?? false,
+        return limitResult(await this.select(this.filteredQuery(statement), defaultDatabase, options.defaultFormat, options.nativeOutput ?? false,
           undefined, false, undefined, options.resultStream));
     }
   }
@@ -2714,7 +2845,7 @@ export class ClickHouseEngine {
       if (!('kind' in fn)) return [{ name: fn.sourceName === 'generate_series' ? 'generate_series' : 'number', type: 'UInt64' }];
       return fn.kind === 'input' ? this.inputTableColumns(fn) :
         fn.kind === 'merge' ? (await this.mergeTableDefinition(fn, defaultDatabase)).columns :
-        fn.kind === 'format' ? (await this.loadFormatTable(fn)).columns :
+        fn.kind === 'format' ? (await this.loadFormatTable(fn, true)).columns :
         fn.kind === 'generateRandom' ? this.randomTableDefinition(fn).columns :
         fn.kind === 'view' ? this.systemTables.resultColumns((await this.evaluateParameterizedView(fn, defaultDatabase, new Map())).result) :
         fn.kind === 'primes' ? [{ name: 'prime', type: 'UInt64' }] :
@@ -3357,6 +3488,16 @@ export class ClickHouseEngine {
     }
   }
 
+  /** Counts rows that are in the query itself. Their size matters only for a limit. */
+  private recordInlineRows(
+    rows: readonly Readonly<Record<string, unknown>>[], columns: readonly string[], types: readonly (string | undefined)[],
+  ): void {
+    const { settings } = currentQuery();
+    const hasByteLimit = Number(settings.get('max_bytes_to_read') ?? 0) > 0 || Number(settings.get('max_bytes_to_read_leaf') ?? 0) > 0;
+    this.recordQueryScan(rows.length, hasByteLimit
+      ? estimateBytes(types, rows.length, (row, column) => rows[row]![columns[column]!]) : 0);
+  }
+
   private recordQueryScan(rowsRead: number, bytesRead: number): void {
     currentQuery().recordRead(rowsRead, bytesRead);
     const statistics = this.queryStatistics.getStore();
@@ -3391,6 +3532,14 @@ export class ClickHouseEngine {
     }
     if (!await this.accessControl.hasPrivilege(currentUser, 'REMOTE', '*', '*')) {
       throw new Error(`User ${currentUser} does not have REMOTE privilege`);
+    }
+    if (tableFunction.source !== undefined) {
+      const { tableFunction: inner, query } = tableFunction.source;
+      // The other server can be this one and can trust its user more, so nothing in the source may need more rights than all tables.
+      if (inner !== undefined && isInsertTableFunction(inner)) await this.authorizeTableFunction(inner, privilege, currentUser);
+      if (query !== undefined) await this.authorizeSelect(query, currentUser, 'default');
+      await this.requirePrivilege(currentUser, 'SELECT', '*', '*');
+      return;
     }
     if (!await this.accessControl.hasPrivilege(currentUser, privilege, tableFunction.database, tableFunction.table)) {
       throw new Error(`User ${currentUser} does not have ${privilege} on ${tableFunction.database}.${tableFunction.table}`);
@@ -3527,6 +3676,7 @@ export class ClickHouseEngine {
       if (change.value === undefined) throw new Error(`Setting ${change.name} requires a value`);
       const name = change.name.toLowerCase();
       const value = evaluateQuerySettingValue(change.value, change.name, parameters);
+      checkCatalogSetting(name, value);
       if (name === 'session_timezone') {
         updates.push([name, parseSessionTimeZone(value)]);
         continue;
@@ -3622,6 +3772,27 @@ export class ClickHouseEngine {
       token = value;
     }
     return token;
+  }
+
+  /** What an INSERT is recognised by when it is sent again. Undefined means that it is always stored. */
+  private insertDeduplication(columns: readonly string[], ownToken: string | undefined, select?: SelectStatement): InsertDeduplication | undefined {
+    const settings = this.querySettingContext.getStore() ?? new Map<string, QuerySettingValue>();
+    const token = (ownToken ?? this.insertDeduplicationTokenContext.getStore()) || undefined;
+    const mode = settings.get('deduplicate_insert') ?? 'enable';
+    // Only then the older settings count. An INSERT SELECT is never asynchronous.
+    const isEnabled = mode === 'enable' || mode === 'backward_compatible_choice' &&
+      (select === undefined && settings.get('async_insert') !== false ? settings.get('async_insert_deduplicate') === true : settings.get('insert_deduplicate') !== false);
+    const selectMode = select === undefined ? undefined : settings.get('deduplicate_insert_select') ?? 'enable_when_possible';
+    const isRepeatable = select === undefined || token !== undefined || isRepeatableSelect(select);
+    if (selectMode === 'force_enable' && !isRepeatable) {
+      throw new ClickHouseError('DEDUPLICATION_IS_NOT_POSSIBLE', 'Deduplication for INSERT SELECT with non-stable SELECT is not possible ' +
+        '(the SELECT part can return different results on each execution). You can set `deduplicate_insert_select` to \'enable_when_possible\' ' +
+        'to skip deduplication for such queries, or to \'disable\' to turn it off. Or make SELECT query stable ' +
+        '(for example, by adding ORDER BY all to the query) or provide `insert_deduplication_token`.');
+    }
+    const deduplicates = selectMode === 'disable' ? false : selectMode === 'force_enable' ? true
+      : isEnabled && (isRepeatable || selectMode === 'enable_even_for_bad_queries');
+    return deduplicates ? new InsertDeduplication(token === undefined ? { columns } : { token }) : undefined;
   }
 
   private insertValuesInterpretExpressions(settings: readonly QuerySetting[] | undefined): boolean {
@@ -3802,19 +3973,20 @@ export class ClickHouseEngine {
     const row: Record<string, ColumnValue> = {};
     let missing: string[] | undefined;
     let known = 0;
+    const allowsMaterialized = expressionSetting('insert_allow_materialized_columns') === true;
     for (let index = 0; index < inputs.length; index += 1) {
       const { name, type, isStored, computed } = inputs[index]!;
       const value = input[name];
       const hasInput = value !== undefined || Object.hasOwn(input, name);
       if (hasInput) known += 1;
-      if (hasInput && computed !== undefined) {
+      if (hasInput && computed !== undefined && !(computed === 'MATERIALIZED' && allowsMaterialized)) {
         assertKnownInsertColumns(definitions, input, rowIndex);
         throw new Error(`Cannot insert a value into ${computed} column ${name}`);
       }
       if (hasInput && value !== DEFAULT_INSERT_VALUE) {
         row[name] = isStored?.(value) === true ? value as ColumnValue : normalizeValue(type, value);
       } else {
-        row[name] = defaultValueForStorageType(type);
+        row[name] = hasInput ? blankValueForType(type) : defaultValueForStorageType(type);
         (missing ??= []).push(name);
       }
     }
@@ -3912,7 +4084,8 @@ export class ClickHouseEngine {
         if (isLocal || queue !== undefined) failure = error instanceof Error ? error : new Error(String(error));
         else {
           const reason = error instanceof Error ? error.message : String(error);
-          failure = new Error(
+          failure = new ClickHouseError(
+            error instanceof ClickHouseError ? error.errorName : 'BAD_ARGUMENTS',
             `${command} on cluster ${clusterName} failed on ${replica.host}:${replica.port}: ${reason}`,
             { cause: error },
           );
@@ -4220,6 +4393,12 @@ export class ClickHouseEngine {
       (await this.store.listMaterializedViews(database)).includes(name);
   }
 
+  /** Applies `create_if_not_exists`. */
+  private withExistenceSetting<T extends { readonly ifNotExists: boolean; readonly orReplace?: boolean }>(statement: T): T {
+    return statement.orReplace !== true && this.querySettingContext.getStore()?.get('create_if_not_exists') === true ?
+      { ...statement, ifNotExists: true } : statement;
+  }
+
   /** Whether CREATE finds something with a name. A detached table counts only for IF NOT EXISTS, otherwise it is an error. */
   private async nameIsTaken(database: string, name: string, ifNotExists: boolean): Promise<boolean> {
     if (await this.objectExists(database, name)) return true;
@@ -4267,6 +4446,7 @@ export class ClickHouseEngine {
       },
       hasSubquery: containsSubquery,
       setting: (name) => settings?.get(name),
+      checkType: (type) => checkNewType(type, (name) => settings?.get(name)),
       checkConstantDefault: (sql, type) => {
         const lookup = this.definitionLookups.expression(sql);
         if (lookup !== undefined) castToColumn(evaluate(lookup, {}, [], new Map()), inferExpressionType(lookup, new Map()), type);
@@ -4338,7 +4518,6 @@ export class ClickHouseEngine {
     }
     if (elements !== undefined) {
       const columns = compileColumns(elements.columns, tools);
-      for (const column of columns) validateExplicitVariantTypes(column.type);
       const types = storedTypes(columns);
       const { constraints, projections } = elements;
       parts = { columns, constraints, projections, indexes: elements.indexes.map((index) => compileIndex(index, types, tools)) };
@@ -4356,7 +4535,10 @@ export class ClickHouseEngine {
         name: columnName, type, ...definedValues({ defaultKind, defaultExpression, ephemeral }),
       })) };
     }
-    if (result !== undefined) parts = { ...parts, columns: resultTableColumns(result, parts.columns) };
+    if (result !== undefined) {
+      parts = { ...parts, columns: resultTableColumns(result, parts.columns) };
+      checkResultColumns(parts.columns, tools);
+    }
     if (parts.columns.length === 0 && fields.bufferTable !== undefined) {
       const { database: from, table } = fields.bufferTable;
       if (!await this.databaseExists(from)) throw unknownDatabase(from);
@@ -4435,7 +4617,8 @@ export class ClickHouseEngine {
     const converters = targets.map((name, index) => insertConverter(result.columnTypes?.[index], types.get(name)!));
     const rows = result.rows.map((_row, rowIndex) => Object.fromEntries(targets.map((name, index) =>
       [name, converters[index]!(queryResultColumnValue(result, rowIndex, index))])));
-    await this.insertRowsWithMaterializedViews(definition.database, table, rows, this.insertedToken(select));
+    const token = this.insertedToken(select);
+    await this.insertRowsWithMaterializedViews(definition.database, table, rows, token === undefined ? undefined : new InsertDeduplication({ token }));
   }
 
   private async clonePartitions(source: TableSource, target: QualifiedName & { readonly database: string }): Promise<void> {
@@ -4493,6 +4676,13 @@ export class ClickHouseEngine {
   ): Promise<QueryResult> {
     const database = statement.database ?? defaultDatabase;
     if (database === 'system') throw new Error('The system database is read-only');
+    if (statement.onClusterName !== undefined) {
+      const { onClusterName, ...localStatement } = statement;
+      const command = statement.orReplace ? 'CREATE OR REPLACE DICTIONARY' : 'CREATE DICTIONARY';
+      const query = `${command}${statement.ifNotExists ? ' IF NOT EXISTS' : ''} ${quoteIdentifier(database)}.${quoteIdentifier(statement.name)} ` +
+        statement.definitionSql;
+      return this.executeClusterDdl(onClusterName, command, query, () => this.createDictionary(localStatement, defaultDatabase));
+    }
     if (!await this.databaseExists(database)) throw unknownDatabase(database);
     const exists = await this.nameIsTaken(database, statement.name, statement.ifNotExists);
     if (exists) {
@@ -4502,7 +4692,7 @@ export class ClickHouseEngine {
         throw new ClickHouseError('NOT_IMPLEMENTED', 'CREATE OR REPLACE DICTIONARY can replace only a dictionary');
       }
     }
-    for (const column of statement.columns) validateExplicitVariantTypes(column.type);
+    for (const column of statement.columns) checkNewType(column.type, this.tableTools().setting);
     validateDefaultExpressions(statement.columns, database, statement.name);
     const source = statement.definition.source;
     const sourceDatabase = statement.sourceCurrentDatabase ? defaultDatabase : source.database;
@@ -4587,8 +4777,18 @@ export class ClickHouseEngine {
   }
 
   /** SYSTEM DROP, RESTART and RESTORE REPLICA */
-  private async runReplicaAction(statement: ReplicaActionStatement, defaultDatabase: string): Promise<void> {
-    const { target } = statement;
+  private async runReplicaAction(statement: ReplicaActionStatement, defaultDatabase: string): Promise<QueryResult> {
+    const { target, clusterName, ...local } = statement;
+    if (clusterName !== undefined) {
+      const command = `SYSTEM ${statement.action} ${target.kind === 'all' ? 'REPLICAS' : 'REPLICA'}`;
+      const name = target.kind === 'table' ? ` ${quoteIdentifier(target.database ?? defaultDatabase)}.${quoteIdentifier(target.name)}` : '';
+      return this.executeClusterDdl(clusterName, command, command + name, () => this.runReplicaAction({ ...local, target }, defaultDatabase));
+    }
+    await this.runLocalReplicaAction(statement, defaultDatabase);
+    return commandResult();
+  }
+
+  private async runLocalReplicaAction({ target, ...statement }: ReplicaActionStatement, defaultDatabase: string): Promise<void> {
     const replicated: TableMetadata[] = [];
     for (const database of await this.store.listDatabases()) {
       for (const name of await this.store.listTables(database)) {
@@ -4824,6 +5024,7 @@ export class ClickHouseEngine {
       }
       const elements = statement.elements;
       const columns = elements === undefined ? resultTableColumns(result, []) : compileColumns(elements.columns, tools);
+      if (elements === undefined) checkResultColumns(columns, tools);
       const types = storedTypes(columns);
       table = buildTable({
         database, name, storage, columns, fields: await this.engineFields(storage, database, name, defaultDatabase),
@@ -4985,17 +5186,35 @@ export class ClickHouseEngine {
     const database = statement.database ?? defaultDatabase;
     if (!isTemporaryDatabaseName(database) && !await this.databaseExists(database)) throw unknownDatabase(database);
     if (statement.alterCommand === undefined) {
+      const settings = this.querySettingContext.getStore();
+      if (statement.operation === 'delete' && (settings?.get('enable_lightweight_delete') ?? settings?.get('allow_experimental_lightweight_delete')) === false) {
+        throw new ClickHouseError('SUPPORT_IS_DISABLED',
+          'Lightweight delete mutate is disabled. Set `enable_lightweight_delete` setting to enable it');
+      }
+      if (statement.operation === 'update' && (settings?.get('enable_lightweight_update') ?? settings?.get('allow_experimental_lightweight_update')) === false) {
+        throw new ClickHouseError('SUPPORT_IS_DISABLED', "Lightweight updates are not allowed. Set 'enable_lightweight_update = 1' to allow them");
+      }
+      if (statement.operation === 'delete' && settings?.get('lightweight_delete_mode') === 'lightweight_update_force') {
+        await this.checkForcedLightweight({ database, name: statement.name },
+          "Setting lightweight_delete_mode='lightweight_update_force' but cannot execute the DELETE query using a lightweight update.");
+      }
       await checkLightweightMutation(this.store, { database, name: statement.name }, statement.operation);
       return { database, name: statement.name };
     }
     return (await mutatedTable(this.alterHost(), { database, name: statement.name }, statement.operation.toUpperCase(), statement.partition)).table;
   }
 
+  private async checkForcedLightweight(table: { readonly database: string; readonly name: string }, message: string): Promise<void> {
+    await checkLightweightMutation(this.store, table, 'update').catch((error: unknown) => {
+      throw new ClickHouseError('SUPPORT_IS_DISABLED', `${message} ${error instanceof Error ? error.message.replace('Lightweight updates are not supported. ', '') : String(error)}`);
+    });
+  }
+
   private alterHost(): AlterHost {
     return {
       store: this.store,
       tools: () => ({
-        ...this.tableTools(), checkType: validateExplicitVariantTypes, parseIndex: parseIndexDefinition,
+        ...this.tableTools(), parseIndex: parseIndexDefinition,
         convert: (value, from, to) => castToColumn(value, from, to),
         defaultValue: (columns, column, row) => {
           const result = { ...row };
@@ -5011,6 +5230,7 @@ export class ClickHouseEngine {
         await this.mutateTable(statement, queryDatabase.getStore() ?? table.database, sql, statement);
       },
       mutationSettings: () => this.mutationSettings(),
+      checkRewrites: (kind, commands) => this.checkRewrites(kind, commands),
       viewsReading: ({ database, name }) => this.viewsReading(database, name),
       viewColumns: async (view) => view.columns ?? await this.systemTables.viewColumns(view),
       viewSecurity: (security) => this.viewSecurity(security),
@@ -5019,6 +5239,7 @@ export class ClickHouseEngine {
       partitions: {
         store: this.store,
         setting: (name) => this.querySettingContext.getStore()?.get(name) === true,
+        maxDropSize: () => this.querySettingContext.getStore()?.get('max_partition_size_to_drop'),
         table: async ({ database = queryDatabase.getStore() ?? 'default', name }) => {
           if (!isTemporaryDatabaseName(database) && !await this.databaseExists(database)) throw unknownDatabase(database);
           if (await this.store.getView(database, name) !== undefined) return { database, name, engine: 'View' };
@@ -5084,12 +5305,9 @@ export class ClickHouseEngine {
   private async runObjectStatement(statement: ObjectStatement, defaultDatabase: string): Promise<QueryResult> {
     if ('clusterName' in statement && statement.clusterName !== undefined) {
       const { clusterName, ...localStatement } = statement;
-      const text = clusterStatementText(statement, defaultDatabase);
-      if (text === undefined && this.clusters.get(clusterName) !== undefined) {
-        throw new ClickHouseError('NOT_IMPLEMENTED', 'This statement does not support ON CLUSTER');
-      }
+      const { command, query } = clusterStatementText(statement, defaultDatabase);
       const removesParts = statement.kind === 'truncateTable' ? this.querySettingContext.getStore()?.get('truncate_removes_parts_immediately') : undefined;
-      return this.executeClusterDdl(clusterName, text?.command ?? '', text?.query ?? '',
+      return this.executeClusterDdl(clusterName, command, query,
         () => this.runObjectStatement(localStatement as ObjectStatement, defaultDatabase),
         removesParts === undefined ? [] : [{ name: 'truncate_removes_parts_immediately', value: removesParts ? '1' : '0', important: true }]);
     }
@@ -5183,7 +5401,8 @@ export class ClickHouseEngine {
     if (!(await this.store.listTables(database)).includes(name)) throw missing();
     const metadata = await this.store.describeTable(database, name);
     if (object === 'VIEW' || object === 'DICTIONARY' && metadata.engine !== 'Dictionary') throw wrongKind();
-    return createTableText(metadata, isTemporaryDatabaseName(database));
+    const uuid = this.querySettingContext.getStore()?.get('show_table_uuid_in_table_create_query_if_not_nil') === true ? metadata.description?.uuid : undefined;
+    return createTableText(metadata, isTemporaryDatabaseName(database), uuid);
   }
 
   /** A view of an older version has no stored columns. */
@@ -5219,9 +5438,9 @@ export class ClickHouseEngine {
     const targetColumns = insertColumnNames(statement.columns, tableColumns, database, statement.name);
     const definitions = new Map(tableColumns.map((column) => [column.name, column]));
     const inputColumns = targetColumns.map((name) => definitions.get(name)!);
-    // The setting input_format replaces the format that the query names.
+    // The settings input_format and format replace the format that the query names.
     const inputFormat = statement.format === undefined ? undefined
-      : String(this.querySettingContext.getStore()?.get('input_format') ?? '') || statement.format;
+      : chosenFormat(this.querySettingContext.getStore(), 'input_format') ?? statement.format;
     let rows: readonly InsertRow[];
     if (nativeRows !== undefined) {
       rows = nativeRows.map((input, rowIndex) => {
@@ -5243,14 +5462,14 @@ export class ClickHouseEngine {
         interpretValuesExpressions);
     }
 
-    const deduplicationToken = this.insertDeduplicationTokenFromSettings(statement.settings) ??
-      this.insertDeduplicationTokenContext.getStore();
+    const deduplication = this.insertDeduplication(targetColumns, this.insertDeduplicationTokenFromSettings(statement.settings));
     if (statement.tableFunction === undefined) {
       const insertedRows = await this.insertRowsWithMaterializedViews(
         database,
         statement.name,
         rows,
-        deduplicationToken,
+        deduplication,
+        tableColumns,
       );
       if (statement.returning !== undefined) {
         const result = await this.selectInsertedRows(
@@ -5264,7 +5483,7 @@ export class ClickHouseEngine {
         return { ...result, rowsWritten: insertedRows.length };
       }
     } else {
-      await this.insertFunctionRows(statement.tableFunction, tableColumns, targetColumns, rows, deduplicationToken);
+      await this.insertFunctionRows(statement.tableFunction, tableColumns, targetColumns, rows, deduplication);
     }
     return { columns: [], rows: [], kind: 'command', rowsWritten: rows.length };
   }
@@ -5346,9 +5565,6 @@ export class ClickHouseEngine {
     }
     const inputs = inputTableFunctions(statement.select);
     if (inputs.length > 1) throw new Error('The input function can be used only once in a query');
-    if (inputs.length === 0 && statement.select.format !== undefined) {
-      throw new Error('INSERT SELECT source queries do not use an output FORMAT');
-    }
     const database = statement.database ?? defaultDatabase;
     const tableColumns = statement.tableFunction === undefined
       ? (await this.effectiveTableMetadata(database, statement.name)).columns
@@ -5356,9 +5572,8 @@ export class ClickHouseEngine {
     const targetColumns = insertColumnNames(statement.columns, tableColumns, database, statement.name);
     const definitions = new Map(tableColumns.map((column) => [column.name, column]));
 
-    const deduplicationToken = this.insertDeduplicationTokenFromSettings(statement.settings) ??
-      this.insertDeduplicationTokenFromSettings(statement.select.settings) ??
-      this.insertDeduplicationTokenContext.getStore();
+    const token = this.insertDeduplicationTokenFromSettings(statement.settings) ?? this.insertDeduplicationTokenFromSettings(statement.select.settings);
+    const deduplication = this.insertDeduplication(targetColumns, token, statement.select);
     const nullAsDefault = this.querySettingContext.getStore()?.get('insert_null_as_default') !== false;
     const control = currentQuery();
     const convertRows = async (source: QueryResult): Promise<Record<string, unknown>[]> => {
@@ -5384,16 +5599,18 @@ export class ClickHouseEngine {
 
     let source: QueryResult;
     let rowsWritten = 0;
+    let blocks = 0;
     if (inputs.length === 0) {
       const hint = targetColumns.map((name) => definitions.get(name)!);
       // A large source is written block by block, like in ClickHouse. A token stands for one block only.
       const stream: ResultStream | undefined = statement.tableFunction !== undefined || statement.returning !== undefined ||
-        deduplicationToken !== undefined ? undefined : {
+        deduplication?.hasToken === true ? undefined : {
           rows: INSERT_BLOCK_ROWS, bytes: INSERT_BLOCK_BYTES, allowsEndless: false, accepts: () => true,
           write: async (part) => {
             const rows = await convertRows(part);
-            await this.insertRowsWithMaterializedViews(database, statement.name, rows, undefined);
+            await this.insertRowsWithMaterializedViews(database, statement.name, rows, deduplication?.ofBlock(blocks), tableColumns);
             rowsWritten += rows.length;
+            blocks += 1;
           },
         };
       source = await this.randomStructureHint.run(hint, () =>
@@ -5423,7 +5640,8 @@ export class ClickHouseEngine {
         database,
         statement.name,
         rows,
-        deduplicationToken,
+        deduplication?.ofBlock(blocks),
+        tableColumns,
       );
       if (statement.returning !== undefined) {
         const result = await this.selectInsertedRows(
@@ -5437,7 +5655,7 @@ export class ClickHouseEngine {
         return { ...result, rowsWritten: insertedRows.length };
       }
     } else {
-      await this.insertFunctionRows(statement.tableFunction, tableColumns, targetColumns, rows, deduplicationToken);
+      await this.insertFunctionRows(statement.tableFunction, tableColumns, targetColumns, rows, deduplication);
     }
     return { columns: [], rows: [], kind: 'command', rowsWritten: rowsWritten + rows.length };
   }
@@ -5808,7 +6026,7 @@ export class ClickHouseEngine {
     for (const { name, type } of columns) {
       const value = input[name];
       if (value === undefined || value === DEFAULT_INSERT_VALUE) {
-        row[name] = defaultValueForStorageType(type);
+        row[name] = blankValueForType(type);
         if (value === DEFAULT_INSERT_VALUE || useOmittedDefaults) missing.push(name);
       } else {
         row[name] = normalizeValue(type, parseDateTimeInputValue(value, type, 'basic'));
@@ -5821,7 +6039,7 @@ export class ClickHouseEngine {
   }
 
   private async loadFormatTable(
-    tableFunction: FormatTableFunction,
+    tableFunction: FormatTableFunction, schemaOnly = false,
   ): Promise<{ readonly columns: readonly ColumnDefinition[]; readonly rows: readonly Readonly<Record<string, ColumnValue>>[] }> {
     const parameters = this.queryParameterContext.getStore() ?? new Map<string, string>();
     const values: unknown[] = [];
@@ -5846,16 +6064,21 @@ export class ClickHouseEngine {
         }
         return column;
       });
+    if (schemaOnly) return { columns: columns ?? await this.inferredColumns(data, format), rows: [] };
     if (format.toUpperCase() === 'VALUES') return this.decodeValuesTable(data, columns);
     return this.decodeTableFormat(data, format, columns);
+  }
+
+  private async inferredColumns(data: Buffer, format: string): Promise<readonly ColumnDefinition[]> {
+    const { inferFormatSchema } = await import('../protocol/formats/input/read-input.js');
+    const columns = await inferFormatSchema(data, format, this.querySettingContext.getStore());
+    return columns.map(({ name, type }) => ({ name, type: parseDataType(type) }));
   }
 
   private async decodeValuesTable(
     data: Buffer, columns?: readonly ColumnDefinition[],
   ): Promise<{ readonly columns: readonly ColumnDefinition[]; readonly rows: readonly Readonly<Record<string, ColumnValue>>[] }> {
-    const { inferFormatSchema } = await import('../protocol/formats/input/read-input.js');
-    const settings = this.querySettingContext.getStore();
-    columns ??= (await inferFormatSchema(data, 'Values', settings)).map(({ name, type }) => ({ name, type: parseDataType(type) }));
+    columns ??= await this.inferredColumns(data, 'Values');
     const rows = await this.readInsertValues(data, columns, queryDatabase.getStore() ?? 'default',
       this.insertValuesInterpretExpressions(undefined));
     return { columns, rows: rows.map((row) => this.normalizeTableInputRow(columns!, row)) };
@@ -5930,24 +6153,23 @@ export class ClickHouseEngine {
   ): Promise<{ readonly columns: readonly ColumnDefinition[]; readonly rows: readonly Readonly<Record<string, ColumnValue>>[] }> {
     const normalized = format.toUpperCase();
     if (normalized === 'VALUES') return this.decodeValuesTable(data, columns);
-    const { inferFormatSchema, readFormatInput } = await import('../protocol/formats/input/read-input.js');
-    const settings = this.querySettingContext.getStore();
-    columns ??= (await inferFormatSchema(data, format, settings)).map(({ name, type }) => ({ name, type: parseDataType(type) }));
-    const input = await readFormatInput(data, format, columns, settings);
+    columns ??= await this.inferredColumns(data, format);
+    const { readFormatInput } = await import('../protocol/formats/input/read-input.js');
+    const input = await readFormatInput(data, format, columns, this.querySettingContext.getStore());
     const rows = input.map((item) => this.normalizeTableInputRow(columns!, item));
     return { columns, rows };
   }
 
   private async insertFunctionRows(
     tableFunction: InsertTableFunction, columns: readonly ColumnDefinition[], targetColumns: readonly string[],
-    inputRows: readonly InsertRow[], deduplicationToken?: string,
+    inputRows: readonly InsertRow[], deduplication: InsertDeduplication | undefined,
   ): Promise<void> {
     if (tableFunction.kind === 'null') {
       recordWritten(columns, inputRows as readonly Readonly<Record<string, ColumnValue>>[]);
       return;
     }
     if (tableFunction.kind !== 'file') {
-      return this.insertRemoteFunctionRows(tableFunction, columns, targetColumns, inputRows, deduplicationToken);
+      return this.insertRemoteFunctionRows(tableFunction, columns, targetColumns, inputRows, deduplication);
     }
     if (typeof tableFunction.path !== 'string') throw new Error('File table INSERT requires a single path');
     const { format, compression } = fileTableFormat(tableFunction, tableFunction.path);
@@ -5998,12 +6220,16 @@ export class ClickHouseEngine {
       let lastError: unknown;
       for (const replica of shard.replicas) {
         try {
-          return await remoteTableColumns(replica, tableFunction.database, tableFunction.table);
+          if (tableFunction.source === undefined) return await remoteTableColumns(replica, tableFunction.database, tableFunction.table);
+          const { columns, columnTypes } = await queryNativeRemote(replica, `SELECT * FROM ${tableFunction.source.text} LIMIT 0 FORMAT Native`);
+          return columns.map((name, index) => ({ name, type: columnTypes[index]! }));
         } catch (error) {
           lastError = error;
         }
       }
-      throw shardReadError(shardIndex + 1, 'remote table function', lastError);
+      const failure = shardReadError(shardIndex + 1, 'remote table function', lastError);
+      if (failure.errorName !== 'ALL_CONNECTION_TRIES_FAILED') throw failure;
+      throw new ClickHouseError('NO_REMOTE_SHARD_AVAILABLE', `All attempts to get table structure failed. ${failure.message}`);
     }));
     const first = schemas[0];
     if (first === undefined) throw new Error('Remote table function does not resolve to any shards');
@@ -6023,7 +6249,7 @@ export class ClickHouseEngine {
     tableColumns: readonly ColumnDefinition[],
     targetColumns: readonly string[],
     inputRows: readonly InsertRow[],
-    deduplicationToken?: string,
+    deduplication: InsertDeduplication | undefined,
   ): Promise<void> {
     if (inputRows.length === 0) return;
     if (targetColumns.length === 0) {
@@ -6105,16 +6331,14 @@ export class ClickHouseEngine {
             `VALUES ${group.rows.map(() => `(${targetColumns.map(() => 'DEFAULT').join(', ')})`).join(', ')}`
           : `(${group.columns.map(quoteIdentifier).join(', ')}) FORMAT Native`);
       const send = (replica: RemoteReplica) => group.columns.length === 0
-        ? queryNativeRemote(replica, sql).then(() => undefined)
+        ? queryNativeRemote(replica, sql, remoteDeduplicationSettings(deduplication)).then(() => undefined)
         : insertNativeRemote(
             replica,
             sql,
             group.columns,
             columnTypesForInsert,
             group.rows,
-            deduplicationToken === undefined
-              ? []
-              : [{ name: 'insert_deduplication_token', value: deduplicationToken }],
+            remoteDeduplicationSettings(deduplication),
           );
       if (shard.internalReplication) {
         const replica = shard.replicas[0];
@@ -6139,13 +6363,47 @@ export class ClickHouseEngine {
     return rows;
   }
 
+  /** Writes rows that were prepared for some columns, which an ALTER can change at any time. */
   private async insertRowsWithMaterializedViews(
     database: string,
     table: string,
     inputRows: readonly InsertRow[],
-    deduplicationToken?: string,
+    deduplication?: InsertDeduplication,
+    preparedFor?: readonly ColumnDefinition[],
   ): Promise<readonly Readonly<Record<string, ColumnValue>>[]> {
     if (inputRows.length === 0) return [];
+    for (;;) {
+      const { columns } = await this.effectiveTableMetadata(database, table);
+      const rows = isPreparedFor(columns, preparedFor) ? inputRows : await this.convertInsertRows(preparedFor!, columns, inputRows);
+      try {
+        return await this.insertPreparedRows(database, table, rows, deduplication, columns);
+      } catch (error) {
+        if (!(error instanceof TableChangedError)) throw error;
+        preparedFor ??= columns;
+        currentQuery().check();
+      }
+    }
+  }
+
+  private async convertInsertRows(
+    from: readonly ColumnDefinition[], to: readonly ColumnDefinition[], inputRows: readonly InsertRow[],
+  ): Promise<InsertRow[]> {
+    const sources = new Map(from.filter(isStored).map((column) => [storageNameOf(column), column]));
+    const targets = to.flatMap((column) => {
+      const source = column.defaultKind === undefined || column.defaultKind === 'DEFAULT' ? sources.get(storageNameOf(column)) : undefined;
+      return source === undefined ? [] : [{ column, source }];
+    });
+    return (await this.normalizeInsertRows(from, inputRows)).map((row) => Object.fromEntries(targets.map(({ column, source }) =>
+      [column.name, convertMergeValue(row[source.name], source.type, column.type)])));
+  }
+
+  private async insertPreparedRows(
+    database: string,
+    table: string,
+    inputRows: readonly InsertRow[],
+    deduplication: InsertDeduplication | undefined,
+    preparedFor: readonly ColumnDefinition[],
+  ): Promise<readonly Readonly<Record<string, ColumnValue>>[]> {
     const key = viewKey(database, table);
     const currentStack = this.insertionResolution.getStore() ?? [];
     if (currentStack.includes(key)) throw new Error(`Cyclic materialized view insert through ${database}.${table}`);
@@ -6153,21 +6411,24 @@ export class ClickHouseEngine {
       const metadata = await this.store.describeTable(database, table);
       if (metadata.engine === 'Alias') {
         const target = (await this.aliasTargets(database, table))[0]!;
-        const effective = await this.effectiveTableMetadata(database, table);
-        const normalized = inputRows.map((input, rowIndex) => this.normalizeInsertRow(effective.columns, input, rowIndex));
-        const inserted = await this.insertRowsWithMaterializedViews(target.database, target.name, normalized, deduplicationToken);
-        if (inserted.length > 0) await this.insertDependentMaterializedViews(database, table, normalized);
+        const normalized = inputRows.map((input, rowIndex) => this.normalizeInsertRow(preparedFor, input, rowIndex));
+        deduplication?.identify(preparedFor, normalized);
+        const inserted = await this.insertRowsWithMaterializedViews(target.database, target.name, normalized, deduplication, preparedFor);
+        await this.insertDependentMaterializedViews(database, table, normalized, deduplication);
         return inserted.length === 0 ? [] : normalized;
       }
+      if (!isPreparedFor(metadata.columns, preparedFor)) throw new TableChangedError(database, table, 'INSERT');
       const lookups = definitionExpressions(metadata).filter((sql) => this.definitionLookups.has(sql));
       if (lookups.length > 0) await this.authorizeLookups(lookups);
       const normalizedRows = await this.normalizeInsertRows(metadata.columns, inputRows);
+      deduplication?.identify(metadata.columns, normalizedRows);
       if (metadata.engine === 'Distributed') {
-        await this.insertDistributedRows(metadata, normalizedRows, deduplicationToken);
+        await this.insertDistributedRows(metadata, normalizedRows, deduplication);
         recordWritten(metadata.columns, normalizedRows);
-        await this.insertDependentMaterializedViews(database, table, normalizedRows);
+        await this.insertDependentMaterializedViews(database, table, normalizedRows, deduplication);
         return normalizedRows;
       }
+      await this.checkViewTargets(database, table);
       if (metadata.description?.constraints !== undefined) {
         const constraints = await this.constraintExpressions(metadata);
         checkRowConstraints(metadata, normalizedRows, { ...this.tableTools(), parse: (sql) => constraints.get(sql)!,
@@ -6175,19 +6436,23 @@ export class ClickHouseEngine {
       }
       checkNestedColumns(this.columnDefaults(metadata.columns).nested, normalizedRows);
       if (metadata.engine === 'Buffer') assertOtherDestination(metadata);
+      await this.checkFreeSpace(metadata);
       const insertion = await this.store.insertWithResult(
         database,
         table,
         normalizedRows,
         (_columns, input) => input as Readonly<Record<string, ColumnValue>>,
-        deduplicationToken,
-        { optimizeOnInsert: this.querySettingContext.getStore()?.get('optimize_on_insert') !== false },
+        undefined,
+        {
+          optimizeOnInsert: this.querySettingContext.getStore()?.get('optimize_on_insert') !== false,
+          preparedFor: metadata.columns, deduplication: deduplication ?? false, maxPartitions: this.maxInsertedPartitions(),
+          maxParts: Number(this.insertSetting(metadata, 'parts_to_throw_insert') || Infinity),
+        },
       );
-      if (!insertion.inserted) return [];
-      recordWritten(metadata.columns, normalizedRows);
-      if (metadata.engine === 'Buffer') await this.bufferTables.inserted(metadata, normalizedRows);
-      await this.insertDependentMaterializedViews(database, table, normalizedRows);
-      return normalizedRows;
+      if (insertion.inserted) recordWritten(metadata.columns, normalizedRows);
+      if (insertion.inserted && metadata.engine === 'Buffer') await this.bufferTables.inserted(metadata, normalizedRows);
+      await this.insertDependentMaterializedViews(database, table, normalizedRows, deduplication);
+      return insertion.inserted ? normalizedRows : [];
     });
   }
 
@@ -6201,23 +6466,81 @@ export class ClickHouseEngine {
       .map((column) => [column.name, column.type]));
     const columns = metadata.columns.filter((column) => column.defaultKind !== 'ALIAS' && types.has(column.name));
     await this.insertionResolution.run([], () => this.insertRowsWithMaterializedViews(database, table, rows.map((row) =>
-      Object.fromEntries(columns.map(({ name, type }) => [name, convertMergeValue(row[name]!, type, types.get(name)!)])))));
+      Object.fromEntries(columns.map(({ name, type }) => [name, convertMergeValue(row[name]!, type, types.get(name)!)]))),
+      new InsertDeduplication({ columns: columns.map((column) => column.name) })));
   }
 
+  /** Views get the rows of a known insert too. An earlier attempt can have failed before it reached all of them. */
   private async insertDependentMaterializedViews(
-    database: string, table: string, normalizedRows: readonly Readonly<Record<string, ColumnValue>>[],
+    database: string, table: string, normalizedRows: readonly Readonly<Record<string, ColumnValue>>[], deduplication: InsertDeduplication | undefined,
   ): Promise<void> {
-    for (const viewDatabase of await this.store.listDatabases()) {
-      for (const name of await unlessDropped(this.store.listMaterializedViews(viewDatabase)) ?? []) {
-        const view = await unlessDropped(this.store.getMaterializedView(viewDatabase, name));
-        if (view === undefined || view.sourceDatabase !== database || view.sourceTable !== table) continue;
+    const settings = this.querySettingContext.getStore();
+    const deduplicates = settings?.get('deduplicate_blocks_in_dependent_materialized_views') !== false;
+    for (const view of await this.dependentMaterializedViews(database, table)) {
+      if (settings?.get('ignore_materialized_views_with_dropped_target_table') === true && !await this.hasViewTarget(view)) continue;
+      try {
         const result = await this.evaluateMaterializedView(view, normalizedRows);
-        await this.writeMaterializedViewResult(view, result);
+        await this.writeMaterializedViewResult(view, result, deduplicates ? deduplication?.ofView(viewKey(view.database, view.name)) : undefined);
+      } catch (error) {
+        currentQuery().check();
+        if (settings?.get('materialized_views_ignore_errors') !== true) throw error;
       }
     }
   }
 
-  private async writeMaterializedViewResult(view: StoredMaterializedView, result: QueryResult): Promise<void> {
+  private async dependentMaterializedViews(database: string, table: string): Promise<readonly StoredMaterializedView[]> {
+    const views: StoredMaterializedView[] = [];
+    for (const viewDatabase of await this.store.listDatabases()) {
+      for (const name of await unlessDropped(this.store.listMaterializedViews(viewDatabase)) ?? []) {
+        const view = await unlessDropped(this.store.getMaterializedView(viewDatabase, name));
+        if (view?.sourceDatabase === database && view.sourceTable === table) views.push(view);
+      }
+    }
+    return views;
+  }
+
+  private hasViewTarget(view: StoredMaterializedView): Promise<boolean> {
+    return this.objectExists(view.targetDatabase, view.targetTable);
+  }
+
+  /** Refuses an INSERT before it stores rows that a view of the table could not pass on. */
+  private async checkViewTargets(database: string, table: string): Promise<void> {
+    const settings = this.querySettingContext.getStore();
+    if (settings?.get('ignore_materialized_views_with_dropped_target_table') === true || settings?.get('materialized_views_ignore_errors') === true) return;
+    for (const view of await this.dependentMaterializedViews(database, table)) {
+      if (await this.hasViewTarget(view)) continue;
+      throw new ClickHouseError('UNKNOWN_TABLE', `Target table '${view.targetDatabase}.${view.targetTable}' of view '${view.database}.${view.name}' doesn't exist`);
+    }
+  }
+
+  /** A setting that the query can have and, with less weight, the table. */
+  private insertSetting(metadata: TableMetadata, name: string): number | bigint {
+    const value = this.querySettingContext.getStore()?.get(name);
+    if (typeof value === 'number' || typeof value === 'bigint') if (Number(value) !== 0) return value;
+    const own = metadata.description?.settings?.findLast((setting) => setting.name === name);
+    return own === undefined ? name === 'parts_to_throw_insert' ? 3000 : 0 : Number(tableSettingValue(own));
+  }
+
+  /** Applies `min_free_disk_bytes_to_perform_insert` and `min_free_disk_ratio_to_perform_insert`. */
+  private async checkFreeSpace(metadata: TableMetadata): Promise<void> {
+    if (!isMergeTreeEngine(metadata.engine)) return;
+    const [bytes, ratio] = (['bytes', 'ratio'] as const).map((kind) => this.insertSetting(metadata, `min_free_disk_${kind}_to_perform_insert`)) as [number, number];
+    if (Number(bytes) === 0 && Number(ratio) === 0) return;
+    const { bavail, blocks, bsize } = await statfs(this.store.root);
+    if (bavail * bsize >= Math.max(Number(bytes), Number(ratio) * blocks * bsize)) return;
+    throw new ClickHouseError('NOT_ENOUGH_SPACE', "Could not perform insert. None of the disks in volume 'default' have enough free space to meet the " +
+      'configured threshold. The threshold can be configured either in MergeTree settings or User settings, using the following settings: ' +
+      `(1) \`min_free_disk_bytes_to_perform_insert\` = ${bytes} (2) \`min_free_disk_ratio_to_perform_insert\` = ${ratio}`);
+  }
+
+  /** How many partitions the rows of one INSERT can belong to, if there is a limit. */
+  private maxInsertedPartitions(): number {
+    const settings = this.querySettingContext.getStore();
+    if (settings?.get('throw_on_max_partitions_per_insert_block') === false) return Infinity;
+    return Number(settings?.get('max_partitions_per_insert_block') ?? 100n) || Infinity;
+  }
+
+  private async writeMaterializedViewResult(view: StoredMaterializedView, result: QueryResult, deduplication?: InsertDeduplication): Promise<void> {
     const targetMetadata = await this.effectiveTableMetadata(view.targetDatabase, view.targetTable);
     const targetDefinitions = new Map(targetMetadata.columns.map((column) => [column.name, column]));
     const converters = result.columns.map((name, index) => {
@@ -6234,13 +6557,13 @@ export class ClickHouseEngine {
       }
       return row;
     });
-    if (rows.length > 0) await this.insertRowsWithMaterializedViews(view.targetDatabase, view.targetTable, rows);
+    if (rows.length > 0) await this.insertRowsWithMaterializedViews(view.targetDatabase, view.targetTable, rows, deduplication);
   }
 
   private async insertDistributedRows(
     metadata: TableMetadata,
     rows: readonly Readonly<Record<string, ColumnValue>>[],
-    deduplicationToken?: string,
+    deduplication: InsertDeduplication | undefined,
   ): Promise<void> {
     const clusterName = metadata.clusterName!;
     const cluster = this.clusters.get(clusterName);
@@ -6290,9 +6613,7 @@ export class ClickHouseEngine {
         insertColumns,
         insertTypes,
         shardRowsForInsert,
-        deduplicationToken === undefined
-          ? []
-          : [{ name: 'insert_deduplication_token', value: deduplicationToken }],
+        remoteDeduplicationSettings(deduplication),
       );
       if (shard.internalReplication) {
         await send(shard.replicas[0]!);
@@ -6318,6 +6639,10 @@ export class ClickHouseEngine {
       original = mutationNestedValues(original, metadata.columns, mapExpressionChildren);
       if (original.alterCommand !== undefined && metadata.engine.endsWith('MergeTree')) {
         const target = { database, table: statement.name };
+        this.checkRewrites('mutation', [original.alterCommand]);
+        if (original.operation === 'update' && settings.get('alter_update_mode') === 'lightweight_force') {
+          await this.checkForcedLightweight({ database, name: statement.name }, `Setting alter_update_mode='lightweight_force' but cannot execute query '${sql}' as a lightweight update.`);
+        }
         await this.executeTableMutation(original, defaultDatabase, settings, { target, validateOnly: true });
         let prepared = original;
         let frozenScalarsV1: string | undefined;
@@ -6444,7 +6769,18 @@ export class ClickHouseEngine {
     );
   }
 
-  private async executeTableMutation(
+  private async executeTableMutation(...mutation: Parameters<ClickHouseEngine['executeTableMutationOnce']>): Promise<QueryResult> {
+    for (;;) {
+      try {
+        return await this.executeTableMutationOnce(...mutation);
+      } catch (error) {
+        if (!(error instanceof TableChangedError)) throw error;
+        currentQuery().check();
+      }
+    }
+  }
+
+  private async executeTableMutationOnce(
     statement: Extract<Statement, { kind: 'mutateTable' }>,
     defaultDatabase: string,
     settings: QuerySettings,
@@ -6470,7 +6806,7 @@ export class ClickHouseEngine {
     if (metadata.engine.endsWith('MergeTree')) {
       for (const column of querySource(database, metadata, undefined).columns) {
         if (column.virtual && column.type !== undefined &&
-            (isPartVirtualColumn(column.name) || column.name === '_disk_name' || column.name === '_sample_factor')) {
+            (isPartVirtualColumn(column.name) || ['_disk_name', '_sample_factor', '_distance'].includes(column.name))) {
           expressionDefinitions.set(column.name, { name: column.name, type: column.type });
         }
       }
@@ -6531,7 +6867,21 @@ export class ClickHouseEngine {
     }
     if (containsAggregate(where)) throw new Error('Mutation filters cannot use aggregate functions');
     validateMutationExpressionColumns(where, expressionDefinitions, referenceDatabase, statement.name);
-    if (options?.validateOnly === true) return commandResult();
+    if (options?.validateOnly === true) {
+      // A mutation that cannot succeed would hold up all later ones.
+      const check = new ExpressionCheck(CHECK_TOOLS, columnTypes);
+      if (!isConstantFalseFilter(where)) {
+        for (const { column, expression } of assignments) check.checkConversion(expression, definitions.get(column)!.type);
+      }
+      check.check(where);
+      const filterType = inferExpressionType(where, columnTypes);
+      if (filterType !== undefined && !isFilterType(filterType)) {
+        throw statement.operation === 'delete'
+          ? new ClickHouseError('BAD_ARGUMENTS', 'The argument of function isZeroOrNull must have simple numeric type, possibly Nullable or Null')
+          : new ClickHouseError('ILLEGAL_TYPE_OF_ARGUMENT', `Illegal type ${filterType} of first argument (condition) of function if. Must be UInt8`);
+      }
+      return commandResult();
+    }
 
     const mutationTime = Date.now();
     // Rows only get the names that the expressions can use.
@@ -6547,7 +6897,7 @@ export class ClickHouseEngine {
       for (const [alias, name] of columnAliases) expressionRow[alias] = row[name];
       for (const { name, names } of virtualNames) {
         const value = name === '_part_index' || name === '_part_starting_offset' ? 0n :
-          name === '_disk_name' ? 'default' : name === '_sample_factor' ? 1 : row[name];
+          name === '_disk_name' ? 'default' : name === '_sample_factor' ? 1 : name === '_distance' ? 0 : row[name];
         for (const alias of names) expressionRow[alias] = value;
       }
       if (!truthy(evaluate(where, expressionRow, [expressionRow], columnTypes))) {
@@ -6573,9 +6923,9 @@ export class ClickHouseEngine {
       metadata.engine !== 'Distributed' &&
       metadata.engine !== 'ReplicatedMergeTree';
     const result = canUseLightweightDelete
-      ? await this.store.markRowsDeleted(database, table, (row) => mutate(row).matched, partVirtualColumns)
+      ? await this.store.markRowsDeleted(database, table, (row) => mutate(row).matched, partVirtualColumns, metadata)
       : await this.store.mutateRows(database, table, mutate, options?.scope, partVirtualColumns,
-        statement.operation === 'update' ? assigned : undefined);
+        statement.operation === 'update' ? assigned : undefined, metadata);
     const sync = settings.get('mutations_sync');
     if (options?.scope === undefined && (sync === 2n || sync === 3n) &&
         'replicationLogSequence' in result && result.replicationLogSequence !== undefined) {
@@ -6686,6 +7036,7 @@ export class ClickHouseEngine {
         resolve: (source, database, query) => this.resolveExplainRelation(source, database, views, query),
         values: explainValuesColumns,
         unionDefaultMode: settings.get(UNION_DEFAULT_MODE) as UnionMode | '' | undefined,
+        setDefaultMode: (operator) => setDefaultMode(operator, settings),
         recursiveParts: (binding, name, visible) => recursiveCteParts(
           binding, name, visible, settings.get(UNION_DEFAULT_MODE),
         ),
@@ -6887,7 +7238,7 @@ export class ClickHouseEngine {
           arguments: source.tableFunction.arguments.map((argument) => resolveSelectAliases(argument, query.items)),
         }) }, defaultDatabase, new Map(),
       );
-      const columns = numbersSource(source.alias, tableFunction).columns;
+      const columns = numbersSource(source.alias, tableFunction).columns.filter((column) => column.virtual !== true);
       if (source.tableFunction.sourceName === 'zeros' || source.tableFunction.sourceName === 'zeros_mt') {
         return { ...base, label: 'ReadFromStorage', description: 'SystemZeros', processor: 'Zeros 0 → 1', columns };
       }
@@ -6969,18 +7320,20 @@ export class ClickHouseEngine {
     if (this.viewSchemaAnalysis.getStore() === true) statement = viewSchemaQuery(statement);
     if (!settingsApplied) {
       const inheritedSettings = this.querySettingContext.getStore() ?? new Map();
-      const querySettings = applySelectQuerySettings(
-        inheritedSettings, trailingSelectSettings(statement) ?? [],
-        this.queryParameterContext.getStore() ?? new Map(),
-      );
-      return this.runQuerySettings(querySettings, async () => {
+      const ownSettings = trailingSelectSettings(statement) ?? [];
+      const parameters = this.queryParameterContext.getStore() ?? new Map<string, string>();
+      if (hasResultSettings(ownSettings)) statement = applyResultSettings(statement, applySelectQuerySettings(new Map(), ownSettings, parameters));
+      const querySettings = applySelectQuerySettings(inheritedSettings, trailingSelectSettings(statement) ?? [], parameters);
+      const depth = this.subqueryDepth.getStore() ?? 0;
+      checkSubqueryDepth(depth, querySettings);
+      return this.subqueryDepth.run(depth + 1, () => this.runQuerySettings(querySettings, async () => {
         await this.prepareLookups(statement, defaultDatabase);
         const result = await this.select(statement, defaultDatabase, defaultFormat, nativeOutput, inheritedCtes, true, inheritedLimit, stream);
         const output = applyQueryOutputSettings(result, querySettings);
         const blocks = queryResultBlocks.get(result);
         if (blocks !== undefined) queryResultBlocks.set(output, blocks);
         return output;
-      }, true);
+      }, true));
     }
     if (this.cteQueryBlock.getStore() === undefined) {
       const settings = this.querySettingContext.getStore();
@@ -6989,7 +7342,7 @@ export class ClickHouseEngine {
       return this.cteQueryBlock.run({ entries, scalars: new WeakMap() }, () =>
         this.select(statement, defaultDatabase, defaultFormat, nativeOutput, inheritedCtes, true, inheritedLimit, stream));
     }
-    statement = expandWithExpressionAliases(statement);
+    statement = rewriteForSettings(expandWithExpressionAliases(statement), this.querySettingContext.getStore(), REWRITE_TOOLS);
     if (statement.limitWithTies && statement.orderBy.length === 0) {
       throw new ClickHouseError('WITH_TIES_WITHOUT_ORDER_BY', 'Can not use WITH TIES without ORDER BY');
     }
@@ -7036,7 +7389,7 @@ export class ClickHouseEngine {
       const recursiveLimit = recursiveSourceLimit(statement) ??
         (inheritedLimit !== undefined && statement.limit === undefined
           ? forwardRecursiveLimit(statement, inheritedLimit) : undefined);
-      sources.push(await this.resolveSampling(await this.resolveSource(
+      const source = await this.resolveSampling(await this.resolveSource(
         statement.database,
         statement.table,
         statement.alias,
@@ -7048,13 +7401,16 @@ export class ClickHouseEngine {
         cteScope,
         recursiveLimit,
         statement,
-      ), statement.sample, statement));
+      ), statement.sample, statement);
+      sources.push(await this.withTableFilter(source, statement, statement, defaultDatabase, cteScope));
     }
     for (const join of statement.joins) {
-      sources.push(await this.resolveSampling(
+      const source = await this.resolveSampling(
         await this.resolveJoinSource(join, defaultDatabase, cteScope, distributedScope), join.sample,
-      ));
+      );
+      sources.push(await this.withTableFilter(source, join, statement, defaultDatabase, cteScope));
     }
+    if (settingsContext?.settings.get('joined_subquery_requires_alias') === false) nameSources(sources);
     statement = selectNestedValues(statement, sources, { itemName, mapChildren: mapExpressionChildren });
     if (statement.groupBy.length > 0) {
       statement = alignGroupedNames(statement, sources, { itemName, mapChildren: mapExpressionChildren });
@@ -7166,6 +7522,11 @@ export class ClickHouseEngine {
       }
     }
     const columnNames = new Set(membershipColumns);
+    if (this.querySettingContext.getStore()?.get('prefer_column_name_to_alias') === true) {
+      // Such an alias is only the name of the result.
+      statement = { ...statement, items: statement.items.map(({ alias, ...item }, index) => alias === undefined ? item
+        : columnNames.has(alias) ? { ...item, outputName: alias, valueKey: `__shown_${index}` } : { ...item, alias }) };
+    }
     for (const item of statement.items) if (item.alias !== undefined) membershipColumns.add(item.alias);
     statement = resolveAliasFields(statement, columnNames);
     statement = await this.distributedSubqueryScope.run(distributedScope, () =>
@@ -7196,7 +7557,17 @@ export class ClickHouseEngine {
       sources, usingNames, outputVisibility.sourceIndexes, nullableSourceIndexes,
       usingColumnTypes(sources, usingPlan.owners, nullableSourceIndexes),
     );
+    const expandItems = (items: readonly SelectItem[]): SelectItem[] =>
+      expandSelectItems(items, visibleSources, usingNames, usingPlan.owners);
     statement = expandNestedArrayJoin(statement, baseSourceTypes);
+    if (usesUntuple(statement, mapExpressionChildren)) {
+      const { items, arrayJoin } = statement;
+      const types = arrayJoin === undefined ? baseSourceTypes : extendArrayJoinColumnTypes(arrayJoin, baseSourceTypes);
+      statement = expandUntuple(statement, { mapChildren: mapExpressionChildren, tupleOf: tupleTypeOf,
+        withColumns: (expressions) => expressions.some(containsColumnMatcher)
+          ? expandItems(expressions.map((expression) => ({ expression }))).map((item) => item.expression) : expressions,
+        typeOf: (expression) => inferExpressionType(withoutArrayJoin(resolveSelectAliases(expression, items)), types) });
+    }
     const arrayJoinRewrite = rewriteArrayJoinFunctions(statement, baseSourceTypes);
     statement = arrayJoinRewrite.statement;
     const arrayJoinClauses = [
@@ -7210,12 +7581,14 @@ export class ClickHouseEngine {
     }[] = [];
     let sourceTypes: ReadonlyMap<string, DataType> = baseSourceTypes;
     for (const clause of arrayJoinClauses) {
+      if (clause !== statement.arrayJoin) checkArrayJoinFunction(clause, sourceTypes);
       const outputTypes = extendArrayJoinColumnTypes(clause, sourceTypes);
       arrayJoinStages.push({ clause, inputTypes: sourceTypes, outputTypes });
       sourceTypes = outputTypes;
     }
     const hasArrayJoin = arrayJoinStages.length > 0;
-    const expandedItems = expandSelectItems(statement.items, visibleSources, usingNames, usingPlan.owners);
+    const expandedItems = expandItems(statement.items);
+    statement = expandClauseMatchers(statement, expandItems);
     if (statement.items.some((item) => item.modifiers?.some((modifier) => modifier.kind === 'apply' && modifier.lambda !== undefined))) {
       await this.prepareLookupExpressions(expandedItems.map((item) => item.expression), defaultDatabase);
     }
@@ -7297,6 +7670,10 @@ export class ClickHouseEngine {
     if (groupingKeyExpressions.some(containsAggregate)) {
       throw new ClickHouseError('ILLEGAL_AGGREGATION', 'Aggregate functions are not allowed in GROUP BY');
     }
+    for (const { expression, collation } of [...statement.orderBy, ...windowFunctions.flatMap((item) => item.orderBy)]) {
+      if (collation !== undefined) checkCollation(collation, inferExpressionType(expression, outputColumnTypes(items, sourceTypes)));
+    }
+    const fillColumns = orderFillColumns(statement.orderBy, items, sourceTypes);
     this.refuseVaryingKeys('GROUP BY', groupingKeyExpressions, sourceTypes);
     this.refuseVaryingKeys('ORDER BY', [...statement.orderBy, ...windowFunctions.flatMap((item) => item.orderBy)]
       .map((item) => item.expression), sourceTypes);
@@ -7309,6 +7686,8 @@ export class ClickHouseEngine {
       for (const expression of limitBy?.expressions ?? []) validateGroupedExpression(expression, groupingKeyExpressions, sourceTypes);
     }
     const hasGroupingKeys = hasGroupingSets || groupingExpressions.length > 0;
+    checkSpillRatios([...grouped ? ['group_by'] : [], ...statement.orderBy.length > 0 ? ['sort'] : [],
+      ...statement.distinct === true ? ['distinct'] : []], joinSettings);
     for (const item of items) {
       if (item.expression.kind === 'lambda') throw new ClickHouseError('BAD_ARGUMENTS', 'Lambda is not allowed in expression context');
       validateGroupingFunctions(item.expression, hasGroupingKeys, groupingKeyExpressions);
@@ -7360,7 +7739,7 @@ export class ClickHouseEngine {
     for (const [clause, expression] of [
       ['PREWHERE', statement.prewhere], ['WHERE', statement.where], ['HAVING', having], ['QUALIFY', qualify],
     ] as const) {
-      if (expression !== undefined) validateFilterType(clause, expression, sourceTypes);
+      if (expression !== undefined) validateFilterType(clause, expression, sourceTypes, new Set([...columnNames, ...sourceTypes.keys()]));
     }
     const canStopAfterLimit = statement.joins.length === 0 && !hasArrayJoin && !grouped && !statement.distinct &&
       having === undefined && qualify === undefined &&
@@ -7407,6 +7786,7 @@ export class ClickHouseEngine {
     }
     if (firstSource?.sample !== undefined) neededColumnNames.add(firstSource.sample.key);
     const neededColumns = [...neededColumnNames];
+    if (sources.length === 1) checkColumnsToRead(neededColumns.length);
     const format = statement.format ?? defaultFormat;
     const useNativeValues = nativeOutput || isBinaryOutputFormat(format);
     const groupingTypes = nullableGroupingKeys ? {
@@ -7455,6 +7835,14 @@ export class ClickHouseEngine {
     let numberSourceIsZero = false;
     let blockAggregates: ReturnType<typeof integerBlockAggregates>;
     let metadataCount: bigint | undefined;
+    const readsDeletedRows = joinSettings?.get('apply_deleted_mask') === false;
+    const countsGroupedRows = joinSettings?.get('rows_before_aggregation') === true;
+    const hidesEmptyResult = joinSettings?.get('empty_result_for_aggregation_by_empty_set') === true;
+    if (joinSettings?.get('validate_enum_literals_in_operators') === true) {
+      for (const expression of [statement.prewhere, statement.where, having, qualify, ...items.map((item) => item.expression)]) {
+        if (expression !== undefined) checkEnumLiterals(expression, sourceTypes, CHECK_TOOLS, requireEnumElement);
+      }
+    }
     const simpleGlobalAggregates = grouped && !hasArrayJoin && !statement.distinct && !statement.withTotals &&
       !statement.groupByAll && statement.groupBy.length === 0 && statement.groupByModifier === undefined &&
       statement.groupingSets === undefined && having === undefined && qualify === undefined &&
@@ -7466,7 +7854,7 @@ export class ClickHouseEngine {
     for (const { name, arguments: args } of [...calls.values(), ...windowFunctions]) {
       if (args[0] !== undefined && args[0].kind !== 'star') checkAggregateArgumentType(name, inferExpressionType(args[0], sourceTypes));
     }
-    const aggregation = !grouped || groupingSets.length !== 1 || hasGroupingSets || statement.withTotals ||
+    const aggregation = !grouped || groupingSets.length !== 1 || hasGroupingSets || statement.withTotals || countsGroupedRows ||
         (expressionSettings.getStore()?.settings.get(GROUP_LIMIT_SETTING) as bigint | undefined ?? 0n) > 0n ? undefined
       : planStreamingAggregation(groupingSets[0]!, usesAggregate, calls, sourceTypes);
     // Rows that need no further preparation go straight into their groups.
@@ -7489,7 +7877,7 @@ export class ClickHouseEngine {
       limitBy === undefined && statement.orderBy.length === 0 && statement.limitRange === undefined && statement.withTotals !== true &&
       [statement.limit ?? 0, statement.offset ?? 0].every((count) => Number.isInteger(count) && count >= 0) &&
       expressionSettings.getStore()?.trackSourceRows !== true && !limitsResultSize(joinSettings);
-    const output = stream === undefined || !isRowByRow || !stream.accepts(String(joinSettings?.get('output_format') ?? '') || format)
+    const output = stream === undefined || !isRowByRow || !stream.accepts(chosenFormat(joinSettings, 'output_format') ?? format)
       ? undefined : new StreamedOutput<Record<string, ColumnValue>>(stream, {
         storedRows: (row) => (row as Partial<JoinedRow>)[JOINED_ROWS]?.sourceRows ?? [row],
         expand: (row) => inputRowsExpanded || !hasArrayJoin ? [row] : expandArrayJoins([row]),
@@ -7506,7 +7894,7 @@ export class ClickHouseEngine {
       output !== undefined && output.isBatch(row) && output.consume(inputRows);
     const collectedRows = (): number => (output?.consumed ?? 0) + inputRows.length;
     const storedSource = sources[0];
-    if (simpleGlobalAggregates && sources.length === 1 && storedSource?.engine !== undefined &&
+    if (simpleGlobalAggregates && !hidesEmptyResult && sources.length === 1 && storedSource?.engine !== undefined &&
         storedSource.engine !== 'Distributed' && storedSource.randomTable === undefined && storedSource.columnDefinitions !== undefined &&
         storedSource.rows === undefined && storedSource.tableFunction === undefined && !storedSource.final &&
         storedSource.sample === undefined &&
@@ -7525,10 +7913,21 @@ export class ClickHouseEngine {
           const type = inferExpressionType(argument, baseSourceTypes);
           return type !== undefined && !isNullableType(type);
         })) {
-      metadataCount = await this.store.getVisibleRowCount(storedSource.database, storedSource.table);
+      metadataCount = await this.store.getVisibleRowCount(storedSource.database, storedSource.table, readsDeletedRows);
     }
     if (metadataCount === undefined && sources.some((source) => source.engine === 'Set' && source.rows === undefined)) {
       throw new Error('Method read is not supported by storage Set');
+    }
+    const readsBounds = simpleGlobalAggregates && statement.where === undefined && statement.prewhere === undefined &&
+      items.every(({ expression }) => expression.kind === 'function' && ['count', 'min', 'max'].includes(expression.name.toLowerCase()));
+    if (metadataCount === undefined && !readsBounds && demandsIndex(joinSettings)) {
+      const filters = [statement.prewhere, statement.where].filter((filter): filter is Expression => filter !== undefined);
+      for (const source of sources) await this.checkIndexes(source, filters, joins, joinSettings);
+    }
+    if (metadataCount === undefined && (joinSettings?.get('force_optimize_projection') === true || Boolean(joinSettings?.get('force_optimize_projection_name')))) {
+      const tables = sources.filter((source) => source.rows === undefined && source.engine?.endsWith('MergeTree') === true);
+      const projections = await Promise.all(tables.map(async ({ database, table }) => (await this.store.describeTable(database, table)).description?.projections ?? []));
+      if (tables.length > 0) checkProjectionUsage(joinSettings!, projections.flat().map(({ name }) => name));
     }
     if (metadataCount !== undefined) {
       // The active parts provide the count without reading column data.
@@ -7547,6 +7946,9 @@ export class ClickHouseEngine {
         throw new Error('Unbounded generateRandom() requires a streaming LIMIT and a left-sided JOIN');
       }
       const joinIdentifiers = queryIdentifiers([statement, items, joins, having, qualify, limitBy, arrayJoinRewrite.clauses, arrayJoinClauses]);
+      for (const source of sources) {
+        checkColumnsToRead(mentionedColumns(source, joinIdentifiers).length);
+      }
       let sourceRows = await Promise.all(sources.map((source, index) => {
         if (randomJoin && index === 0) return [];
         if (source.randomTable !== undefined) throw new Error('Unbounded generateRandom() cannot be used with JOIN');
@@ -7756,7 +8158,7 @@ export class ClickHouseEngine {
         !source.hasAlias && name === `${source.database}.${source.table}.${column}`);
       const ranges = hasArrayJoin || filter === undefined || column === undefined
         ? undefined : extractNumberRanges(filter, isNumberColumn);
-      const rangeAggregatesOnly = simpleGlobalAggregates &&
+      const rangeAggregatesOnly = simpleGlobalAggregates && !hidesEmptyResult &&
         items.every(({ expression }) => {
           if (expression.kind !== 'function' || expression.parameters !== undefined) return false;
           const name = expression.name.toLowerCase();
@@ -7829,6 +8231,7 @@ export class ClickHouseEngine {
           undefined,
           (rowsRead, bytesRead) => this.recordQueryScan(rowsRead, bytesRead),
           this.querySettingContext.getStore()?.get('do_not_merge_across_partitions_select_final') === true,
+          readsDeletedRows,
         )) {
           if (control.tick()) await control.pause();
           if (!matchesSample(source.sample, row)) continue;
@@ -7847,7 +8250,7 @@ export class ClickHouseEngine {
       }
     } else {
       const source = sources[0]!;
-      if (simpleGlobalAggregates && sources.length === 1 && source.engine === 'MergeTree' &&
+      if (simpleGlobalAggregates && !hidesEmptyResult && !countsGroupedRows && sources.length === 1 && source.engine === 'MergeTree' &&
           !source.final && source.sample === undefined && statement.where === undefined &&
           statement.prewhere === undefined && statement.limit === undefined && statement.offset === undefined) {
         blockAggregates = integerBlockAggregates(items, source.columnDefinitions ?? [], neededColumnNames);
@@ -7884,6 +8287,13 @@ export class ClickHouseEngine {
               return truthy(evaluate(statement.prewhere!, materialized, [materialized], sourceTypes));
             },
           };
+      const maxPartitions = Number(joinSettings?.get('max_partitions_to_read') ?? 0);
+      if (maxPartitions > 0 && source.engine?.endsWith('MergeTree') === true) {
+        const { partitions } = await this.store.estimateRead(source.database, source.table, predicate, minMaxIndexPredicates, false, partition?.test);
+        if (partitions > maxPartitions) {
+          throw new ClickHouseError('TOO_MANY_PARTITIONS', `Too many partitions to read. Current ${partitions}, max ${maxPartitions}`);
+        }
+      }
       if (statement.limit !== 0) {
         let lastPart: string | undefined;
         scanLoop: for await (const block of this.store.scanBlocks(
@@ -7895,7 +8305,7 @@ export class ClickHouseEngine {
           source.columnDefinitions,
           minMaxIndexPredicates,
           (rowsRead, bytesRead) => this.recordQueryScan(rowsRead, bytesRead),
-          false,
+          readsDeletedRows,
           partition?.test,
         )) {
           if (blockAggregates !== undefined) {
@@ -7959,19 +8369,40 @@ export class ClickHouseEngine {
       }
     }
 
+    /** For queries whose expressions no row has evaluated. */
+    const checkExpressions = (): void => {
+      const check = new ExpressionCheck(CHECK_TOOLS, sourceTypes, new Set([...columnNames, ...sourceTypes.keys()]));
+      if (joins.some((join) => join.on !== undefined)) {
+        const joinCheck = new ExpressionCheck(CHECK_TOOLS, buildColumnTypes(sources, usingNames), columnNames);
+        for (const { on } of joins) if (on !== undefined) joinCheck.check(on);
+      }
+      for (const clause of arrayJoinClauses) for (const { expression } of clause.items) check.check(expression);
+      for (const expression of [statement.prewhere, statement.where, ...groupingKeyExpressions, ...items.map((item) => item.expression),
+        having, qualify, ...statement.orderBy.map((item) => item.expression), ...limitBy?.expressions ?? []]) {
+        if (expression !== undefined) check.check(expression);
+      }
+    };
     let results: EvaluatedResult[];
     let orderReaders: readonly ((result: EvaluatedResult) => unknown)[] | undefined;
     const rowsToKeep = statement.orderBy.length === 0 || statement.limit === undefined || statement.limit < 0 ||
       !Number.isInteger(statement.limit) || (statement.offset ?? 0) < 0 || !Number.isInteger(statement.offset ?? 0) ||
       statement.limitRange !== undefined || statement.limitWithTies === true || limitBy !== undefined || statement.distinct === true ||
       statement.orderBy.some((item) => item.fill !== undefined) ? undefined : statement.limit + (statement.offset ?? 0);
-    const sortResults = (rows: readonly EvaluatedResult[]): Promise<EvaluatedResult[]> => {
+    const estimateResultBytes = (rows: readonly EvaluatedResult[]): number => estimateBytes(columnTypes, rows.length,
+      (row, column) => rows[row]!.values[projectionValueKey(items[column]!)]);
+    const sortResults = (allRows: readonly EvaluatedResult[]): Promise<EvaluatedResult[]> => {
+      const sorted = Math.min(allRows.length, rowsToKeep ?? Infinity);
+      const allowed = limitPart('sort', sorted, () => estimateResultBytes(allRows) * sorted / allRows.length, joinSettings);
+      const rows = allowed === sorted ? allRows : allRows.slice(0, allowed);
       const readers = orderReaders ?? statement.orderBy.map((order, index) => (result: EvaluatedResult): unknown =>
         orderValue(order.expression, result, sourceTypes, index));
       return sortByKeys(rows, (result) => readers.map((read) => read(result)), statement.orderBy.map(orderComparator), rowsToKeep, control);
     };
     let totalsResult: EvaluatedResult | undefined;
     let grouping: GroupingResult | undefined;
+    if (grouped && countsGroupedRows) {
+      control.groupedRows = (control.groupedRows ?? 0) + Number(metadataCount ?? numberStatistics?.count ?? queryRows.length);
+    }
     if (numberStatistics !== undefined || metadataCount !== undefined || blockAggregates !== undefined) {
       validateGroupedItems(items, groupingKeyExpressions, sourceTypes);
       results = [{
@@ -8009,7 +8440,13 @@ export class ClickHouseEngine {
       } else if (statement.withTotals) {
         aggregateCalls.mergeEachGroup(grouping.groups);
       }
-      const groups = grouping.groups;
+      // A key that is constant makes a group even without rows, if the user wants that.
+      const hasConstantGroup = grouping.groups.length === 0 && queryRows.length === 0 && groupingExpressions.length > 0 && !hasGroupingSets &&
+        joinSettings?.get('empty_result_for_aggregation_by_constant_keys_on_empty_set') === false && !hidesEmptyResult &&
+        groupingExpressions.every(isConstantTableArgument);
+      const groups = hasConstantGroup ? [{ rows: [], activeKeyExpressions: new Set(groupingExpressions.map(expressionKey)) }]
+        : hidesEmptyResult ? grouping.groups.filter((group) => group.rows.length > 0) : grouping.groups;
+      if (groups.every((group) => group.rows.length === 0)) checkExpressions();
       const keyExpressions = new Set(groupingKeyExpressions.map(expressionKey));
       const groupingContexts = new Map<ReadonlySet<string>, GroupingEvaluationContext>();
       results = [];
@@ -8040,6 +8477,7 @@ export class ClickHouseEngine {
         results.push({ values, sourceRow, groupRows, groupingContext });
       }
     } else {
+      if (queryRows.length === 0) checkExpressions();
       const rowsWithWindows = usesWindow ? applyWindowFunctions(queryRows, windowFunctions, sourceTypes) : queryRows;
       // With ORDER BY and LIMIT most rows are never shown, so that only the values that decide the order are needed for them.
       if (rowsToKeep !== undefined && !usesWindow && items.every((item) => isPureExpression(item.expression))) {
@@ -8131,19 +8569,38 @@ export class ClickHouseEngine {
         truthy(evaluateResultExpression(qualify, result, sourceTypes)),
       );
     }
-    if (statement.distinct) results = distinctResults(results, items);
+    if (statement.distinct) {
+      results = distinctResults(results, items);
+      results = results.slice(0, limitPart('distinct', results.length, () => hashTableBytes(results.length), joinSettings));
+    }
 
     // Sorting keeps only the rows that LIMIT needs.
     let rowsBeforeLimit = results.length;
     if (statement.orderBy.length > 0) {
       results = await sortResults(results);
     }
-    if (statement.orderBy.some((item) => item.fill !== undefined)) {
-      results = applyOrderByFill(results, statement.orderBy, statement.interpolate, items, sourceTypes);
+    if (fillColumns.length > 0) {
+      if (limitBy !== undefined) results = applyLimitBy(results, limitBy, sourceTypes, statement.orderBy, items);
+      const prefixLength = this.querySettingContext.getStore()?.get('use_with_fill_by_sorting_prefix') === false
+        ? 0 : fillColumns[0]!.orderIndex;
+      const rows = fillRows(fillColumns, {
+        rows: results, keyOf: (row, { orderIndex }) => orderValue(statement.orderBy[orderIndex]!.expression, row, sourceTypes, orderIndex),
+        sameGroup: (left, right) => statement.orderBy.slice(0, prefixLength).every((order, index) =>
+          compareOrderValues(orderValue(order.expression, left, sourceTypes, index),
+            orderValue(order.expression, right, sourceTypes, index), order) === 0),
+        create: filledRowFactory(fillColumns, statement.orderBy, statement.interpolate, items, sourceTypes, prefixLength),
+      });
+      const { limit, offset = 0 } = statement;
+      const enough = limit === undefined || statement.limitRange !== undefined || statement.limitWithTies === true ||
+        !(limit >= 0 && offset >= 0 && Number.isInteger(limit) && Number.isInteger(offset)) ? Infinity : limit + offset;
+      results = [];
+      if (enough > 0) for (const row of rows) {
+        results.push(row);
+        if (results.length >= enough) break;
+        if (control.tick()) await control.pause();
+      }
       rowsBeforeLimit = results.length;
-      results = await sortResults(results);
-    }
-    if (limitBy !== undefined) {
+    } else if (limitBy !== undefined) {
       results = applyLimitBy(results, limitBy, sourceTypes, statement.orderBy, items);
       rowsBeforeLimit = results.length;
     }
@@ -8385,11 +8842,13 @@ export class ClickHouseEngine {
     alias: string | undefined,
     final: boolean,
     rewriteDistributed = true,
+    source = `${quoteIdentifier(database)}.${quoteIdentifier(table)}`,
   ): Promise<QuerySource> {
     const metadata = rewriteDistributed && read.mode === 'local' ? await this.distributedTable(database, table) : undefined;
     const remoteDatabase = metadata?.remoteDatabase ?? database;
     const remoteTable = metadata?.remoteTable ?? table;
-    const query = `SELECT * FROM ${quoteIdentifier(remoteDatabase)}.${quoteIdentifier(remoteTable)}${final ? ' FINAL' : ''}` +
+    const remoteSource = metadata === undefined ? source : `${quoteIdentifier(remoteDatabase)}.${quoteIdentifier(remoteTable)}`;
+    const query = `SELECT * FROM ${remoteSource}${final ? ' FINAL' : ''}` +
       `${this.viewSchemaAnalysis.getStore() === true ? ' LIMIT 0' : ''} FORMAT Native`;
     const shard = read.scope.cluster.shards[read.shardIndex]!;
     let lastError: unknown;
@@ -8409,6 +8868,74 @@ export class ClickHouseEngine {
       }
     }
     throw shardReadError(read.shardIndex + 1, `cluster ${read.scope.cluster.name}`, lastError);
+  }
+
+  /** Refuses to read a table without an index if the settings of the query demand one. */
+  private async checkIndexes(
+    source: QuerySource, filters: readonly Expression[], joins: readonly JoinClause[], settings: QuerySettings,
+  ): Promise<void> {
+    if (source.rows !== undefined || source.primaryKey === undefined || source.engine === undefined ||
+        await this.store.getVisibleRowCount(source.database, source.table) === 0n) return;
+    const identity = (expression: Expression): string => keyExpressionIdentity(expression, source);
+    const primaryKey = source.primaryKey.map((name): Expression => {
+      const definition = source.keyExpressions?.find((entry) => entry.column === name);
+      return definition === undefined ? { kind: 'identifier', name } : parseExpression(definition.expression);
+    });
+    // A filter for one side of `a.k = b.k` holds for the other side as well.
+    const equalities = joins.flatMap((join) => join.on === undefined ? [] : splitJoinConjunctions(join.on))
+      .filter((on): on is Extract<Expression, { kind: 'binary' }> => on.kind === 'binary' && on.operator === '=');
+    const sameValues = (keys: readonly Expression[]): Expression[] => keys.flatMap((key) => [key, ...equalities.flatMap(({ left, right }) =>
+      identity(left) === identity(key) ? [right] : identity(right) === identity(key) ? [left] : [])]);
+    checkIndexUsage({
+      primaryKey: sameValues(primaryKey), partitionKey: source.partitionExpressions?.map(({ expression }) => expression) ?? [],
+      skipIndexes: (source.skipIndexes ?? []).map((index) => ({
+        name: index.name, expression: index.expression === undefined ? { kind: 'identifier', name: index.column } : parseExpression(index.expression),
+      })),
+    }, filters, settings, {
+      identity, isConstant: isConstantTableArgument, isFalse: isConstantFalseFilter, name: expressionName,
+    });
+  }
+
+  /** Applies `additional_table_filters`: the table then has only the rows that its filter accepts. */
+  private async withTableFilter(
+    source: QuerySource, clause: Pick<JoinClause, 'database' | 'table' | 'alias' | 'final' | 'sample' | 'tableFunction' | 'subquery'>
+      | SelectStatement, statement: SelectStatement, defaultDatabase: string, cteScope: CteScope,
+  ): Promise<QuerySource> {
+    const settings = this.querySettingContext.getStore();
+    const filters = settings?.get('additional_table_filters');
+    if (filters === undefined || filters === '' || filters === '{}' || clause.table === undefined || clause.tableFunction !== undefined ||
+        clause.subquery !== undefined || clause.database === undefined && cteScope.has(clause.table)) return source;
+    const database = clause.database ?? defaultDatabase;
+    const names = [clause.alias, `${database}.${clause.table}`, ...(database === defaultDatabase ? [clause.table] : [])];
+    const filter = tableFilters(String(filters)).find(([name]) => names.includes(name))?.[1];
+    if (filter === undefined) return source;
+    const columns = mentionedColumns(source, queryIdentifiers([statement]));
+    const query: SelectStatement = {
+      kind: 'select', database, table: clause.table, joins: [], groupBy: [], orderBy: [], where: parseExpression(filter),
+      items: (columns.length === 0 ? source.columns.slice(0, 1) : columns).map(({ name }) => ({ expression: { kind: 'identifier', name } })),
+      ...(clause.final === true ? { final: true } : {}), ...(clause.sample === undefined ? {} : { sample: clause.sample }),
+    };
+    const unfiltered = new Map(settings);
+    unfiltered.delete('additional_table_filters');
+    const result = await this.runQuerySettings(unfiltered, () => this.select(query, database, undefined, true, new Map()));
+    return { ...querySourceFromResult(source.database, source.table, clause.alias, result), columns: source.columns,
+      ...(source.columnDefinitions === undefined ? {} : { columnDefinitions: source.columnDefinitions }) };
+  }
+
+  /** Applies the settings that choose from the rows that a whole query returns. */
+  private filteredQuery(original: SelectStatement): SelectStatement {
+    const { settings } = currentQuery();
+    const statement = applyResultSettings(original, settings);
+    const filter = String(settings.get('additional_result_filter') ?? '');
+    if (filter === '') return statement;
+    if (statement.withTotals === true) {
+      throw new ClickHouseError('NOT_IMPLEMENTED', 'additional_result_filter is not supported for queries WITH TOTALS');
+    }
+    const { format, ...query } = statement;
+    return {
+      kind: 'select', items: [{ expression: { kind: 'star' } }], table: 'subquery', subquery: query, joins: [], groupBy: [], orderBy: [],
+      where: parseExpression(filter), ...(format === undefined ? {} : { format }), settings: trailingSelectSettings(statement) ?? [],
+    };
   }
 
   private async resolveJoinSource(
@@ -8516,27 +9043,22 @@ export class ClickHouseEngine {
         if (tableFunction.kind === 'primes') {
           const range = await this.resolveNumbersTableFunction(
             { arguments: tableFunction.arguments, start: 0n, step: 1n }, defaultDatabase, cteScope);
-          return querySourceFromResult(defaultDatabase, 'primes', alias, {
+          const source = querySourceFromResult('_table_function', 'primes', alias, {
             columns: ['prime'], columnTypes: ['UInt64'], rows: primeRows(range), kind: 'rows',
           }, aliasColumns);
+          return { ...source, columns: withTableNames(source.columns) };
         }
         if (tableFunction.kind === 'generateRandom') {
           const { columns, options } = this.randomTableDefinition(tableFunction);
           if (aliasColumns !== undefined) throw new Error('generateRandom does not support column aliases');
-          const queryColumns: QueryColumn[] = [...columns];
-          for (const name of ['_table', '_database']) {
-            if (!queryColumns.some((column) => column.name === name)) queryColumns.push({ name, type: 'LowCardinality(String)', virtual: true });
-          }
+          const queryColumns = withTableNames(columns);
           return { database: '_table_function', table: 'generateRandom', qualifier: alias ?? 'generateRandom',
             hasAlias: alias !== undefined, final: false, columns: queryColumns, columnDefinitions: columns, randomTable: options };
         }
         if (tableFunction.kind === 'merge') {
           const merged = await this.mergeTableDefinition(tableFunction, defaultDatabase);
           if (aliasColumns !== undefined) throw new Error('merge does not support column aliases');
-          const columns: QueryColumn[] = [...merged.columns];
-          for (const name of ['_table', '_database']) {
-            if (!columns.some((column) => column.name === name)) columns.push({ name, type: 'LowCardinality(String)', virtual: true });
-          }
+          const columns = withTableNames(merged.columns);
           return {
             database: defaultDatabase, table: 'merge', qualifier: alias ?? 'merge', hasAlias: alias !== undefined,
             final, columns, columnDefinitions: merged.columns, mergeTables: merged.tables,
@@ -8558,6 +9080,7 @@ export class ClickHouseEngine {
         }
         if (tableFunction.kind === 'format') {
           const result = await this.loadFormatTable(tableFunction);
+          this.recordInlineRows(result.rows, result.columns.map((column) => column.name), result.columns.map((column) => column.type));
           return querySourceFromResult(defaultDatabase, 'format', alias, {
             columns: result.columns.map((column) => column.name),
             columnTypes: result.columns.map((column) => column.type), rows: result.rows, kind: 'rows',
@@ -8565,11 +9088,11 @@ export class ClickHouseEngine {
         }
         const remoteRead = this.remoteShardRead.getStore();
         if (remoteRead !== undefined && tableFunction.kind === 'cluster' && remoteRead.mode === 'local') {
-          return this.remoteShardSource(remoteRead, tableFunction.database, tableFunction.table, alias, final, false);
+          return this.remoteShardSource(remoteRead, tableFunction.database, tableFunction.table, alias, final, false, tableFunction.source?.text);
         }
         return this.remoteTableFunctionSource(tableFunction, alias, aliasColumns);
       }
-      return numbersSource(alias, await this.resolveNumbersTableFunction(tableFunction, defaultDatabase, cteScope));
+      return { ...numbersSource(alias, await this.resolveNumbersTableFunction(tableFunction, defaultDatabase, cteScope)), database: '_table_function' };
     }
     if (subquery !== undefined) {
       if (final) throw new Error('FINAL is not supported for derived query sources');
@@ -8637,7 +9160,8 @@ export class ClickHouseEngine {
     }
     if (resolvedDatabase === 'system') {
       if (final) throw new ClickHouseError('ILLEGAL_FINAL', `Storage ${systemCatalogTable(table)?.engine ?? 'System'} doesn't support FINAL.`);
-      return this.resolveSystemSource(table, alias, readingQuery);
+      const source = await this.resolveSystemSource(table, alias, readingQuery);
+      return { ...source, columns: withTableNames(source.columns) };
     }
     if (insertedSource !== undefined) {
       return {
@@ -8656,7 +9180,7 @@ export class ClickHouseEngine {
           rows: [], kind: 'rows',
         }, aliasColumns);
       }
-      const result = await this.evaluateView(view);
+      const result = await this.subqueryDepth.run(0, () => this.evaluateView(view));
       return querySourceFromResult(resolvedDatabase, table, alias, result);
     }
     const materializedView = await this.store.getMaterializedView(resolvedDatabase, table);
@@ -8676,21 +9200,14 @@ export class ClickHouseEngine {
       const source = await this.resolveSource(target.database, target.name, alias ?? table, final, undefined,
         undefined, undefined, target.database, cteScope);
       if (await this.store.getView(target.database, target.name) !== undefined) {
-        const columns = [...source.columns];
-        for (const name of ['_table', '_database']) {
-          if (!columns.some((column) => column.name === name)) columns.push({ name, type: 'LowCardinality(String)', virtual: true });
-        }
-        return { ...source, columns };
+        return { ...source, columns: withTableNames(source.columns) };
       }
       return source;
     }
     if (metadata.engine === 'Null') return { ...querySource(resolvedDatabase, metadata, alias, final), rows: [] };
     if (metadata.engine === 'GenerateRandom') {
       if (final) throw new Error('GenerateRandom tables do not support FINAL');
-      const columns: QueryColumn[] = [...readableTableColumns(metadata)];
-      for (const name of ['_table', '_database']) {
-        if (!columns.some((column) => column.name === name)) columns.push({ name, type: 'LowCardinality(String)', virtual: true });
-      }
+      const columns = withTableNames(readableTableColumns(metadata));
       return { database: resolvedDatabase, table, qualifier: alias ?? table, hasAlias: alias !== undefined,
         final: false, columns, columnDefinitions: metadata.columns, engine: 'GenerateRandom',
         randomTable: storedRandomTableOptions(metadata.randomTable!) };
@@ -8706,10 +9223,7 @@ export class ClickHouseEngine {
       const merged = await this.mergeTableDefinition(mergeFunctionFromDefinition(definition), resolvedDatabase, {
         exclude: { database: resolvedDatabase, name: table }, allowEmpty: true, skipColumnPrivilege: true,
       });
-      const columns: QueryColumn[] = [...readableTableColumns(metadata)];
-      for (const name of ['_table', '_database']) {
-        if (!columns.some((column) => column.name === name)) columns.push({ name, type: 'LowCardinality(String)', virtual: true });
-      }
+      const columns = withTableNames(readableTableColumns(metadata));
       return { database: resolvedDatabase, table, qualifier: alias ?? table, hasAlias: alias !== undefined,
         final, columns, columnDefinitions: metadata.columns, mergeTables: merged.tables };
     }
@@ -8816,6 +9330,7 @@ export class ClickHouseEngine {
     const resultRows = rows.map((row) => Object.fromEntries(columns.map((column, index) => [
       column, convertValuesTableValue(row[index]!.value, row[index]!.type, types[index]!),
     ])));
+    this.recordInlineRows(resultRows, columns, types);
     const blockSize = this.querySettingContext.getStore()?.get(BLOCK_SIZE_SETTING) as bigint | undefined ?? DEFAULT_BLOCK_SIZE;
     const extremes = this.querySettingContext.getStore()?.get('extremes') === true
       ? queryResultExtremes(columns, types, resultRows.length,
@@ -8886,7 +9401,7 @@ export class ClickHouseEngine {
     alias: string | undefined,
     aliasColumns: readonly string[] | undefined,
   ): Promise<QuerySource> {
-    const remoteTable = `${quoteIdentifier(tableFunction.database)}.${quoteIdentifier(tableFunction.table)}`;
+    const remoteTable = tableFunction.source?.text ?? `${quoteIdentifier(tableFunction.database)}.${quoteIdentifier(tableFunction.table)}`;
     const query = `SELECT * FROM ${remoteTable}${this.viewSchemaAnalysis.getStore() === true ? ' LIMIT 0' : ''} FORMAT Native`;
     const shards = this.remoteFunctionShards(tableFunction);
     const shardResults = await Promise.all(shards.map(async (shard, shardIndex) => {
@@ -8919,7 +9434,7 @@ export class ClickHouseEngine {
         }
       });
     }
-    return source;
+    return { ...source, columns: withTableNames(source.columns) };
   }
 
   private async resolveSystemSource(
@@ -8959,6 +9474,9 @@ export class ClickHouseEngine {
           min: setting.min, max: setting.max, disallowed_values: setting.disallowed_values, readonly: setting.readonly,
           type: setting.type, is_obsolete: setting.is_obsolete, tier: SETTING_TIERS[setting.tier] ?? 0,
         })));
+      case 'settings_changes':
+        return catalogQuerySource('system', table, alias, systemCatalogSchema(table)!,
+          settingsHistory().map(([type, version, changes]) => ({ type: type === 'Session' ? 0 : 1, version, changes })));
       case 'server_settings':
         return catalogQuerySource('system', table, alias, SYSTEM_SERVER_SETTINGS_SCHEMA, settingsCatalog('server').map((setting) => ({
           name: setting.name, value: setting.default, default: setting.default, changed: 0, description: setting.description,
@@ -9462,7 +9980,10 @@ export class ClickHouseEngine {
     if (result.columns.length !== expectedColumns && !singleTuple && !tupleArray && !tupleAsValue) {
       throw new ClickHouseError('NUMBER_OF_COLUMNS_DOESNT_MATCH', `Number of columns in section IN doesn't match. ${expectedColumns} at left, ${result.columns.length} at right`);
     }
-    const values = result.rows.flatMap((_row, rowIndex): Expression[] => {
+    checkSpillRatios(['set'], this.querySettingContext.getStore());
+    const size = limitPart('set', result.rows.length, () => hashTableBytes(result.rows.length), this.querySettingContext.getStore());
+    const setRows = size === result.rows.length ? result.rows : result.rows.slice(0, size);
+    const values = setRows.flatMap((_row, rowIndex): Expression[] => {
       if (tupleArray && arrayTupleType !== undefined) {
         const value = queryResultColumnValue(result, rowIndex, 0);
         if (!Array.isArray(value)) return [];
@@ -9526,6 +10047,10 @@ export class ClickHouseEngine {
     const isOuterColumn = (error: unknown): error is UnknownColumnError => error instanceof UnknownColumnError &&
       outer !== undefined && error.column.split('.').some((_part, index, parts) => outer.columns.has(parts.slice(0, index + 1).join('.')));
     if (!isOuterColumn(cause) || outer === undefined) throw cause;
+    if (['allow_correlated_subqueries', 'allow_experimental_correlated_subqueries'].some((name) => this.querySettingContext.getStore()?.get(name) === false)) {
+      throw new ClickHouseError('UNSUPPORTED_METHOD', `The subquery uses the column ${cause.column} of the query around it ` +
+        `(Enable 'allow_correlated_subqueries' setting to allow correlated subqueries execution)`);
+    }
     const exists = expression.kind === 'existsSubquery';
     const query = exists || expression.query.union !== undefined || expression.query.groupBy.length > 0 || !expression.query.items.some((item) =>
       containsAggregate(item.expression)) ? expression.query
@@ -9552,7 +10077,7 @@ export class ClickHouseEngine {
       const count = Math.max(1, combinations.rows.length);
       for (let row = 0; row < count; row += 1) {
         const outerValues = names.map((_name, index): ColumnValue => combinations.rows.length === 0
-          ? types[index] === undefined ? null : defaultValueForStorageType(types[index]!) as ColumnValue
+          ? types[index] === undefined ? null : blankValueForType(types[index]!)
           : queryResultColumnValue(combinations, row, index) as ColumnValue);
         const bound = substituteColumns(query, new Map(names.map((name, index) => [name, { kind: 'literal' as const, value: outerValues[index]!,
           ...(types[index] === undefined ? {} : { dataType: types[index] }) }])));
@@ -9570,7 +10095,7 @@ export class ClickHouseEngine {
           const scalar = scalarSubqueryValue(result, true);
           type ??= scalar.dataType;
           values.set(key, scalar.value ?? (scalar.dataType === undefined || isNullableType(scalar.dataType) ? null
-            : defaultValueForStorageType(scalar.dataType) as ColumnValue));
+            : blankValueForType(scalar.dataType)));
         }
       }
       if (missing !== undefined) {
@@ -9665,7 +10190,9 @@ export class ClickHouseEngine {
         };
       }
       case 'existsSubquery': {
-        const result = await this.selectSubquery(expression.query, defaultDatabase, cteScope)
+        // ClickHouse reads whether there is a row with a scalar subquery around this one.
+        const result = await this.subqueryDepth.run((this.subqueryDepth.getStore() ?? 0) + 1,
+          () => this.selectSubquery(expression.query, defaultDatabase, cteScope))
           .catch((error: unknown) => this.correlateSubquery(expression, error, defaultDatabase, cteScope));
         if (!('rows' in result)) return result;
         return {
@@ -9754,6 +10281,7 @@ export class ClickHouseEngine {
         if (constants === undefined && operandElements === undefined && values.some((value) => tupleExpressionElements(value) !== undefined)) {
           throw new Error('Tuple IN values require a tuple left operand');
         }
+        limitPart('set', values.length, () => hashTableBytes(values.length), this.querySettingContext.getStore());
         return { ...expression, operand, values, ...(constants === undefined ? {} : { constants }) };
       }
       case 'unary':
@@ -9795,6 +10323,8 @@ export class ClickHouseEngine {
           arguments: await Promise.all(expression.arguments.map((argument) =>
             this.resolveSubqueryExpression(argument, defaultDatabase, cteScope),
           )),
+          ...(expression.parameters === undefined ? {} : { parameters: await Promise.all(expression.parameters.map((parameter) =>
+            this.resolveSubqueryExpression(parameter, defaultDatabase, cteScope))) }),
         };
       }
       case 'lambda': {
@@ -9812,6 +10342,8 @@ export class ClickHouseEngine {
           arguments: await Promise.all(expression.arguments.map((argument) =>
             this.resolveSubqueryExpression(argument, defaultDatabase, cteScope),
           )),
+          ...(expression.parameters === undefined ? {} : { parameters: await Promise.all(expression.parameters.map((parameter) =>
+            this.resolveSubqueryExpression(parameter, defaultDatabase, cteScope))) }),
           partitionBy: await Promise.all(expression.partitionBy.map((item) =>
             this.resolveSubqueryExpression(item, defaultDatabase, cteScope),
           )),
@@ -9956,7 +10488,8 @@ export class ClickHouseEngine {
     const defaultMode = this.querySettingContext.getStore()?.get(UNION_DEFAULT_MODE) as UnionMode | '' | undefined;
     const modes = branches.map((branch): UnionMode => {
       if (branch.mode !== undefined) return branch.mode;
-      if ((branch.operator ?? 'UNION') !== 'UNION') return 'ALL';
+      const operator = branch.operator ?? 'UNION';
+      if (operator !== 'UNION') return setDefaultMode(operator, this.querySettingContext.getStore());
       if (defaultMode === 'ALL' || defaultMode === 'DISTINCT') return defaultMode;
       throw new Error('Expected ALL or DISTINCT after UNION. Set union_default_mode to choose a default');
     });
@@ -9964,9 +10497,10 @@ export class ClickHouseEngine {
       statement.unionHead ?? { ...statement, ctes: [], union: [] },
       ...branches.map(({ query }) => query),
     ];
-    const results = await Promise.all(queries.map((query) =>
+    // The parts of a UNION are as deep as the UNION.
+    const results = await this.subqueryDepth.run((this.subqueryDepth.getStore() ?? 1) - 1, () => Promise.all(queries.map((query) =>
       this.select(query, defaultDatabase, undefined, true, cteScope),
-    ));
+    )));
     const firstResult = results[0];
     if (firstResult === undefined) throw new Error('UNION requires at least one query');
     const columns = firstResult.columns;
@@ -10808,7 +11342,7 @@ function evaluateJoinGet(
   });
   const key = joinTableValueKey(values);
   const found = key === undefined ? undefined : data.index.get(key);
-  return found?.[column.name] ?? defaultValueForStorageType(
+  return found?.[column.name] ?? blankValueForType(
     call.name === 'joingetornull' ? nullableType(column.type) : column.type,
   );
 }
@@ -10956,23 +11490,29 @@ function querySource(
     if (!columns.some((column) => column.name === name)) columns.push({ name, type, virtual: true });
   };
   const hasParts = metadata.engine.endsWith('MergeTree');
-  if (metadata.engine !== 'Null') {
-    addVirtual('_database', 'LowCardinality(String)');
+  const hasSampleFactor = hasParts && !columns.some((column) => column.name === '_sample_factor');
+  const addTableNames = (): void => {
     addVirtual('_table', 'LowCardinality(String)');
-  }
+    addVirtual('_database', 'LowCardinality(String)');
+  };
   if (hasParts) {
-    addVirtual('_disk_name', 'LowCardinality(String)');
     const partitionTypes = partitionKeyTypes(metadata);
     for (const [name, type] of Object.entries(PART_VIRTUAL_COLUMNS)) {
+      if (name === '_part_offset') addVirtual('_sample_factor', 'Float64');
+      if (name === '_row_exists') {
+        addVirtual('_disk_name', 'LowCardinality(String)');
+        addVirtual('_distance', 'Float32');
+        addTableNames();
+      }
       if (name === '_partition_value') {
         if (partitionTypes.length > 0) addVirtual(name, tupleDataType(partitionTypes.map((field) => ({ type: field }))));
       } else {
         addVirtual(name, type);
       }
     }
+  } else if (metadata.engine !== 'Null') {
+    addTableNames();
   }
-  const hasSampleFactor = hasParts && !columns.some((column) => column.name === '_sample_factor');
-  if (hasSampleFactor) columns.push({ name: '_sample_factor', type: 'Float64', virtual: true });
   return {
     database,
     table: metadata.name,
@@ -11010,8 +11550,14 @@ function partitionExpressionsForTable(
   return elements.map((element, index) => ({ expression: element, type: types[index]! }));
 }
 
+/** Adds the columns with the name of the table and of its database, which a query can name but `*` leaves out. */
+function withTableNames(columns: readonly QueryColumn[]): readonly QueryColumn[] {
+  const names = ['_table', '_database'].filter((name) => !columns.some((column) => column.name === name));
+  return [...columns, ...names.map((name): QueryColumn => ({ name, type: 'LowCardinality(String)', virtual: true }))];
+}
+
 function isConstantVirtualColumn(name: string): boolean {
-  return name === '_sample_factor' || name === '_database' || name === '_table' || name === '_disk_name';
+  return ['_sample_factor', '_database', '_table', '_disk_name', '_distance'].includes(name);
 }
 
 function requiredPartVirtualColumns(source: QuerySource, needed: ReadonlySet<string>): string[] {
@@ -11033,6 +11579,7 @@ function sourceColumnValue(
     case '_database': return source.database;
     case '_table': return source.table;
     case '_disk_name': return 'default';
+    case '_distance': return 0;
     default: return row[column.name];
   }
 }
@@ -11592,7 +12139,7 @@ function quoteSqlString(value: string): string {
 function remoteFunctionShards(
   tableFunction: Extract<RemoteTableFunction, { readonly kind: 'remote' }>, nativePort: number,
 ): readonly RemoteShard[] {
-  const shards = remoteShardAddresses(tableFunction.address);
+  const shards = remoteShardAddresses(tableFunction.address, Number(currentQuery().settings.get('table_function_remote_max_addresses') ?? 1000));
   if (shards.length === 0) {
     throw new ClickHouseError('BAD_ARGUMENTS', 'Shard list is empty after parsing first argument');
   }
@@ -11901,6 +12448,21 @@ function expandWithExpressionAliases(
   const scope = new Map([...inherited].filter(([name]) => !expandingAliases.has(name)));
   for (const definition of allDefinitions) scope.set(definition.name, definition.expression);
   const activeExpansions = new Set([...expandingAliases].filter((name) => !localNames.has(name)));
+  // Parameters of an aggregate function are constants, which can be written as the alias of a selected constant.
+  const parameterScope = new Map([...statement.items.flatMap((item): (readonly [string, Expression])[] =>
+    item.alias !== undefined && (item.expression.kind === 'scalarSubquery' || isConstantTableArgument(item.expression))
+      ? [[item.alias, item.expression]] : []), ...scope]);
+  const resolveParameters = (
+    parameters: readonly Expression[] | undefined, bound: ReadonlySet<string>, active: ReadonlySet<string>,
+  ): { readonly parameters?: readonly Expression[] } => {
+    if (parameters === undefined) return {};
+    const resolve = (node: Expression): Expression => {
+      if (node.kind !== 'identifier') return mapExpressionChildren(node, resolve);
+      const definition = bound.has(node.name) || active.has(node.name) ? undefined : parameterScope.get(node.name);
+      return definition === undefined ? node : resolveExpression(definition, bound, new Set([...active, node.name]));
+    };
+    return { parameters: parameters.map(resolve) };
+  };
 
   const resolveExpression = (
     expression: Expression,
@@ -11931,6 +12493,7 @@ function expandWithExpressionAliases(
         return {
           ...expression,
           arguments: expression.arguments.map((argument) => resolveExpression(argument, bound, active)),
+          ...resolveParameters(expression.parameters, bound, active),
         };
       case 'lambda': {
         const nestedBound = new Set(bound);
@@ -11969,6 +12532,7 @@ function expandWithExpressionAliases(
         return {
           ...expression,
           arguments: expression.arguments.map((argument) => resolveExpression(argument, bound, active)),
+          ...resolveParameters(expression.parameters, bound, active),
           partitionBy: expression.partitionBy.map((item) => resolveExpression(item, bound, active)),
           orderBy: expression.orderBy.map((item) => ({
             ...item,
@@ -12417,6 +12981,15 @@ function queryReferencesCte(
   return found;
 }
 
+/** What EXCEPT or INTERSECT does with duplicate rows when the query does not say it. */
+function setDefaultMode(operator: 'INTERSECT' | 'EXCEPT', settings: ReadonlyMap<string, QuerySettingValue> | undefined): UnionMode {
+  const setting = `${operator.toLowerCase()}_default_mode`;
+  const mode = settings?.get(setting) ?? 'ALL';
+  if (mode === 'ALL' || mode === 'DISTINCT') return mode;
+  throw new ClickHouseError('EXPECTED_ALL_OR_DISTINCT', `Expected ALL or DISTINCT after ${operator}. Write \`${operator} ALL\` to keep ` +
+    `duplicate rows or \`${operator} DISTINCT\` to remove them, or set \`${setting}\` to choose what a bare ${operator} means`);
+}
+
 function recursiveCteParts(
   binding: ScopedCteBinding, name: string, visible: ReadonlyMap<string, ScopedCteBinding>,
   defaultMode: QuerySettingValue | undefined,
@@ -12536,8 +13109,8 @@ function numbersSource(alias: string | undefined, tableFunction: NumbersTableFun
     qualifier: alias ?? table,
     hasAlias: alias !== undefined,
     final: false,
-    columns: zeros ? SYSTEM_ZEROS_SCHEMA : table === 'generate_series'
-      ? [{ name: 'generate_series', type: 'UInt64' }] : SYSTEM_NUMBERS_SCHEMA,
+    columns: withTableNames(zeros ? SYSTEM_ZEROS_SCHEMA : table === 'generate_series'
+      ? [{ name: 'generate_series', type: 'UInt64' }] : SYSTEM_NUMBERS_SCHEMA),
     tableFunction,
   };
 }
@@ -12682,10 +13255,42 @@ function assertUniqueSourceQualifiers(sources: readonly QuerySource[]): void {
   const seen = new Set<string>();
   for (const source of sources) {
     if (seen.has(source.qualifier)) {
-      throw new Error(`Duplicate table qualifier ${source.qualifier}`);
+      if (source.hasAlias || source.rows === undefined && source.tableFunction === undefined && source.engine !== undefined) {
+        throw new Error(`Duplicate table qualifier ${source.qualifier}`);
+      }
+      throw new ClickHouseError('ALIAS_REQUIRED', `No alias for subquery or table function ${source.qualifier} in JOIN ` +
+        '(set joined_subquery_requires_alias = 0 to disable restriction)');
     }
     seen.add(source.qualifier);
   }
+}
+
+/** Gives sources without an alias different names, so that a JOIN can tell them apart. */
+function nameSources(sources: QuerySource[]): void {
+  const seen = new Set<string>();
+  sources.forEach((source, index) => {
+    if (seen.has(source.qualifier) && !source.hasAlias) sources[index] = { ...source, qualifier: `${source.qualifier}_${index + 1}` };
+    seen.add(sources[index]!.qualifier);
+  });
+}
+
+/** The conditions for tables in the value of `additional_table_filters`, such as `{'default.t': 'x > 1'}`. */
+function tableFilters(text: string): readonly (readonly [string, string])[] {
+  const value = evaluate(parseExpression(text), {}, [], new Map());
+  if (!Array.isArray(value)) throw new ClickHouseError('BAD_ARGUMENTS', 'Setting additional_table_filters must be a map of tables and filters');
+  return value.map((entry: unknown) => {
+    if (!Array.isArray(entry) || typeof entry[0] !== 'string' || typeof entry[1] !== 'string') {
+      throw new ClickHouseError('BAD_ARGUMENTS', 'Setting additional_table_filters must be a map of tables and filters');
+    }
+    return [entry[0], entry[1]] as const;
+  });
+}
+
+/** The columns of a table that a query names. Without a list of names these are all but the virtual ones. */
+function mentionedColumns(source: QuerySource, identifiers: ReadonlySet<string> | undefined): readonly QueryColumn[] {
+  if (identifiers === undefined) return source.columns.filter((column) => column.virtual !== true);
+  const mentioned = [...identifiers].map((identifier) => `.${identifier}.`);
+  return source.columns.filter(({ name, virtual }) => virtual !== true && mentioned.some((identifier) => identifier.includes(`.${name}.`)));
 }
 
 function validateJoinTableSources(
@@ -12725,7 +13330,8 @@ function resolveNaturalJoins(
   for (let joinIndex = 0; joinIndex < joins.length; joinIndex += 1) {
     const join = joins[joinIndex]!;
     if (join.implicitStrictness && defaultStrictness === '') {
-      throw new Error('Expected ANY or ALL in JOIN because join_default_strictness is empty');
+      throw new ClickHouseError('EXPECTED_ALL_OR_ANY',
+        "Expected ANY or ALL in JOIN section, because setting (join_default_strictness) is empty");
     }
     let resolvedJoin = join.implicitStrictness ? { ...join, strictness: defaultStrictness as 'ALL' | 'ANY' } : join;
     if (resolvedJoin.strictness === 'ANY' && resolvedJoin.type === 'FULL' && !legacyAny) {
@@ -12977,8 +13583,7 @@ function nullableJoinOutputType(type: DataType): DataType {
 }
 
 function computeNullableJoinOutputType(type: DataType): DataType {
-  if (isArrayDataType(type) || isMapDataType(type) || isTupleDataType(type) ||
-      isAggregateFunctionDataType(type)) return type;
+  if (isArrayDataType(type) || isMapDataType(type) || isAggregateFunctionDataType(type)) return type;
   return nullableType(type);
 }
 
@@ -13291,6 +13896,16 @@ function computeDisplayDataTypeName(type: DataType): string {
   }).join(',\n')})`;
 }
 
+/** Checks a clause made from calls of the function arrayJoin. */
+function checkArrayJoinFunction(clause: ArrayJoinClause, sourceTypes: ReadonlyMap<string, DataType>): void {
+  for (const { expression } of clause.items) {
+    const type = inferExpressionType(expression, sourceTypes);
+    if (type === undefined || !isArrayDataType(type) && !isMapDataType(type)) {
+      throw new ClickHouseError('ILLEGAL_TYPE_OF_ARGUMENT', 'Argument for function arrayJoin must be Array or Map');
+    }
+  }
+}
+
 function extendArrayJoinColumnTypes(
   clause: ArrayJoinClause,
   sourceTypes: ReadonlyMap<string, DataType>,
@@ -13299,7 +13914,8 @@ function extendArrayJoinColumnTypes(
   for (const item of clause.items) {
     const arrayType = inferExpressionType(item.expression, sourceTypes);
     if (arrayType === undefined || (!isArrayDataType(arrayType) && !isMapDataType(arrayType))) {
-      throw new Error(`ARRAY JOIN expression ${expressionName(item.expression)} must have an Array or Map type`);
+      throw new ClickHouseError('TYPE_MISMATCH',
+        `ARRAY JOIN requires expression ${expressionName(item.expression)} with Array or Map type. Actual: ${arrayType ?? 'unknown'}`);
     }
     const elementType = isMapDataType(arrayType)
       ? tupleDataType(mapKeyValueDataTypes(arrayType).map((type, index) => ({ name: index === 0 ? 'keys' : 'values', type })))
@@ -13307,6 +13923,13 @@ function extendArrayJoinColumnTypes(
     for (const name of arrayJoinResultKeys(item, sourceTypes.keys())) types.set(name, elementType);
   }
   return types;
+}
+
+/** An expression with the type that the given one has, but without the function arrayJoin. */
+function withoutArrayJoin(expression: Expression): Expression {
+  const mapped = mapExpressionChildren(expression, withoutArrayJoin);
+  return mapped.kind === 'function' && mapped.name === 'arrayjoin'
+    ? { kind: 'function', name: 'arrayelement', arguments: [...mapped.arguments, { kind: 'literal', value: 1 }] } : mapped;
 }
 
 /** ARRAY JOIN of a Nested name joins all its columns. */
@@ -13392,15 +14015,27 @@ function expandSelectItems(
   sources: readonly QuerySource[],
   usingNames: ReadonlySet<string>,
   usingOwners: UsingOwners,
+  byName = false,
 ): SelectItem[] {
   const expanded: SelectItem[] = [];
   const firstSource = new Map<string, number>();
   const shared = new Set<string>();
+  // COLUMNS also finds the columns that * leaves out.
+  const showsVirtual = !byName && expressionSetting('asterisk_include_virtual_columns') === true;
+  const hiddenKinds = byName ? [] : [
+    ...(expressionSetting('asterisk_include_materialized_columns') === true ? [] : ['MATERIALIZED']),
+    ...(expressionSetting('asterisk_include_alias_columns') === true ? [] : ['ALIAS']),
+  ];
   const visibleColumns = new Map(sources.map((source) => {
-    const computedColumns = new Set(source.columnDefinitions
-      ?.filter((column) => column.defaultKind === 'MATERIALIZED' || column.defaultKind === 'ALIAS')
+    const hidden = new Set(source.columnDefinitions
+      ?.filter((column) => column.defaultKind !== undefined && hiddenKinds.includes(column.defaultKind))
       .map((column) => column.name) ?? []);
-    return [source, source.columns.filter((column) => !column.virtual && !computedColumns.has(column.name))] as const;
+    const computed = new Set(source.columnDefinitions?.filter((column) => column.defaultKind === 'ALIAS').map((column) => column.name) ?? []);
+    const shown = source.columns.filter((column) => (showsVirtual || !column.virtual) && !hidden.has(column.name));
+    const position = (column: (typeof shown)[number]): number => column.virtual ? 2 : computed.has(column.name) ? 1 : 0;
+    const positions = new Map(source.columnDefinitions?.map((column, index) => [column.name, index]) ?? []);
+    return [source, computed.size === 0 && positions.size === 0 ? shown : [...shown].sort((left, right) => position(left) - position(right) ||
+      (positions.get(left.name) ?? 0) - (positions.get(right.name) ?? 0))] as const;
   }));
   for (const [index, source] of sources.entries()) {
     for (const column of source.columns) {
@@ -13408,10 +14043,13 @@ function expandSelectItems(
       else shared.add(column.name);
     }
   }
+  const prefersLeft = expressionSetting('single_join_prefer_left_table') !== false;
+  const qualifiesAll = expressionSetting('analyzer_compatibility_multiple_joins_qualify_column_names') === true;
   const columnName = (sourceIndex: number, name: string, star: boolean): string => {
-    // With two tables only the columns of the second one ever need the name of their table.
-    if (sources.length > 2) return shared.has(name) ? `${sources[sourceIndex]!.qualifier}.${name}` : name;
+    if (sources.length > 2) return shared.has(name) || qualifiesAll ? `${sources[sourceIndex]!.qualifier}.${name}` : name;
     const owners = usingOwners.get(name);
+    // With two tables only the columns of the second one need the name of their table, unless a setting changes that.
+    if (!prefersLeft && sources.length === 2 && owners === undefined && shared.has(name)) return `${sources[sourceIndex]!.qualifier}.${name}`;
     if (firstSource.get(name) === sourceIndex && (star || owners === undefined || owners.includes(sourceIndex))) return name;
     return `${sources[sourceIndex]!.qualifier}.${name}`;
   };
@@ -13430,8 +14068,9 @@ function expandSelectItems(
     return undefined;
   };
   const resultName = (name: string): string => identifierName(name) ?? name;
-  const matchedColumns = (matcher: Expression): Expression[] =>
-    expandSelectItems([{ expression: matcher }], sources, usingNames, usingOwners).map((item) => item.expression);
+  const matchedItems = (matcher: Expression): SelectItem[] => expandSelectItems([{ expression: matcher,
+    ...(matcher.kind === 'function' && matcher.modifiers !== undefined ? { modifiers: matcher.modifiers } : {}) }], sources, usingNames, usingOwners);
+  const matchedColumns = (matcher: Expression): Expression[] => matchedItems(matcher).map((item) => item.expression);
   const expandArguments = (values: readonly Expression[]): Expression[] => values.flatMap((value) =>
     isColumnMatcher(value) ? matchedColumns(value) : [expandMatchers(value)]);
   /** Replaces `*` and COLUMNS(...) inside a call by the columns that they stand for. */
@@ -13442,7 +14081,7 @@ function expandSelectItems(
         const args = expandArguments(expression.arguments);
         if (expression.argumentNames !== undefined) {
           const names = expression.arguments.flatMap((argument, index) => isColumnMatcher(argument)
-            ? expandSelectItems([{ expression: argument }], sources, usingNames, usingOwners).map(selectSourceColumnName)
+            ? matchedItems(argument).map(selectSourceColumnName)
             : [argument.kind === 'identifier' && expression.argumentNames![index] === argument.name
               ? resultName(argument.name) : expression.argumentNames![index]!]);
           return { ...expression, arguments: args, argumentNames: names };
@@ -13455,13 +14094,16 @@ function expandSelectItems(
         return elements.length === expression.elements.length && elements.every((value, index) => value === expression.elements[index])
           ? expression : { ...expression, elements };
       }
-      case 'binary': {
-        const [left, right] = [expandArguments([expression.left]), expandArguments([expression.right])];
-        if (left.length !== 1 || right.length !== 1) throw new Error('A column matcher must match one column here');
-        return left[0] === expression.left && right[0] === expression.right ? expression : { ...expression, left: left[0]!, right: right[0]! };
-      }
-      default: return expression;
+      case 'windowFunction': return !containsColumnMatcher(expression) ? expression : mapExpressionChildren({ ...expression,
+        arguments: expandArguments(expression.arguments), partitionBy: expandArguments(expression.partitionBy) }, expandOne);
+      default: return containsColumnMatcher(expression) ? mapExpressionChildren(expression, expandOne) : expression;
     }
+  };
+  const expandOne = (expression: Expression): Expression => {
+    if (!isColumnMatcher(expression)) return expandMatchers(expression);
+    const columns = matchedColumns(expression);
+    if (columns.length !== 1) throw new Error('A column matcher must match one column here');
+    return columns[0]!;
   };
   for (const original of items) {
     const isColumnsSelector = original.expression.kind === 'function' && original.expression.name === 'columns';
@@ -13470,7 +14112,7 @@ function expandSelectItems(
       const item = expression === original.expression ? original : {
         ...original, expression, columnName: (identifier?: (name: string) => string) => expressionColumnName(expression, identifier),
       };
-      const outputName = item.alias !== undefined ? undefined : item.columnName !== undefined ? item.columnName(resultName)
+      const outputName = item.alias !== undefined || item.outputName !== undefined ? undefined : item.columnName !== undefined ? item.columnName(resultName)
         : item.expression.kind === 'identifier' ? resultName(item.expression.name) : undefined;
       expanded.push(outputName === undefined ? item : { ...item, outputName });
       continue;
@@ -13483,8 +14125,10 @@ function expandSelectItems(
       const table = selector.arguments.find((argument) => argument.kind === 'star');
       const args = selector.arguments.filter((argument) => argument !== table);
       const [first] = args;
-      const available = expandSelectItems([{ expression: table ?? { kind: 'star' } }], sources, usingNames, usingOwners);
-      if (args.length === 1 && first?.kind === 'literal' && typeof first.value === 'string') {
+      const available = expandSelectItems([{ expression: table ?? { kind: 'star' } }], sources, usingNames, usingOwners, args.length > 0);
+      if (args.length === 0 && table !== undefined) {
+        candidates = available;
+      } else if (args.length === 1 && first?.kind === 'literal' && typeof first.value === 'string') {
         const pattern = columnPattern(first.value);
         candidates = available.filter((candidate) => pattern.test(selectSourceColumnName(candidate)));
         if (candidates.length === 0 && items.length === 1) {
@@ -13535,6 +14179,55 @@ function expandSelectItems(
 
 function isColumnMatcher(expression: Expression): boolean {
   return expression.kind === 'star' || expression.kind === 'function' && expression.name === 'columns';
+}
+
+/** Whether `*` or COLUMNS(...) stands for columns somewhere in an expression. The star of count(*) does not. */
+function containsColumnMatcher(expression: Expression): boolean {
+  if (isColumnMatcher(expression)) return true;
+  if ((expression.kind === 'function' || expression.kind === 'windowFunction') && /^count(?:if)?$/.test(expression.name) &&
+      expression.arguments[0]?.kind === 'star') return false;
+  let found = false;
+  mapExpressionChildren(expression, (child) => {
+    if (!found) found = containsColumnMatcher(child);
+    return child;
+  });
+  return found;
+}
+
+/** Replaces the column matchers outside of the SELECT list. */
+function expandClauseMatchers(statement: SelectStatement, expandItems: (items: readonly SelectItem[]) => SelectItem[]): SelectStatement {
+  let changed = false;
+  const list = (expressions: readonly Expression[]): readonly Expression[] => {
+    if (!expressions.some(containsColumnMatcher)) return expressions;
+    changed = true;
+    return expandItems(expressions.map((expression) => ({ expression,
+      ...(expression.kind === 'function' && expression.modifiers !== undefined ? { modifiers: expression.modifiers } : {}) })))
+      .map((item) => item.expression);
+  };
+  const one = (expression: Expression): Expression => {
+    const expanded = list([expression]);
+    if (expanded.length !== 1) throw new ClickHouseError('BAD_ARGUMENTS', 'A column matcher must match one column here');
+    return expanded[0]!;
+  };
+  const { limitBy, groupingSets, prewhere, where, having, qualify, windows } = statement;
+  const result: SelectStatement = {
+    ...statement,
+    groupBy: list(statement.groupBy),
+    orderBy: statement.orderBy.map((item) => {
+      if (isColumnMatcher(item.expression) && list([item.expression]).length !== 1) {
+        throw new ClickHouseError('NOT_IMPLEMENTED', 'Expression ORDER BY * is not supported, matcher expression can only contain single column.');
+      }
+      return { ...item, expression: one(item.expression) };
+    }),
+    ...(groupingSets === undefined ? {} : { groupingSets: groupingSets.map(list) }),
+    ...(limitBy === undefined ? {} : { limitBy: { ...limitBy, expressions: list(limitBy.expressions) } }),
+    ...(prewhere === undefined ? {} : { prewhere: one(prewhere) }),
+    ...(where === undefined ? {} : { where: one(where) }),
+    ...(having === undefined ? {} : { having: one(having) }),
+    ...(qualify === undefined ? {} : { qualify: one(qualify) }),
+    ...(windows === undefined ? {} : { windows: windows.map((window) => ({ ...window, partitionBy: list(window.partitionBy) })) }),
+  };
+  return changed ? result : statement;
 }
 
 function columnPattern(pattern: string): RegExp {
@@ -13678,7 +14371,14 @@ async function joinSources(
   for (let joinIndex = startIndex; joinIndex < joins.length; joinIndex += 1) {
     const join = joins[joinIndex]!;
     const rightSource = sources[joinIndex + 1]!;
-    const rightRows = sourceRows[joinIndex + 1]!;
+    let rightRows = sourceRows[joinIndex + 1]!;
+    if (join.type !== 'CROSS') {
+      const allRows = rightRows;
+      const size = limitPart('join', allRows.length, () => 2 * hashTableBytes(allRows.length) + estimateBytes(
+        rightSource.columns.map((column) => column.type), allRows.length, (row, column) => allRows[row]![rightSource.columns[column]!.name],
+      ), control.settings);
+      if (size !== allRows.length) rightRows = allRows.slice(0, size);
+    }
     const leftSources = sources.slice(0, joinIndex + 1);
     const currentSources = sources.slice(0, joinIndex + 2);
     const currentSourceIndexes = new Set([...visibleSourceIndexes, joinIndex + 1]);
@@ -15101,13 +15801,12 @@ function defaultValueForType(type: DataType | undefined): ColumnValue {
   if (isMapDataType(type)) return [];
   if (isTupleDataType(type)) return tupleFields(type).map((field) => defaultValueForType(field.type));
   const base = baseDataType(type);
-  if (base === 'JSON') return defaultValueForStorageType(type);
+  if (base === 'JSON') return blankValueForType(type);
   if (isDynamicIntegerType(base)) return 0n;
   if (isFixedStringDataType(base)) return Buffer.alloc(fixedStringLength(base));
   switch (base) {
     case 'String': return '';
     case 'Bool': return false;
-    case 'Date32': return -25_567;
     case 'Enum8':
     case 'Enum16': return enumDefaultValue(type);
     case 'Nothing': return null;
@@ -15577,7 +16276,7 @@ function defaultWindowValue(
   columnTypes: ReadonlyMap<string, DataType>,
 ): unknown {
   const type = inferExpressionType(expression, columnTypes);
-  return type === undefined ? null : defaultValueForStorageType(type);
+  return type === undefined ? null : blankValueForType(type);
 }
 
 function windowOffset(
@@ -15969,13 +16668,16 @@ function calendarConstructorArguments(
     if (!isConstantTableArgument(args[7])) throw new Error(name + ' expects constant precision');
     const value = evaluate(args[7], {}, [], columns);
     precision = value === null ? 0 : Math.trunc(decimalOperandAsNumber(value, known[7]));
-    if (!Number.isInteger(precision) || precision < 0 || precision > 9) throw new Error('Invalid ' + name + ' precision');
+    if (!Number.isInteger(precision) || precision < 0 || precision > 9) {
+      throw new ClickHouseError('ARGUMENT_OUT_OF_BOUND', "Argument 'precision' for function makeDateTime64 must be in range [0, 9]");
+    }
   }
   const zoneIndex = date ? -1 : wide ? 8 : 6;
   let zone: string | undefined;
   if (zoneIndex >= 0 && args[zoneIndex] !== undefined) {
     const argument = args[zoneIndex]!;
-    if (baseDataType(known[zoneIndex]!) !== 'String' || !isConstantTableArgument(argument)) {
+    if (!isConstantTableArgument(argument)) throw nonConstantArgument(name, zoneIndex);
+    if (baseDataType(known[zoneIndex]!) !== 'String') {
       throw new Error(name + ' expects a constant String time zone');
     }
     const value = evaluate(argument, {}, [], columns);
@@ -15991,7 +16693,7 @@ function calendarConstructorArguments(
   if (!wide && known.some(isLowCardinalityDataType)) {
     const dynamic = args.flatMap((argument, index) => isConstantTableArgument(argument) ? [] : [index]);
     if (dynamic.length === 0 || dynamic.length === 1 && isLowCardinalityDataType(known[dynamic[0]!]!)) {
-      type = lowCardinalityDataType(type as Parameters<typeof lowCardinalityDataType>[0]);
+      type = lowCardinalityIfAllowed(type);
     }
   }
   return { type, precision, ...(zone === undefined ? {} : { zone }) };
@@ -16021,7 +16723,9 @@ function currentTimeArguments(
         !isConstantTableArgument(args[0])) throw new Error(name + ' expects a constant integer scale');
     const value = evaluate(args[0], {}, [], columns);
     precision = Number(BigInt.asUintN(32, BigInt(value as number | bigint | boolean | null ?? 0)));
-    if (precision > 9) throw new Error('DateTime64 scale exceeds 9');
+    if (precision > 9) {
+      throw new ClickHouseError('ARGUMENT_OUT_OF_BOUND', `Scale ${precision} is too large for DateTime64. Maximum is up to nanoseconds (9)`);
+    }
   }
   const zoneIndex = wide ? 1 : 0;
   const zoneArg = args[zoneIndex];
@@ -16036,7 +16740,7 @@ function currentTimeArguments(
       throw new Error(name + ' expects a String or FixedString time zone');
     }
     if (!constant) {
-      if (!allow || name === 'nowinblock64') throw new Error(name + ' expects a constant time zone');
+      if (!allow || name === 'nowinblock64') throw nonConstantTimeZone(expressionName(zoneArg));
     } else {
       const value = evaluate(zoneArg, {}, [], columns);
       if (value !== null) {
@@ -16115,7 +16819,7 @@ function calendarChangeArguments(
     const dynamic = args.flatMap((argument, index) => isConstantTableArgument(argument) ? [] : [index]);
     if (dynamic.length === 0 || dynamic.length === 1 &&
         isLowCardinalityDataType(dynamic[0] === 0 ? input : replacement)) {
-      type = lowCardinalityDataType(type as Parameters<typeof lowCardinalityDataType>[0]);
+      type = lowCardinalityIfAllowed(type);
     }
   }
   return { input, type };
@@ -16123,7 +16827,7 @@ function calendarChangeArguments(
 
 function timeSlotArguments(
   args: readonly Expression[], columns: ReadonlyMap<string, DataType>, hasParameters: boolean,
-): { readonly type: DataType; readonly precision: number } {
+): { readonly type: DataType; readonly precision: number; readonly isWide?: boolean } {
   if (hasParameters || args.length < 1 || args.length > 2) throw new Error('timeSlot expects a timestamp and optional time zone');
   const types = args.map((argument) => calendarArgumentType(argument, columns));
   if (types.includes('Nullable(Nothing)')) return { type: 'Nullable(Nothing)', precision: 0 };
@@ -16133,21 +16837,25 @@ function timeSlotArguments(
   let zone = timeZoneOf(input);
   if (args[1] !== undefined) {
     const type = types[1];
-    if (type === undefined || isArrayDataType(type) || baseDataType(type) !== 'String' ||
-        !isConstantTableArgument(args[1])) throw new Error('timeSlot expects a constant String time zone');
+    if (type === undefined || isArrayDataType(type) || baseDataType(type) !== 'String') {
+      throw new Error('timeSlot expects a constant String time zone');
+    }
+    if (!isConstantTableArgument(args[1])) throw nonConstantTimeZone(expressionName(args[1]));
     const value = evaluate(args[1], {}, [], columns);
-    if (typeof value !== 'string' || !isClickHouseTimeZone(value)) throw new Error('Invalid timeSlot time zone');
-    zone = value;
+    if (typeof value !== 'string') throw new Error('Invalid timeSlot time zone');
+    zone = requireTimeZone(value);
   }
-  let type: DataType = zone === undefined ? 'DateTime' : ("DateTime('" + zone + "')") as DataType;
+  const precision = dateTime64PrecisionOf(input);
+  const isWide = precision !== undefined && expressionSetting('enable_extended_results_for_datetime_functions') === true;
+  let type: DataType = isWide ? `DateTime64(${precision}${zone === undefined ? '' : `, '${zone}'`})` as DataType : zone === undefined ? 'DateTime' : ("DateTime('" + zone + "')") as DataType;
   if (types.some(isNullableValueType)) type = nullableType(type);
   if (types.some((value) => value !== undefined && isLowCardinalityDataType(value))) {
     const dynamic = args.flatMap((argument, index) => isConstantTableArgument(argument) ? [] : [index]);
     if (dynamic.length === 0 || dynamic.length === 1 && isLowCardinalityDataType(types[dynamic[0]!]!)) {
-      type = lowCardinalityDataType(type as Parameters<typeof lowCardinalityDataType>[0]);
+      type = lowCardinalityIfAllowed(type);
     }
   }
-  return { type, precision: dateTime64PrecisionOf(input) ?? 0 };
+  return { type, precision: precision ?? 0, isWide };
 }
 
 function timeSlotsArguments(
@@ -16176,12 +16884,15 @@ function timeSlotsArguments(
   if (args[2] !== undefined) {
     const type = types[2]!;
     const sizeDecimal = decimalTypeInfo(type);
-    if (!isConstantTableArgument(args[2]) || (wide ? sizeDecimal?.width !== 64 :
+    if (!isConstantTableArgument(args[2])) throw nonConstantArgument('timeslots', 2);
+    if ((wide ? sizeDecimal?.width !== 64 :
       !/^UInt(?:8|16|32|64)$/.test(baseDataType(type)))) throw new Error('Invalid timeSlots size');
     sizeScale = wide ? sizeDecimal!.scale : 0;
     const value = evaluate(args[2], {}, [], columns);
     size = value === null ? 0n : BigInt(value as number | bigint);
-    if (wide ? size <= 0n : BigInt.asUintN(32, size) === 0n) throw new Error('Time slot size must be positive');
+    if (wide ? size <= 0n : BigInt.asUintN(32, size) === 0n) {
+      throw new ClickHouseError('ILLEGAL_COLUMN', 'Third argument for function timeSlots must be greater than zero');
+    }
   }
   const resultScale = Math.max(startScale, durationScale, sizeScale);
   if (resultScale > 9) throw new Error('timeSlots precision exceeds DateTime64 precision');
@@ -16206,7 +16917,7 @@ function calendarIntervalFunctionArguments(
   if (!isLowCardinalityDataType(type) && (isLowCardinalityDataType(input) || isLowCardinalityDataType(offset))) {
     const dynamic = [args[0]!, interval].flatMap((argument, index) => isConstantTableArgument(argument) ? [] : [index]);
     if (dynamic.length === 0 || dynamic.length === 1 && isLowCardinalityDataType(dynamic[0] === 0 ? input : offset)) {
-      type = lowCardinalityDataType(type as Parameters<typeof lowCardinalityDataType>[0]);
+      type = lowCardinalityIfAllowed(type);
     }
   }
   return { type, operation, input };
@@ -16230,8 +16941,10 @@ function dateTruncArguments(
   const zoneArg = args[2];
   const zoneType = zoneArg === undefined ? undefined : inferExpressionType(zoneArg, columns);
   if (zoneArg !== undefined && (zoneType === undefined ||
-      zoneType !== 'Nullable(Nothing)' && comparisonStructureType(zoneType) !== 'String' ||
-      !isConstantTableArgument(zoneArg))) throw new Error('dateTrunc expects a constant String time zone');
+      zoneType !== 'Nullable(Nothing)' && comparisonStructureType(zoneType) !== 'String')) {
+    throw new Error('dateTrunc expects a constant String time zone');
+  }
+  if (zoneArg !== undefined && !isConstantTableArgument(zoneArg)) throw nonConstantTimeZone(expressionName(zoneArg));
   const legacy = Number(expressionSettings.getStore()?.settings.get('function_date_trunc_return_type_behavior') ?? 0) !== 0;
   if (input === 'Nullable(Nothing)' || zoneType === 'Nullable(Nothing)') {
     return { input, unit, legacy, type: 'Nullable(Nothing)', nullArgument: true };
@@ -16243,7 +16956,7 @@ function dateTruncArguments(
   if (!isLowCardinalityDataType(type) && isConstantTableArgument(args[1]!) &&
       (unitType !== undefined && isLowCardinalityDataType(unitType) ||
        zoneType !== undefined && isLowCardinalityDataType(zoneType))) {
-    type = lowCardinalityDataType(type as Parameters<typeof lowCardinalityDataType>[0]);
+    type = lowCardinalityIfAllowed(type);
   }
   return { input, unit, ...(zone === undefined ? {} : { zone }), legacy, type, nullArgument: zoneValue === null };
 }
@@ -16253,29 +16966,33 @@ function calendarBucketArguments(
   columnTypes: ReadonlyMap<string, DataType>,
 ): { readonly type: DataType; readonly input: DataType; readonly unit: CalendarUnit;
      readonly origin: DataType | undefined; readonly zone: string | undefined } | undefined {
-  if (args.length < 2 || args.length > 4 || !isConstantCalendarArgument(args[1]!)) return undefined;
+  if (args.length < 2 || args.length > 4) return undefined;
   const unit = intervalUnitForExpression(args[1]!, columnTypes);
   const input = calendarArgumentType(args[0]!, columnTypes);
   if (unit === undefined || input === undefined) return undefined;
+  if (!isConstantCalendarArgument(args[1]!)) throw nonConstantArgument('tostartofinterval', 1);
+  const zoneOf = (argument: Expression): string | undefined => {
+    if (!isConstantCalendarArgument(argument)) throw nonConstantTimeZone(expressionName(argument));
+    const value = evaluate(argument, {}, [], columnTypes);
+    if (typeof value !== 'string') return undefined;
+    return value === '' ? value : requireTimeZone(value);
+  };
   let origin: DataType | undefined;
   let zone: string | undefined;
   if (args[2] !== undefined) {
-    if (!isConstantCalendarArgument(args[2])) return undefined;
     const thirdType = calendarArgumentType(args[2], columnTypes);
     if (thirdType === undefined) return undefined;
     if (!isArrayDataType(thirdType) && baseDataType(thirdType) === 'String') {
       if (args.length !== 3) return undefined;
-      const value = evaluate(args[2], {}, [], columnTypes);
-      if (typeof value !== 'string') return undefined;
-      zone = value;
+      zone = zoneOf(args[2]);
+      if (zone === undefined) return undefined;
     } else {
-      origin = thirdType;
       if (args[3] !== undefined) {
-        if (!isConstantCalendarArgument(args[3])) return undefined;
-        const value = evaluate(args[3], {}, [], columnTypes);
-        if (typeof value !== 'string') return undefined;
-        zone = value;
+        zone = zoneOf(args[3]);
+        if (zone === undefined) return undefined;
       }
+      if (!isConstantCalendarArgument(args[2])) return undefined;
+      origin = thirdType;
     }
   }
   const calendarUnit = unit.toLowerCase() as CalendarUnit;
@@ -16658,9 +17375,6 @@ function resolveSelectPositions(
     resolveSelectPosition(expression, items, settings?.get('enable_positional_arguments') !== false);
   const all = statement.orderBy.length === 1 && statement.orderBy[0]?.all === true &&
     settings?.get('enable_order_by_all') !== false;
-  if (all && statement.orderBy[0]?.fill !== undefined) {
-    throw new Error('ORDER BY ALL does not support WITH FILL');
-  }
   const orderBy = all
     ? items.map((item) => {
         const { all: _, ...order } = statement.orderBy[0]!;
@@ -17734,7 +18448,9 @@ function makeLimitedGrouping(
   let noMoreKeys = false;
   const finishBlock = (): boolean => {
     if (noMoreKeys || BigInt(groups.size) <= limit) return true;
-    if (mode === 'throw') throw new Error(`Limit for rows to GROUP BY exceeded: has ${groups.size} rows, maximum: ${limit}`);
+    if (mode === 'throw') {
+      throw new ClickHouseError('TOO_MANY_ROWS', `Limit for rows to GROUP BY exceeded: has ${groups.size} rows, maximum: ${limit}`);
+    }
     if (mode === 'break') return false;
     noMoreKeys = true;
     return true;
@@ -17940,8 +18656,10 @@ function validateGroupedExpression(
   switch (expression.kind) {
     case 'identifier':
       if (bound.has(expression.name) || bound.has(expression.name.split('.')[0]!)) return;
-      if (currentTimeWithoutParentheses(expression.name) && !columns.has(expression.name) &&
-          !columns.has(columnName(expression.name))) return;
+      if (!columns.has(expression.name) && !columns.has(columnName(expression.name))) {
+        if (currentTimeWithoutParentheses(expression.name)) return;
+        throw new ClickHouseError('UNKNOWN_IDENTIFIER', `Unknown column ${expression.name}`);
+      }
       throw new Error(`Expression ${expressionName(expression)} must appear in GROUP BY or an aggregate`);
     case 'unary':
       validateGroupedExpression(expression.operand, groupBy, columns, bound);
@@ -18225,7 +18943,7 @@ function interpret(
       if (tupleField !== undefined) {
         let value = row[tupleField.column];
         for (const index of tupleField.indexes) {
-          if (value === null) return null;
+          if (value === null) return defaultValueForType(tupleField.type);
           if (!Array.isArray(value)) throw new Error('Invalid Tuple value for ' + expression.name);
           value = value[index];
         }
@@ -18600,6 +19318,8 @@ function evaluateFunctionCall(
 
   const varying = varyingCalls.resolve(expression, columnTypes);
   if (varying !== undefined) return varying.evaluate(row, groupRows);
+  const tupleLambda = tupleLambdaCall(expression, columnTypes);
+  if (tupleLambda !== undefined) return evaluateFunctionCall(tupleLambda, row, groupRows, columnTypes);
   const numericCall = numericOperandCall(expression, columnTypes);
   if (numericCall !== undefined) {
     return numericCall.kind === 'call' ? evaluateFunctionCall(numericCall.call, row, groupRows, columnTypes)
@@ -18906,14 +19626,14 @@ function evaluateTypedComparison(
     const code = comparedEnumCode(leftType, right);
     if (code === undefined) {
       if (isEqualityOperator(operator)) return Number(operator === '!=' || operator === '<>');
-      throw new ClickHouseError('UNKNOWN_ELEMENT_OF_ENUM', `Unknown element ${stringLiteralName(right)} for enum`);
+      throw unknownEnumElement(right, enumTypeInfo(comparisonStructureType(leftType)!)!);
     }
     right = code;
   } else if (rightIsEnum && !leftIsEnum && typeof left === 'string' && rightType !== undefined && right !== null) {
     const code = comparedEnumCode(rightType, left);
     if (code === undefined) {
       if (isEqualityOperator(operator)) return Number(operator === '!=' || operator === '<>');
-      throw new ClickHouseError('UNKNOWN_ELEMENT_OF_ENUM', `Unknown element ${stringLiteralName(left)} for enum`);
+      throw unknownEnumElement(left, enumTypeInfo(comparisonStructureType(rightType)!)!);
     }
     left = code;
   } else if (leftIsDateTime64 && (typeof right === 'string' || right instanceof Uint8Array)) {
@@ -18972,6 +19692,12 @@ function evaluateTypedComparison(
 }
 
 /** Text names an enum element, or gives its number. */
+function requireEnumElement(type: DataType, value: string): void {
+  const base = comparisonStructureType(type);
+  const info = base === undefined || !/^Enum(?:8|16)\(/.test(base) ? undefined : enumTypeInfo(base);
+  if (info !== undefined && comparedEnumCode(type, value) === undefined) throw unknownEnumElement(value, info);
+}
+
 function comparedEnumCode(type: DataType, text: string): number | undefined {
   try {
     return enumCodeForValue(type, text);
@@ -19398,7 +20124,17 @@ function isRowIndependent(expression: Expression, columnTypes: ReadonlyMap<strin
   });
 }
 
+function requireEqualArraySizes(name: string, arrays: readonly (readonly unknown[])[]): void {
+  const size = arrays[0]?.length;
+  const other = arrays.findIndex((array) => array.length !== size);
+  if (other < 0) return;
+  const first = lambdaArrayCount(name, 0) * -1;
+  throw new ClickHouseError('SIZES_OF_ARRAYS_DONT_MATCH', `Arrays passed to ${writtenFunctionName(name)} must have equal size. ` +
+    `Argument ${first + other + 1} has size ${arrays[other]!.length} which differs with the size of another argument, ${size}`);
+}
+
 function evaluateArrayLambda(
+  name: string,
   lambda: Extract<Expression, { readonly kind: 'lambda' }>,
   arrayArguments: readonly Expression[],
   row: Readonly<Record<string, unknown>>,
@@ -19416,9 +20152,7 @@ function evaluateArrayLambda(
     arrays.push(value);
   }
   const rowCount = arrays[0]?.length ?? 0;
-  if (arrays.some((array) => array.length !== rowCount)) {
-    throw new Error('Arrays passed to a higher-order function must have the same size');
-  }
+  requireEqualArraySizes(name, arrays);
   const lambdaTypes = inferArrayLambdaColumnTypes(lambda, arrayArguments, columnTypes) ?? columnTypes;
   const results: unknown[] = [];
   if (rowCount > 0 && isRowIndependent(lambda.body, columnTypes)) {
@@ -19461,24 +20195,10 @@ function inferArrayFoldTypes(
   }
   const result = lambda.body.kind === 'literal' && lambda.body.value === null ? 'Nullable(Nothing)' : inferExpressionType(lambda.body, lambdaTypes);
   if (result === undefined || !sameAggregateValueType(result, accumulator)) {
-    throw new Error(`arrayFold lambda returns ${result ?? 'an unknown type'}, expected ${accumulator}`);
+    throw new ClickHouseError('TYPE_MISMATCH', 'Return type of lambda function must be the same as the accumulator type, ' +
+      `inferred return type of lambda: ${result ?? 'unknown'}, inferred type of accumulator: ${accumulator}`);
   }
   return { lambda, accumulator, lambdaTypes };
-}
-
-function removeLowCardinalityFromType(type: DataType): DataType {
-  if (isGeoDataType(type)) return type;
-  if (isLowCardinalityDataType(type)) return removeLowCardinalityFromType(lowCardinalityElementDataType(type));
-  if (isArrayDataType(type)) return `Array(${removeLowCardinalityFromType(arrayElementDataType(type))})` as DataType;
-  if (isNullableDataType(type)) return `Nullable(${removeLowCardinalityFromType(type.slice(9, -1) as DataType)})` as DataType;
-  if (isMapDataType(type)) {
-    const [key, value] = mapKeyValueDataTypes(type);
-    return mapDataType(removeLowCardinalityFromType(key), removeLowCardinalityFromType(value));
-  }
-  if (isTupleDataType(type)) return tupleDataType(tupleFields(type).map((field) => ({
-    ...(field.name === undefined ? {} : { name: field.name }), type: removeLowCardinalityFromType(field.type),
-  })));
-  return type;
 }
 
 function sameAggregateValueType(left: DataType, right: DataType): boolean {
@@ -19888,6 +20608,7 @@ function arrayReduceRangeBounds(index: bigint, rangeLength: bigint, arrayLength:
 
 function arrayCumulativeResultType(type: DataType): DataType | undefined {
   if (isNullableValueType(type)) return undefined;
+  if (type === 'Bool') return 'UInt64';
   const decimal = decimalTypeInfo(type);
   if (decimal !== undefined) return `Decimal(${decimal.width <= 128 ? 38 : 76}, ${decimal.scale})` as DataType;
   const base = baseDataType(type);
@@ -19901,7 +20622,7 @@ function arrayDifferenceResultType(type: DataType): DataType | undefined {
   if (decimal !== undefined) return type;
   const base = baseDataType(type);
   if (base === 'DateTime64') return `Decimal(18, ${dateTime64PrecisionOf(type) ?? 0})` as DataType;
-  if (base === 'UInt8' || base === 'Int8') return 'Int16';
+  if (base === 'UInt8' || base === 'Int8' || base === 'Bool') return 'Int16';
   if (base === 'UInt16' || base === 'Int16' || base === 'Date') return 'Int32';
   if (/^(?:UInt32|UInt64|Int32|Int64|Date32|DateTime)$/.test(base)) return 'Int64';
   if (base === 'UInt128' || base === 'Int128') return 'Int128';
@@ -19972,13 +20693,13 @@ function resolveArrayAutocorrelation(
     throw new Error('arrayAutocorrelation expects an Array');
   }
   const elementType = removeLowCardinalityFromType(arrayElementDataType(arrayType));
-  if (elementType !== 'Nothing' && (isNullableType(elementType) || !isNumericBaseType(elementType))) {
+  if (elementType !== 'Nothing' && (isNullableType(elementType) || elementType !== 'Bool' && !isNumericBaseType(elementType))) {
     throw new Error('Function arrayAutocorrelation only accepts arrays of integers, floating-point numbers, or decimals');
   }
   const maxLag = args[1];
   if (maxLag !== undefined) {
     const maxLagType = inferExpressionType(maxLag, columnTypes);
-    if (!isArrayTransformCountType(maxLagType)) {
+    if (!isArrayTransformCountType(maxLagType) || isNullableType(maxLagType)) {
       throw new Error('Second argument (max_lag) of function arrayAutocorrelation must be an integer (up to 64-bit)');
     }
   }
@@ -20026,11 +20747,12 @@ function findArraySummary(
   } else {
     if (isNullableType(valueType)) return undefined;
     const base = baseDataType(valueType);
-    const numeric = isNumericBaseType(valueType) || base === 'Bool';
-    const date = base === 'Date' || base === 'Date32' || base === 'DateTime' || base === 'DateTime64';
-    if (!numeric && (name !== 'arraysum' || !date)) return undefined;
-    if (name === 'arrayavg' || name === 'arrayproduct') resultType = 'Float64';
-    else if (name === 'arraysum' && base === 'Bool') resultType = 'UInt64';
+    const isSum = name === 'arraysum';
+    if (!isNumericBaseType(valueType) && base !== 'Bool' && (isSum || !isEnumDataType(valueType) && intervalKindOf(valueType) === undefined)) {
+      throw new ClickHouseError('ILLEGAL_TYPE_OF_ARGUMENT', `array aggregation function cannot be performed on type ${valueType}`);
+    }
+    if (!isSum) resultType = 'Float64';
+    else if (base === 'Bool') resultType = 'UInt64';
     else {
       const identifier = '__array_summary_value';
       const types = new Map(columnTypes);
@@ -20061,7 +20783,7 @@ function resolveArrayTopK(
 
   const kType = inferExpressionType(k, columnTypes);
   const kBase = kType === undefined ? undefined : nullableTypeBase(removeLowCardinalityFromType(kType));
-  if (kBase === undefined || !/^(?:U?Int(?:8|16|32|64))$/.test(kBase)) {
+  if (kBase === undefined || !/^(?:U?Int(?:8|16|32|64)|Bool)$/.test(kBase)) {
     throw new Error(`${name} expects K to have an integer type`);
   }
   if (lambda !== undefined && inferArrayLambdaColumnTypes(lambda, arrays, columnTypes) === undefined) {
@@ -20094,7 +20816,7 @@ function resolveArrayPartialSort(
   }
   const limitType = inferExpressionType(limit, columnTypes);
   const limitBase = limitType === undefined ? undefined : nullableTypeBase(removeLowCardinalityFromType(limitType));
-  if (limitBase === undefined || integerUnionType(limitBase) === undefined) {
+  if (limitBase === undefined || limitBase !== 'Bool' && integerUnionType(limitBase) === undefined) {
     throw new Error(`${name} expects an integer limit`);
   }
   if (lambda !== undefined && inferArrayLambdaColumnTypes(lambda, arrays, columnTypes) === undefined) {
@@ -20117,7 +20839,7 @@ function resolveArrayShingles(
   if (sourceType === undefined || !isArrayDataType(sourceType)) throw new Error('arrayShingles expects an Array');
   const lengthType = inferExpressionType(args[1]!, columnTypes);
   const lengthBase = lengthType === undefined ? undefined : nullableTypeBase(removeLowCardinalityFromType(lengthType));
-  if (lengthBase === undefined || integerUnionType(lengthBase) === undefined) {
+  if (lengthBase === undefined || lengthBase !== 'Bool' && integerUnionType(lengthBase) === undefined) {
     throw new Error('arrayShingles expects an integer shingle length');
   }
   const output = `Array(Array(${arrayElementDataType(sourceType)}))`;
@@ -20140,6 +20862,7 @@ function resolveArrayTranspose(
 
 function arrayIntegerArgument(value: unknown, type: DataType, message: string): bigint {
   const base = nullableTypeBase(removeLowCardinalityFromType(type));
+  if (base === 'Bool') return BigInt(value as boolean);
   if (integerUnionType(base) === undefined) throw new Error(message);
   if (typeof value === 'bigint') return value;
   if (typeof value === 'number' && Number.isSafeInteger(value)) return BigInt(value);
@@ -20177,6 +20900,12 @@ function resolveArrayWithConstant(
   return { length: args[0]!, value: args[1]!, output };
 }
 
+function requiredNullableType(type: DataType): DataType {
+  const result = nullableType(type);
+  if (isNullableType(result)) return result;
+  throw new ClickHouseError('ILLEGAL_TYPE_OF_ARGUMENT', `Nested type ${type} cannot be inside Nullable type`);
+}
+
 function resolveArrayZipUnaligned(
   args: readonly Expression[],
   columnTypes: ReadonlyMap<string, DataType>,
@@ -20187,7 +20916,7 @@ function resolveArrayZipUnaligned(
     throw new Error('arrayZipUnaligned expects Array arguments');
   }
   const tupleType = tupleDataType((types as DataType[]).map((type) => ({
-    type: nullableType(removeLowCardinalityFromType(arrayElementDataType(type as `Array(${string})`))),
+    type: requiredNullableType(removeLowCardinalityFromType(arrayElementDataType(type as `Array(${string})`))),
   })));
   const output = `Array(${tupleType})`;
   if (!isDataType(output)) throw new Error(`arrayZipUnaligned cannot return ${output}`);
@@ -20542,7 +21271,15 @@ function timeZoneExpressionType(
   const zone = args[1];
   const constantZone = (name === 'totimezone' || name === 'timezoneoffset') && zone !== undefined && isConstantWindowArgument(zone)
     ? evaluate(zone, {}, [], columnTypes) : undefined;
-  return timeZoneFunctionType(name, args.map((argument) => calendarArgumentType(argument, columnTypes)), constantZone);
+  const types = args.map((argument) => calendarArgumentType(argument, columnTypes));
+  if (zone !== undefined && args.length === 2 && name !== 'timezoneof' && /\bDateTime/.test(types[0] ?? '') && constantZone !== null) {
+    const text = constantZone instanceof Uint8Array ? Buffer.from(constantZone).toString('utf8') : constantZone;
+    if (typeof text !== 'string' && types[1] !== 'Nullable(Nothing)') {
+      throw name === 'totimezone' ? nonConstantTimeZone(expressionName(zone)) : nonConstantArgument(name, 1);
+    }
+    if (typeof text === 'string' && text !== '') requireTimeZone(text);
+  }
+  return timeZoneFunctionType(name, types, constantZone);
 }
 
 function tupleScalarContext(name: string, types: readonly DataType[]): {
@@ -20624,7 +21361,7 @@ function readableFunctionType(
     name.startsWith('parsereadablesize') ? name.endsWith('ornull') ? 'Nullable(UInt64)' : 'UInt64' : 'Float64';
   if (types.some(isNullableType)) result = nullableType(result);
   if (first !== undefined && isLowCardinalityDataType(first)) {
-    result = lowCardinalityDataType(result as Parameters<typeof lowCardinalityDataType>[0]);
+    result = lowCardinalityIfAllowed(result);
   }
   return result;
 }
@@ -20697,7 +21434,7 @@ function urlFunctionType(
   let result: DataType = port ? 'UInt16' : hash ? 'UInt64' : 'String';
   if (types.some(isNullableType)) result = nullableType(result);
   if (types.some((type) => type !== undefined && isLowCardinalityDataType(type))) {
-    result = lowCardinalityDataType(result as Parameters<typeof lowCardinalityDataType>[0]);
+    result = lowCardinalityIfAllowed(result);
   }
   return result;
 }
@@ -20821,7 +21558,7 @@ const COMMON_FUNCTIONS: ReadonlySet<string> = new Set([
   'arraysort', 'arrayreversesort', 'arrayreverse', 'arraydistinct', 'arrayslice', 'arrayuniq', 'arrayzip', 'arrayflatten',
   'arrayenumerate', 'arrayelement', 'arraypushback', 'arraypushfront', 'arraypopback', 'arraypopfront', 'arrayresize', 'arrayconcat',
   'arrayremove', 'arrayintersect', 'arrayexcept', 'arrayunion', 'has', 'hasall', 'hasany', 'hassubstr', 'indexof', 'countequal',
-  'empty', 'notempty', 'isnull', 'isnotnull', 'splitbychar', 'splitbystring', 'arraystringconcat', 'position', 'positioncaseinsensitive',
+  'empty', 'notempty', 'isnull', 'isnotnull', 'splitbychar', 'splitbystring', 'position', 'positioncaseinsensitive',
   'replace', 'replaceall', 'replaceone', 'substring', 'substr', 'trim', 'trimboth', 'trimleft', 'trimright', 'reverse',
 ]);
 
@@ -20859,12 +21596,25 @@ function prepareFamilyCall(
     isConstant: isConstantWindowArgument,
     constant: (argument) => evaluate(argument, {}, [], columnTypes),
     isEnabled: (setting) => expressionSettings.getStore()?.settings.get(setting) === true,
-    text: (value, type) => formatSqlValueText(value, type, false, false),
+    text: (value, type) => formatClickHouseText(value, type, false),
+    convertedText: (value, type) => formatSqlValueText(value, type, false),
     hashedType: (argument, type) => argument.kind === 'literal' && argument.value === null ? 'Nullable(Nothing)'
       : type?.includes('Interval') ? withIntervalBytes(type) : type,
     intervalBytes,
     checkConcat: () => { stringConcatResultType(name, args, columnTypes, hasParameters); },
   });
+}
+
+function isStringType(type: DataType | undefined): boolean {
+  const base = type === undefined || isArrayDataType(type) || isAggregateFunctionDataType(type) ? undefined : baseDataType(type);
+  return base === 'String' || base !== undefined && isFixedStringDataType(base);
+}
+
+/** A text that a date function accepts as its argument. */
+function sampleCalendarOption(name: string, index: number): string {
+  if (isCalendarDateDiff(name) && index === 0) return 'day';
+  if (index === 1 && (isCalendarFormat(name) || isCalendarParse(name))) return name.includes('joda') ? 'yyyy' : '%Y';
+  return 'UTC';
 }
 
 function prepareCalendarCall(
@@ -20873,15 +21623,21 @@ function prepareCalendarCall(
   if (hasParameters) throw new Error(name + ' does not accept parameters');
   const constantIndexes = isCalendarArithmetic(name) || name === 'timediff' ? [] :
     isCalendarDateDiff(name) ? [0, 3] : args.slice(1).map((_argument, index) => index + 1);
-  for (const index of constantIndexes) {
+  const variable = constantIndexes.find((index) => {
     const argument = args[index];
-    if (argument === undefined || argument.kind === 'queryParameter') continue;
+    if (argument === undefined || argument.kind === 'queryParameter') return false;
     const constant = isCalendarDateDiff(name) ? isConstantTableArgument(argument) :
       isCalendarFormat(name) || isCalendarParse(name) || isBestEffortDateTime(name) || isDateTimeOrConversion(name)
         ? isConstantCalendarArgument(argument) : isConstantRangeArgument(argument);
-    if (!constant) throw new Error(name + ' requires constant options');
-  }
+    return !constant;
+  });
   const types = args.map((argument) => calendarArgumentType(argument, columnTypes));
+  if (variable !== undefined) {
+    // Wrong types count first, so the types are checked with constants that would do.
+    const constants = types.map((type, index) => isStringType(type) ? sampleCalendarOption(name, index) : 1);
+    if (calendarFunctionType(name, types, constants) === undefined) throw new Error('Invalid arguments for ' + name);
+    throw nonConstantArgument(name, variable);
+  }
   const timeOperation = timeCalendarOperation(name);
   if (timeOperation !== undefined && types[0] !== undefined && timeScalarPrecision(types[0]) !== undefined) {
     if (types.length !== 2 || types[1] === undefined || !isNumericBaseType(types[1]) ||
@@ -20928,7 +21684,7 @@ function isCallReplaced(expression: FunctionExpression, columnTypes: ReadonlyMap
     isIntegerDivisionFunction(name) || isGcdLcmFunction(name) || isNumericHelper(name, originalName) || name === 'firstnondefault' ||
     name === 'hypot' || isWidthBucketFunction(name, originalName) || name === 'clamp' || isJoinGet(name) || isDictionaryFunction(name) ||
     varyingCalls.resolve(expression, columnTypes) !== undefined || numericOperandCall(expression, columnTypes) !== undefined ||
-    namedMembershipForEvaluation(expression) !== undefined;
+    tupleLambdaCall(expression, columnTypes) !== undefined || namedMembershipForEvaluation(expression) !== undefined;
 }
 
 /** What calculates a call from the values of its arguments, for calls that do not need the row or the group. */
@@ -20993,15 +21749,13 @@ function scalarFunctionContext(name: string): FunctionContext {
     queryTime: context?.queryTime ?? captureCurrentTime(),
     server: context?.server ?? { startedAt: Date.now(), uuid: 0n, ports: {} },
     setting: (setting) => context?.settings.get(setting) as SettingValue | undefined ?? settingDefinition(setting)?.defaultValue,
-    text: (value, type) => decodeByteString(formatSqlValueText(value, type, false)),
+    text: (value, type) => decodeByteString(formatClickHouseText(value, type, false)),
+    convertedText: (value, type) => decodeByteString(formatSqlValueText(value, type, false)),
     cast: (from, to) => from === to ? (value) => value : castFor(from, to),
     dateTimeText: (from, to) => {
       const precision = dateTime64PrecisionOf(to);
       const zone = timeZoneOf(to);
-      const fixed = isFixedStringDataType(from);
-      const mode = castDateTimeInputMode();
-      return (value) => parseDateTimeString(typeof value === 'string' ? value : Buffer.from(value as Uint8Array).toString('utf8'),
-        precision, mode, zone, fixed);
+      return (value) => parseConvertedDateTime(value, from, precision, zone)!;
     },
     dateInZone: (from, to, zone) => {
       const convert = scalarCastFor(from, to, false)!;
@@ -21063,7 +21817,7 @@ function evaluateFunction(
     if (parameters !== undefined) throw new Error(`${name} does not accept parameters`);
     const types = args.map((argument) => inferExpressionType(argument, columnTypes));
     if (types.some((type) => type === undefined)) throw new Error(`Unsupported ${name} arguments`);
-    return evaluateBitmapFunction(name, types as DataType[], args.map((argument) => evaluate(argument, row, groupRows, columnTypes)));
+    return evaluateBitmapFunction(name, (types as DataType[]).map(removeLowCardinalityFromType), args.map((argument) => evaluate(argument, row, groupRows, columnTypes)));
   }
   if (name === 'cot' || name === 'coth') throw new Error('Unknown function ' + name);
   if (SPECIAL_NUMERIC_FUNCTIONS.has(name)) {
@@ -21386,7 +22140,7 @@ function evaluateFunction(
     const value = evaluate(args[0]!, row, groupRows, columnTypes);
     if (value === null || options.type === 'Nullable(Nothing)') return null;
     if (typeof value !== 'number' && typeof value !== 'bigint') throw new Error('timeSlot expects a timestamp');
-    return roundTimeSlot(value, options.precision);
+    return roundTimeSlot(value, options.precision, options.isWide === true);
   }
   if (name === 'timeslots') {
     const options = timeSlotsArguments(args, columnTypes, parameters !== undefined);
@@ -21432,6 +22186,7 @@ function evaluateFunction(
     const interval = evaluate(args[1]!, {}, [], columnTypes);
     if (interval === null) return null;
     if (typeof interval !== 'bigint') throw new Error(name + ' expects a constant interval');
+    if (interval <= 0n) throw wrongIntervalSize(name);
     const origin = options.origin === undefined ? undefined : {
       value: evaluate(args[2]!, {}, [], columnTypes),
       type: options.origin,
@@ -21530,9 +22285,6 @@ function evaluateFunction(
   if (name === 'tonullable' || name === 'assumenotnull') {
     if (args.length !== 1) throw new Error(`${name} expects one argument`);
     const type = inferExpressionType(args[0]!, columnTypes);
-    if (name === 'tonullable' && type !== undefined && (isArrayDataType(type) || isMapDataType(type))) {
-      throw new Error(`${name} expects a scalar or tuple value`);
-    }
     const value = evaluate(args[0]!, row, groupRows, columnTypes);
     if (name === 'tonullable' || value !== null) return value;
     if (isNullExpression(args[0]!, type)) throw new ClickHouseError('ILLEGAL_COLUMN', 'Cannot create non-empty column with type Nothing');
@@ -22025,7 +22777,7 @@ function evaluateCommonFunction(
   }
   if (name === 'arraycompact') {
     if (args[0]?.kind === 'lambda') {
-      const mapped = evaluateArrayLambda(args[0], args.slice(1), row, groupRows, columnTypes);
+      const mapped = evaluateArrayLambda(name, args[0], args.slice(1), row, groupRows, columnTypes);
       if (mapped === null) return null;
       const keys = mapped.results.map(identityKey);
       return mapped.arrays[0]!.filter((_item, index) => index === 0 || keys[index] !== keys[index - 1]);
@@ -22054,7 +22806,7 @@ function evaluateCommonFunction(
     const resolved = resolveArrayCumulative(name, args, columnTypes);
     const mapped = resolved.lambda === undefined
       ? evaluate(resolved.arrays[0]!, row, groupRows, columnTypes)
-      : evaluateArrayLambda(resolved.lambda, resolved.arrays, row, groupRows, columnTypes)?.results ?? null;
+      : evaluateArrayLambda(name, resolved.lambda, resolved.arrays, row, groupRows, columnTypes)?.results ?? null;
     if (mapped === null) return null;
     if (!Array.isArray(mapped)) throw new Error(`${name} expects an Array`);
     const resultType = arrayElementDataType(resolved.output as `Array(${string})`);
@@ -22113,7 +22865,9 @@ function evaluateCommonFunction(
     }
     const left = arrays[0]!;
     const right = arrays[1]!;
-    if (left.length !== right.length) throw new Error('Array arguments for function arrayDotProduct must have equal sizes');
+    if (left.length !== right.length) {
+      throw new ClickHouseError('SIZES_OF_ARRAYS_DONT_MATCH', 'Array arguments for function arrayDotProduct must have equal sizes');
+    }
     let result: number | bigint = defaultValueForType(resultType) as number | bigint;
     const leftArithmeticType = leftType === 'Bool' ? 'UInt8' : leftType;
     const rightArithmeticType = rightType === 'Bool' ? 'UInt8' : rightType;
@@ -22137,7 +22891,7 @@ function evaluateCommonFunction(
     if (resolved === undefined) throw new Error(`${name} expects a supported Array and optional lambda`);
     let items: readonly unknown[];
     if (resolved.lambda !== undefined) {
-      const evaluated = evaluateArrayLambda(resolved.lambda, resolved.arrays, row, groupRows, columnTypes);
+      const evaluated = evaluateArrayLambda(name, resolved.lambda, resolved.arrays, row, groupRows, columnTypes);
       if (evaluated === null) return null;
       items = evaluated.results;
     } else {
@@ -22165,7 +22919,7 @@ function evaluateCommonFunction(
     const comparable = values.filter((value) => !(typeof value === 'number' && Number.isNaN(value)));
     const candidates = comparable.length === 0 ? values : comparable;
     return candidates.slice(1).reduce((best, value) => {
-      const comparison = compareValues(value, best);
+      const comparison = compareForSorting(value, best, name === 'arraymin' ? 1 : -1);
       return name === 'arraymin' ? comparison < 0 ? value : best : comparison > 0 ? value : best;
     }, candidates[0]!);
   }
@@ -22184,7 +22938,7 @@ function evaluateCommonFunction(
       source = value;
       keys = value;
     } else {
-      const evaluated = evaluateArrayLambda(lambda, arrays, row, groupRows, columnTypes);
+      const evaluated = evaluateArrayLambda(name, lambda, arrays, row, groupRows, columnTypes);
       if (evaluated === null) return null;
       source = evaluated.arrays[0]!;
       keys = evaluated.results;
@@ -22213,7 +22967,7 @@ function evaluateCommonFunction(
       source = value;
       keys = value;
     } else {
-      const evaluated = evaluateArrayLambda(resolved.lambda, resolved.arrays, row, groupRows, columnTypes);
+      const evaluated = evaluateArrayLambda(name, resolved.lambda, resolved.arrays, row, groupRows, columnTypes);
       if (evaluated === null) return null;
       source = evaluated.arrays[0]!;
       keys = evaluated.results;
@@ -22247,7 +23001,7 @@ function evaluateCommonFunction(
       source = value;
       keys = value;
     } else {
-      const evaluated = evaluateArrayLambda(resolved.lambda, resolved.arrays, row, groupRows, columnTypes);
+      const evaluated = evaluateArrayLambda(name, resolved.lambda, resolved.arrays, row, groupRows, columnTypes);
       if (evaluated === null) return null;
       source = evaluated.arrays[0]!;
       keys = evaluated.results;
@@ -22306,7 +23060,7 @@ function evaluateCommonFunction(
     let source: readonly unknown[];
     let keys: readonly unknown[];
     if (summary.lambda !== undefined) {
-      const evaluated = evaluateArrayLambda(summary.lambda, summary.arrays, row, groupRows, columnTypes);
+      const evaluated = evaluateArrayLambda(name, summary.lambda, summary.arrays, row, groupRows, columnTypes);
       if (evaluated === null) return null;
       source = evaluated.arrays[0]!;
       keys = evaluated.results;
@@ -22325,7 +23079,7 @@ function evaluateCommonFunction(
     if (finite.length > 0) candidates = finite;
     let best = candidates[0]!;
     for (const index of candidates.slice(1)) {
-      const comparison = compareValues(keys[index], keys[best]);
+      const comparison = compareForSorting(keys[index], keys[best], name === 'arrayminindex' ? 1 : -1);
       if (name === 'arrayminindex' ? comparison < 0 : comparison > 0) best = index;
     }
     return best + 1;
@@ -22373,7 +23127,9 @@ function evaluateCommonFunction(
     if (!arrays.every(Array.isArray)) throw new Error('arrayReduce expects Array arguments');
     const values = arrays as unknown[][];
     const length = values[0]!.length;
-    if (values.some((array) => array.length !== length)) throw new Error('arrayReduce Arrays must have equal sizes');
+    if (values.some((array) => array.length !== length)) {
+      throw new ClickHouseError('SIZES_OF_ARRAYS_DONT_MATCH', 'Lengths of all arrays passed to arrayReduce must be equal');
+    }
     const rows = Array.from({ length }, (_, index) => Object.fromEntries(
       values.map((array, column) => [`__array_reduce_${column + 1}`, array[index]]),
     ));
@@ -22438,7 +23194,7 @@ function evaluateCommonFunction(
   }
   if (/^arraypack(?:bits|bitgroups)to(?:fixedstring|string|uint64)$/.test(name)) {
     const resolved = resolveArrayBitPack(name, args, columnTypes);
-    const evaluated = evaluateArrayLambda(resolved.lambda, resolved.arrays, row, groupRows, columnTypes);
+    const evaluated = evaluateArrayLambda(name, resolved.lambda, resolved.arrays, row, groupRows, columnTypes);
     if (evaluated === null) return null;
     const bytes = arrayBitPackBytes(evaluated.results, resolved.bitsPerValue, resolved.kind, resolved.fixedSize);
     if (resolved.kind === 'uint64') return arrayBitPackBytesToUInt64(bytes);
@@ -22451,7 +23207,9 @@ function evaluateCommonFunction(
     if (!arrays.every(Array.isArray)) throw new Error('arrayFold expects Array arguments');
     const values = arrays as unknown[][];
     const length = values[0]!.length;
-    if (values.some((array) => array.length !== length)) throw new Error('arrayFold Arrays must have equal sizes');
+    if (values.some((array) => array.length !== length)) {
+      throw new ClickHouseError('SIZES_OF_ARRAYS_DONT_MATCH', 'arrays_data_with_type_and_name passed to arrayFold must have equal size');
+    }
     let accumulator = evaluate(args.at(-1)!, row, groupRows, columnTypes);
     const lambdaRow = copyRow(row);
     inheritRangeSourceRow(row, lambdaRow);
@@ -22467,7 +23225,7 @@ function evaluateCommonFunction(
     if (lambda?.kind !== 'lambda' || args.length < 2) {
       throw new Error(`${name} expects a lambda and one or more Array arguments`);
     }
-    const evaluated = evaluateArrayLambda(lambda, args.slice(1), row, groupRows, columnTypes);
+    const evaluated = evaluateArrayLambda(name, lambda, args.slice(1), row, groupRows, columnTypes);
     if (evaluated === null) return null;
     const source = evaluated.arrays[0]!;
     if (name === 'arrayfill' || name === 'arrayreversefill') {
@@ -22516,7 +23274,7 @@ function evaluateCommonFunction(
       return Number(value.every(truthy));
     }
 
-    const evaluated = evaluateArrayLambda(lambda, args.slice(1), row, groupRows, columnTypes);
+    const evaluated = evaluateArrayLambda(name, lambda, args.slice(1), row, groupRows, columnTypes);
     if (evaluated === null) return null;
     if (name === 'arraymap') return evaluated.results;
     if (name === 'arrayfilter') {
@@ -22541,28 +23299,24 @@ function evaluateCommonFunction(
     if (value === null) return null;
     if (!Array.isArray(value)) throw new Error(`${name} expects an Array`);
     if (name === 'arrayreverse') return [...value].reverse();
-    return distinctValues(value);
+    return distinctValues(value.filter((item) => item !== null));
   }
   if (name === 'arrayslice' || name === 'slice') {
     if (args.length < 2 || args.length > 3) throw new Error('arraySlice expects an Array, an offset, and an optional length');
     const value = evaluate(args[0]!, row, groupRows, columnTypes);
     const offset = evaluate(args[1]!, row, groupRows, columnTypes);
     const length = args[2] === undefined ? undefined : evaluate(args[2], row, groupRows, columnTypes);
-    if (value === null || offset === null || length === null) return null;
+    if (value === null) return null;
     if (!Array.isArray(value)) throw new Error('arraySlice expects an Array');
-    const toInteger = (item: unknown, label: string): bigint => {
-      if (typeof item === 'bigint') return item;
-      if (typeof item === 'number' && Number.isSafeInteger(item)) return BigInt(item);
-      throw new Error(`arraySlice ${label} must be an integer`);
-    };
-    const offsetValue = toInteger(offset, 'offset');
+    // Without an offset it starts at the first element, without a length it goes on to the last one.
+    const offsetValue = offset === null ? 1n : BigInt(offset as number | bigint | boolean);
     const size = BigInt(value.length);
     if (offsetValue === 0n) return [];
     const start = offsetValue > 0n ? offsetValue - 1n : size + offsetValue;
     if (start < 0n || start >= size) return [];
     let end = size;
-    if (length !== undefined) {
-      const lengthValue = toInteger(length, 'length');
+    if (length !== undefined && length !== null) {
+      const lengthValue = BigInt(length as number | bigint | boolean);
       end = lengthValue < 0n ? size + lengthValue : start + lengthValue;
       if (end > size) end = size;
     }
@@ -22575,7 +23329,9 @@ function evaluateCommonFunction(
     if (!arrays.every(Array.isArray)) throw new Error('arrayUniq expects Array arguments');
     const values = arrays as unknown[][];
     const length = values[0]!.length;
-    if (values.some((array) => array.length !== length)) throw new Error('arrayUniq Arrays must have equal sizes');
+    if (values.some((array) => array.length !== length)) {
+      throw new ClickHouseError('SIZES_OF_ARRAYS_DONT_MATCH', 'Lengths of all arrays passed to arrayUniq must be equal');
+    }
     const entries = args.length === 1
       ? values[0]!
       : Array.from({ length }, (_, index) => values.map((array) => array[index]));
@@ -22588,7 +23344,10 @@ function evaluateCommonFunction(
     if (!arrays.every(Array.isArray)) throw new Error('arrayZip expects Array arguments');
     const values = arrays as unknown[][];
     const length = values[0]!.length;
-    if (values.some((array) => array.length !== length)) throw new Error('arrayZip Arrays must have equal sizes');
+    if (values.some((array) => array.length !== length)) {
+      throw new ClickHouseError('SIZES_OF_ARRAYS_DONT_MATCH', `The argument 1 and argument ${
+        values.findIndex((array) => array.length !== length) + 1} of function arrayZip have different array sizes`);
+    }
     return Array.from({ length }, (_, index) => values.map((array) => array[index]));
   }
   if (name === 'arrayzipunaligned' || name === 'zip') {
@@ -22633,7 +23392,7 @@ function evaluateCommonFunction(
   if (['arrayfirst', 'arrayfirstindex', 'arrayfirstornull', 'arraylast', 'arraylastindex', 'arraylastornull'].includes(name)) {
     const lambda = args[0]?.kind === 'lambda' ? args[0] : undefined;
     if (lambda === undefined || args.length < 2) throw new Error(`${name} expects a lambda and one or more Array arguments`);
-    const evaluated = evaluateArrayLambda(lambda, args.slice(1), row, groupRows, columnTypes);
+    const evaluated = evaluateArrayLambda(name, lambda, args.slice(1), row, groupRows, columnTypes);
     if (evaluated === null) return null;
     const forward = name === 'arrayfirst' || name === 'arrayfirstindex' || name === 'arrayfirstornull';
     let index = forward
@@ -22825,11 +23584,11 @@ function evaluateCommonFunction(
     const countType = inferExpressionType(args[1]!, columnTypes);
     if (sourceType === undefined || !isArrayDataType(sourceType)) throw new Error(`${name} expects an Array`);
     if (!isArrayTransformCountType(countType)) throw new Error(`${name} expects a non-nullable integer count`);
-    const elementType = arrayElementDataType(sourceType);
+    const elementType = removeLowCardinalityFromType(arrayElementDataType(sourceType));
     let fill: unknown;
     if (args[2] === undefined) {
       if (elementType === 'Nothing') throw new Error(`${name} cannot fill an Array(Nothing)`);
-      fill = defaultValueForType(elementType);
+      fill = defaultValueForStorageType(elementType);
     } else {
       const fillValue = evaluate(args[2], row, groupRows, columnTypes);
       if (fillValue === null) return null;
@@ -22930,18 +23689,13 @@ function evaluateCommonFunction(
     if (isNullExpression(args[0]!, sourceType)) return null;
     if (sourceType === undefined || !isArrayDataType(sourceType)) throw new Error('arrayRemoveAt expects an Array');
     if (indexType === undefined || isNullableType(indexType) ||
-        !/^(?:U?Int(?:8|16|32|64))$/.test(indexType)) {
+        !/^(?:U?Int(?:8|16|32|64)|Bool)$/.test(indexType)) {
       throw new Error('arrayRemoveAt expects a non-nullable integer index');
     }
     if (value === null) return null;
     if (!Array.isArray(value)) throw new Error('arrayRemoveAt expects an Array');
     if (index === null) throw new Error('arrayRemoveAt expects a non-nullable integer index');
-    const indexValue = typeof index === 'bigint'
-      ? index
-      : typeof index === 'number' && Number.isSafeInteger(index)
-        ? BigInt(index)
-        : undefined;
-    if (indexValue === undefined) throw new Error('arrayRemoveAt index must be an integer');
+    const indexValue = arrayTransformCount(index, indexType, 'arrayRemoveAt');
     if (indexValue === 0n) throw new Error('Array indices are 1-based');
     const zeroBasedIndex = indexValue > 0n ? indexValue - 1n : BigInt(value.length) + indexValue;
     if (zeroBasedIndex < 0n || zeroBasedIndex >= BigInt(value.length)) return [...value];
@@ -23358,18 +24112,20 @@ function evaluateCommonFunction(
     if (tupleType !== undefined && holdsJson(tupleType)) {
       return jsonElement(tupleValue, tupleType, jsonElementPath(args));
     }
-    if (tupleValue === null) return null;
-    if (!Array.isArray(tupleValue)) throw new Error('tupleElement expects a Tuple value');
-    if (tupleType === undefined || !isTupleDataType(tupleType)) {
-      throw new Error('tupleElement expects a typed Tuple value');
-    }
+    const nested = tupleType === undefined ? undefined : nestedTupleType(tupleType);
+    if (tupleValue === null && nested === undefined) return null;
+    if (tupleValue !== null && !Array.isArray(tupleValue)) throw new Error('tupleElement expects a Tuple value');
+    if (nested === undefined) throw new Error('tupleElement expects a typed Tuple value');
     const selector = evaluate(args[1]!, row, groupRows, columnTypes);
-    const index = tupleElementIndex(tupleFields(tupleType), selector);
-    if (index === undefined || tupleValue[index] === undefined) {
+    const index = tupleElementIndex(tupleFields(nested.type), selector);
+    if (index === undefined) {
       if (args[2] !== undefined) return evaluate(args[2], row, groupRows, columnTypes);
-      throw missingTupleElement(tupleType, selector);
+      throw missingTupleElement(nested.type, selector);
     }
-    return tupleValue[index];
+    const missing = tupleFields(nested.type)[index]!.type;
+    const elementOf = (value: unknown, depth: number): unknown => value === null ? defaultValueForType(nested.fieldType(missing))
+      : depth === 0 ? (value as readonly unknown[])[index] : (value as readonly unknown[]).map((item) => elementOf(item, depth - 1));
+    return elementOf(tupleValue, nested.depth);
   }
 
   if (name === 'totypename') {
@@ -23432,6 +24188,8 @@ function evaluateCommonFunction(
     let timeZone: string | undefined;
     if (args.length === 2) {
       const timezoneArgument = args[1]!;
+      if (timezoneArgument.kind !== 'literal' && isStringType(inferExpressionType(timezoneArgument, columnTypes)) &&
+          /\bDate/.test(inferExpressionType(args[0]!, columnTypes) ?? '')) throw nonConstantArgument(name, 1);
       if (timezoneArgument.kind !== 'literal' || typeof timezoneArgument.value !== 'string') {
         throw new Error(`${name} time zone must be a constant string`);
       }
@@ -23738,8 +24496,10 @@ function evaluateCommonFunction(
   if (name === 'tojsonstring') {
     if (args.length !== 1) throw new Error('toJSONString expects one argument');
     if (values[0] === null || isDynamicValue(values[0]) && values[0].value === null) return null;
-    return serializeSqlJson(values[0], inferExpressionType(args[0]!, columnTypes),
-      jsonOptions(expressionSettings.getStore()?.settings), formatTypedValue);
+    const type = inferExpressionType(args[0]!, columnTypes);
+    const { settings } = expressionSettings.getStore() ?? {};
+    const styled = styledJson(values[0], type, settings);
+    return styled !== undefined ? decodeByteString(styled) : serializeSqlJson(values[0], type, jsonOptions(settings), formatTypedValue);
   }
   if (values.some((value) => value === null)) {
     if (name === 'tostring' && args[0] !== undefined) {
@@ -23768,20 +24528,6 @@ function evaluateCommonFunction(
       ? splitFunctionMaximum(values[2], name)
       : undefined;
     return splitStringFunctionValue(input, separator, maximum);
-  }
-  if (name === 'arraystringconcat' || name === 'array_to_string') {
-    if (values.length < 1 || values.length > 2) {
-      throw new Error(`${name} expects an Array and an optional constant separator`);
-    }
-    if (!Array.isArray(values[0])) throw new Error(`${name} expects an Array`);
-    if (values.length === 2 && (args[1]?.kind !== 'literal' || typeof values[1] !== 'string')) {
-      throw new Error(`${name} separator must be a constant String`);
-    }
-    const arrayType = inferExpressionType(args[0]!, columnTypes);
-    if (arrayType === undefined || !isArrayDataType(arrayType)) throw new Error(`${name} expects a typed Array`);
-    const elementType = arrayElementDataType(arrayType);
-    const separator = values.length === 2 ? values[1] as string : '';
-    return values[0].map((value) => serializeTypedStringFunctionValue(value, elementType)).join(separator);
   }
   if (['position', 'positioncaseinsensitive', 'positionutf8', 'positioncaseinsensitiveutf8', 'instr', 'locate']
     .includes(name)) {
@@ -24497,7 +25243,7 @@ function resolveTypedTryConversion(
   const preserveDictionary = !precise && isLowCardinalityDataType(source) &&
     (fallback === undefined || isLowCardinalityDataType(fallback) || isConstantTableArgument(args[defaultIndex!]!));
   if (preserveDictionary && result !== 'Nullable(Nothing)') {
-    result = lowCardinalityDataType(result as Parameters<typeof lowCardinalityDataType>[0]);
+    result = lowCardinalityIfAllowed(result);
   }
   return { mode, source, target, result, defaultIndex };
 }
@@ -24555,7 +25301,7 @@ function resolveAccurateCast(
   const typeName = evaluate(typeExpression, {}, [], columns);
   if (typeof typeName !== 'string') throw new Error(name + ' expects a constant type name');
   let target = parseDataType(typeName);
-  validateExplicitVariantTypes(target);
+  checkNewType(target);
   if (name !== 'accuratecast' &&
       (isArrayDataType(target) || isMapDataType(target) || isLowCardinalityDataType(target) ||
         isVariantDataType(target) || target === 'Dynamic')) {
@@ -24573,7 +25319,7 @@ function resolveAccurateCast(
       withoutTimeZone(target)) {
     throw wrongDefaultType(target, String(fallback));
   }
-  let result = name === 'accuratecastornull' ? nullableType(target) : target;
+  let result = name === 'accuratecastornull' ? nullableType(target) : keptNullable(source, target);
   if (useDefault && (isLowCardinalityDataType(source) || fallback !== undefined && isLowCardinalityDataType(fallback)) &&
       [source, fallback].every((type, index) => type === undefined || isLowCardinalityDataType(type) ||
         isConstantTableArgument(args[index === 0 ? 0 : 2]!))) {
@@ -24608,7 +25354,7 @@ function accuratelyConvertValue(
     }
     const converted = targetFields.map((field, index) => {
       const sourceIndex = named ? sourceFields.findIndex((candidate) => candidate.name === field.name) : index;
-      return sourceIndex < 0 ? defaultValueForStorageType(field.type) :
+      return sourceIndex < 0 ? blankValueForType(field.type) :
         accuratelyConvertValue(value[sourceIndex], sourceFields[sourceIndex]!.type, field.type, mode);
     });
     return converted.includes(ACCURATE_CAST_FAILED) ? ACCURATE_CAST_FAILED : converted;
@@ -24762,7 +25508,7 @@ function resolveNumericTryConversion(
   if (target === undefined) throw new Error(`Invalid target for ${name}`);
   const source = inferExpressionType(args[0]!, columns);
   if (source === undefined) throw new Error(`${name} cannot infer its argument type`);
-  const scalar = comparisonStructureType(source)!;
+  const scalar = comparisonStructureType(removeLowCardinalityFromType(source))!;
   const fallback = args[defaultIndex] === undefined ? undefined : inferExpressionType(args[defaultIndex]!, columns);
   if (args[defaultIndex] !== undefined && (fallback === undefined || removeLowCardinalityFromType(fallback) !== target)) {
     throw wrongDefaultType(target, String(fallback));
@@ -24773,7 +25519,7 @@ function resolveNumericTryConversion(
   let result: DataType = scalar === 'Nothing' && conversion.mode !== 'default' ? 'Nullable(Nothing)' :
     conversion.mode === 'null' || conversion.mode === 'zero' && isNullableType(source) ? nullableType(target) : target;
   if (!decimal && (isLowCardinalityDataType(source) || fallback !== undefined && isLowCardinalityDataType(fallback))) {
-    result = lowCardinalityDataType(result as Parameters<typeof lowCardinalityDataType>[0]);
+    result = lowCardinalityIfAllowed(result);
   }
   return { mode: conversion.mode, target, result, source, defaultIndex };
 }
@@ -24908,11 +25654,13 @@ function compositeCastFor(source: DataType, target: DataType): (value: unknown) 
   return convert;
 }
 
-const scalarCasts = [new Map<DataType, Map<DataType, ReturnType<typeof scalarCast>>>(), new Map<DataType, Map<DataType, ReturnType<typeof scalarCast>>>()] as const;
+/** Prepared conversions, first for CAST and then for accurateCast, with each kind of overflow of a Date or a DateTime. */
+const scalarCasts = Array.from({ length: 6 }, () => new Map<DataType, Map<DataType, ReturnType<typeof scalarCast>>>());
 
 /** The conversion between two types that are neither text nor made of other values, or `undefined` for other types. */
 function scalarCastFor(source: DataType, target: DataType, accurate: boolean): ReturnType<typeof scalarCast> {
-  const sources = scalarCasts[accurate ? 1 : 0];
+  const overflow = target.startsWith('Date') ? dateTimeOverflow() : 'ignore';
+  const sources = scalarCasts[(overflow === 'ignore' ? 0 : overflow === 'saturate' ? 2 : 4) + (accurate ? 1 : 0)]!;
   let targets = sources.get(source);
   if (targets === undefined) {
     if (sources.size >= 1000) sources.clear();
@@ -24920,10 +25668,14 @@ function scalarCastFor(source: DataType, target: DataType, accurate: boolean): R
   }
   const known = targets.get(target);
   if (known !== undefined || targets.has(target)) return known;
-  const convert = scalarCast(source, target, accurate);
+  const convert = scalarCast(source, target, accurate, overflow);
   if (targets.size >= 1000) targets.clear();
   targets.set(target, convert);
   return convert;
+}
+
+function dateTimeOverflow(): DateTimeOverflow {
+  return expressionSetting(DATE_TIME_OVERFLOW_SETTING) as DateTimeOverflow | undefined ?? 'ignore';
 }
 
 /** The converter of CAST from one type to another; it looks at the types once instead of for every value. */
@@ -24942,20 +25694,38 @@ function castFor(source: DataType, target: DataType): (value: unknown) => unknow
   return (value) => castValue(value, source, target);
 }
 
+const dynamicTextSettingsCache = new WeakMap<object, FormatSettings>();
+
+/** How the type of text is inferred that becomes Dynamic. Its elements are not Nullable. */
+function dynamicTextSettings(): FormatSettings {
+  const values = expressionSettings.getStore()?.settings ?? new Map<string, QuerySettingValue>();
+  let settings = dynamicTextSettingsCache.get(values);
+  if (settings === undefined) {
+    settings = new FormatSettings(new Map([...values, ['schema_inference_make_columns_nullable', '0']]));
+    dynamicTextSettingsCache.set(values, settings);
+  }
+  return settings;
+}
+
 /** Converts a value to a type as CAST does. */
 function castValue(value: unknown, source: DataType | undefined, target: DataType): unknown {
-  if (isVariantDataType(target)) return convertToVariant(value, source, target, true);
+  if (isVariantDataType(target)) return convertToVariant(value, source, target, expressionSetting('cast_string_to_variant_use_inference') !== false);
   if (target === 'Dynamic') {
     if (value === null) return new DynamicValue('Nothing', null);
     if (source !== undefined && isVariantDataType(source) && isDynamicValue(value)) return value;
     if (source === undefined || source === 'Dynamic') return normalizeValue('Dynamic', value);
+    if (expressionSetting('cast_string_to_dynamic_use_inference') === true &&
+        (typeof value === 'string' || value instanceof Uint8Array && isFixedStringDataType(unionScalarType(source)))) {
+      const text = typeof value === 'string' ? value : trimFixedStringPadding(value).toString('utf8');
+      const type = inferTextType(text, dynamicTextSettings(), 'field') as DataType | undefined;
+      if (type !== undefined && type !== 'String') return normalizeValue('Dynamic', new DynamicValue(type, castText(text, type)));
+    }
     return normalizeValue('Dynamic', new DynamicValue(dynamicSourceType(source), value));
   }
   if (source !== undefined && (source === 'Dynamic' || isVariantDataType(source))) {
     if (value === null || isDynamicValue(value) && value.value === null) {
       if (isNullableType(target)) return null;
-      // Here the default of Date32 is day 0, not the first day of its range.
-      return target === 'Date32' ? 0 : defaultValueForStorageType(target);
+      return blankValueForType(target);
     }
     if (!isDynamicValue(value) || !isDataType(value.type)) throw new Error('Invalid Variant value');
     source = value.type;
@@ -24998,7 +25768,7 @@ function castToColumn(value: unknown, source: DataType | undefined, target: Data
 function castScalarValue(value: unknown, source: DataType | undefined, target: DataType): unknown {
   const sourceScalar = comparisonStructureType(source);
   const targetScalar = comparisonStructureType(target);
-  if (isVariantDataType(target)) return convertToVariant(value, source, target, true);
+  if (isVariantDataType(target)) return convertToVariant(value, source, target, expressionSetting('cast_string_to_variant_use_inference') !== false);
   if (sourceScalar !== undefined && targetScalar !== undefined && isFixedStringDataType(sourceScalar)) {
     const text = fixedTextFor(value as string | Uint8Array, sourceScalar, targetScalar);
     if (text !== undefined) return typeof text === 'bigint' ? text : castScalarValue(text, 'String', targetScalar);
@@ -25059,18 +25829,19 @@ function castTargetType(args: readonly Expression[], source: DataType | undefine
     throw new Error('CAST expects a value and a constant type name');
   }
   const type = parseDataType(target.value);
-  validateExplicitVariantTypes(type);
-  if (isLowCardinalityDataType(type)) {
-    const base = baseDataType(type);
-    if (base !== 'String' && !isFixedStringDataType(base) &&
-        expressionSettings.getStore()?.settings.get('allow_suspicious_low_cardinality_types') !== true) {
-      throw new ClickHouseError('SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY', `Creating columns of type ${type} is prohibited by default due ` +
-        'to expected negative impact on performance. It can be enabled with the `allow_suspicious_low_cardinality_types` setting');
-    }
-  }
+  checkNewType(type);
   const isKnown = source !== undefined && source !== 'Dynamic' && source !== 'Nullable(Nothing)' && !isVariantDataType(source);
   if (isKnown && (isArrayDataType(type) || isTupleDataType(type) || isMapDataType(type))) compositeCastFor(source, type);
-  return withTimeZoneOf(source, type);
+  return keptNullable(source, withTimeZoneOf(source, type));
+}
+
+/** Applies `cast_keep_nullable`: the result of a conversion can be NULL if its source can. */
+function keptNullable(source: DataType | undefined, target: DataType): DataType {
+  if (source === undefined || !isNullableValueType(source) || isArrayDataType(target) || isMapDataType(target) || isTupleDataType(target) ||
+      isVariantDataType(target) || target === 'Dynamic' || expressionSetting('cast_keep_nullable') !== true) return target;
+  if (!isLowCardinalityDataType(target)) return nullableType(target);
+  const inner = nullableType(lowCardinalityElementDataType(target));
+  return isDataType(`LowCardinality(${inner})`) ? `LowCardinality(${inner})` as DataType : target;
 }
 
 /** A DateTime without a time zone takes over the time zone of the time that is converted to it. */
@@ -25306,7 +26077,7 @@ function moduloVariantType(
   }
   if (known.some(isLowCardinalityDataType) &&
       known.every((type, index) => isLowCardinalityDataType(type) || isConstantTableArgument(args[index]!))) {
-    result = lowCardinalityDataType(result as Parameters<typeof lowCardinalityDataType>[0]);
+    result = lowCardinalityIfAllowed(result);
   }
   return result;
 }
@@ -25370,7 +26141,7 @@ function evaluateNumericBinaryOperation(
   const value = plainValue(left, right, leftType, rightType, scalar);
   if (value === null || !dynamic && !isVariantDataType(result)) return value;
   const wrappedType = dynamic && binaryPreservesLowCardinality(originalTypes, types, args.map(isConstantTableArgument))
-    ? lowCardinalityDataType(scalar as Parameters<typeof lowCardinalityDataType>[0]) : scalar;
+    ? lowCardinalityIfAllowed(scalar) : scalar;
   return new DynamicValue(wrappedType, value);
 }
 
@@ -25542,7 +26313,7 @@ function positiveModuloValue(
     const value = positiveModuloValue(name, left, right, leftType, rightType, concrete);
     if (value === null || !dynamic && !isVariantDataType(resultType)) return value;
     const type = dynamic && binaryPreservesLowCardinality(original, [leftType!, rightType!], constants)
-      ? lowCardinalityDataType(concrete as Parameters<typeof lowCardinalityDataType>[0]) : concrete;
+      ? lowCardinalityIfAllowed(concrete) : concrete;
     return new DynamicValue(type, value);
   }
   const scalar = comparisonStructureType(resultType)!;
@@ -26416,36 +27187,6 @@ function stringArgumentBytes(
   return Buffer.from(stringArgumentValue(value, expression, columnTypes, functionName), 'utf8');
 }
 
-function serializeTypedStringFunctionValue(value: unknown, type: DataType | undefined): string {
-  if (value === null || value === undefined) return '';
-  if (typeof value === 'string') return value;
-  if (value instanceof Uint8Array) {
-    return type !== undefined && isAggregateFunctionDataType(type)
-      ? `0x${Buffer.from(value).toString('hex')}`
-      : Buffer.from(value).toString('utf8');
-  }
-  if (typeof value === 'boolean') return value ? '1' : '0';
-  if (type !== undefined) {
-    const base = baseDataType(type);
-    if ((base === 'Float32' || base === 'Float64' || base === 'BFloat16') && typeof value === 'number') {
-      return formatFloatText(value, base === 'Float64' ? 64 : 32);
-    }
-    if ((base === 'Enum8' || base === 'Enum16') && typeof value === 'number') {
-      return enumLabelForValue(type, value);
-    }
-    const decimal = decimalTypeInfo(type);
-    if (decimal !== undefined && typeof value === 'bigint') {
-      return formatDecimalValue(value, decimal.scale);
-    }
-    if (isDateType(type)) {
-      const formatted = formatTypedValue(value, type);
-      if (typeof formatted === 'string') return formatted;
-    }
-  }
-  if (Array.isArray(value) || isJsonObjectValue(value)) return serializeJsonValue(value as JsonValue);
-  return String(value);
-}
-
 function splitFunctionMaximum(value: unknown, functionName: string): number | undefined {
   const maximum = integerFunctionArgument(value, functionName);
   if (maximum <= 0n) return undefined;
@@ -26550,18 +27291,24 @@ function truthy(value: unknown): boolean {
   return value !== null && value !== undefined && value !== '';
 }
 
+function isFilterType(type: DataType): boolean {
+  let scalar = simpleAggregateFunctionInfo(type)?.argumentType ?? type;
+  if (isLowCardinalityDataType(scalar)) scalar = lowCardinalityElementDataType(scalar);
+  if (isNullableDataType(scalar)) scalar = scalar.slice('Nullable('.length, -1) as DataType;
+  return /^(?:U?Int(?:8|16|32|64)|Float(?:32|64)|Bool|Nothing)$/.test(scalar);
+}
+
 function validateFilterType(
   clause: string,
   expression: Expression,
   columnTypes: ReadonlyMap<string, DataType>,
+  columnNames: ReadonlySet<string>,
 ): void {
   if (expression.kind === 'literal' && expression.value === null) return;
   const type = inferExpressionType(expression, columnTypes);
-  if (type === undefined) return;
-  let scalar = simpleAggregateFunctionInfo(type)?.argumentType ?? type;
-  if (isLowCardinalityDataType(scalar)) scalar = lowCardinalityElementDataType(scalar);
-  if (isNullableDataType(scalar)) scalar = scalar.slice('Nullable('.length, -1) as DataType;
-  if (!/^(?:U?Int(?:8|16|32|64)|Float(?:32|64)|Bool|Nothing)$/.test(scalar)) {
+  if (type !== undefined && !isFilterType(type)) {
+    // Something wrong inside the filter is the better answer.
+    new ExpressionCheck(CHECK_TOOLS, columnTypes, columnNames).check(expression);
     throw new ClickHouseError('ILLEGAL_TYPE_OF_COLUMN_FOR_FILTER', `Invalid type for filter in ${clause}: ${type}`);
   }
 }
@@ -26663,8 +27410,25 @@ function compareOrderValues(left: unknown, right: unknown, order: OrderItem): nu
   const rightRank = rank(right);
   if (leftRank !== rightRank) return leftRank - rightRank;
   if (leftRank === 1 || left === null || left === undefined) return 0;
-  const comparison = compareValues(left, right);
-  return order.direction === 'ASC' ? comparison : -comparison;
+  const isAscending = order.direction === 'ASC';
+  const missing = isAscending === (order.nulls !== 'FIRST') ? 1 : -1;
+  const comparison = order.collation === undefined ? compareForSorting(left, right, missing)
+    : compareCollated(left, right, collationComparator(order.collation), (a, b) => compareForSorting(a, b, missing));
+  return isAscending ? comparison : -comparison;
+}
+
+/** Compares values with every NULL and NaN in arrays, tuples and maps as the greatest value, or as the smallest one if `missing` is -1. */
+function compareForSorting(left: unknown, right: unknown, missing: 1 | -1): number {
+  if (Array.isArray(left) && Array.isArray(right)) {
+    for (let index = 0; index < left.length && index < right.length; index += 1) {
+      const compared = compareForSorting(left[index], right[index], missing);
+      if (compared !== 0) return compared;
+    }
+    return left.length - right.length;
+  }
+  const leftRank = missingValueRank(left);
+  const rightRank = missingValueRank(right);
+  return leftRank !== 0 || rightRank !== 0 ? (leftRank - rightRank) * missing : compareValues(left, right);
 }
 
 /** Values of Dynamic and Variant have the order of their type names, and values of one type have their own order. */
@@ -27835,6 +28599,12 @@ interface AggregateFunctionCombinator {
   readonly combinator: 'state' | 'merge' | 'mergeState';
 }
 
+/** Aggregate functions that take no parameters, beside those that the registry knows. */
+const NO_PARAMETERS = /^(?:timeseries(?:grouparray|lasttwosamples)|simplelinearregression|groupbitmap(?:and|or|xor)?|retention|avgweighted|count|sum|avg|min|max|any|anylast|argmin|argmax|uniq|uniqexact)(?:if|array|foreach|map|distinct|ornull|ordefault|state|merge|mergestate)*$/;
+const missingFunnelWindow = (): ClickHouseError =>
+  wrongParameterCount('Aggregate function windowFunnel requires at least one parameter: <window>, [option, [option, ...]]');
+const SIZED_AGGREGATE = /^(?:uniqupto|uniqcombined(?:64)?|topk(?:weighted)?|group(?:uniq)?array(?:last|sorted|movingavg|movingsum|array)?|array_agg)(?:if|state|merge|mergestate)*$/;
+
 function resolveAggregateParameters(
   name: string,
   expressions: readonly Expression[] | undefined,
@@ -27864,13 +28634,12 @@ function resolveAggregateParameters(
   }
   const quantile = /^(quantiles?(?:(?:(?:tdigest|timing|deterministic|dd|gk|bfloat16)(?:weighted)?|prometheushistogram|interpolatedweighted)|exact(?:low|high|inclusive|exclusive|weighted(?:interpolated)?)?)?)(?:if|state|merge|mergestate)*$/.exec(name)?.[1];
   if (expressions === undefined) {
-    if (quantile !== undefined && isDDQuantileFunction(quantile)) throw new Error(`${name} requires a relative accuracy`);
-    if (quantile !== undefined && isGKQuantileFunction(quantile)) throw new Error(`${name} requires an accuracy`);
-    if (quantile?.startsWith('quantiles')) throw new Error(`${name} expects at least one quantile level`);
+    if (quantile !== undefined) checkQuantileParameters(quantile, 0, isDDQuantileFunction(quantile) || isGKQuantileFunction(quantile));
+    if (/^windowfunnel/.test(name)) throw missingFunnelWindow();
     return undefined;
   }
   const constant = (item: Expression): boolean => {
-    if (item.kind === 'queryParameter' || item.kind === 'literal') return true;
+    if (item.kind === 'queryParameter' || item.kind === 'literal' || isConstantWindowArgument(item)) return true;
     if (item.kind === 'tuple') return item.elements.every(constant);
     if (item.kind === 'unary') return constant(item.operand);
     if (item.kind === 'binary') return constant(item.left) && constant(item.right);
@@ -27885,9 +28654,23 @@ function resolveAggregateParameters(
     const value = evaluate(item, {}, [], columnTypes);
     if (value instanceof Uint8Array) return Buffer.from(value);
     if (typeof value === 'number' && Number.isSafeInteger(value) && !(item.kind === 'literal' && item.numericText !== undefined)) return BigInt(value);
+    if (typeof value === 'bigint' && decimalTypeInfo(comparisonStructureType(inferExpressionType(item, columnTypes)) ?? '') !== undefined) {
+      return decimalOperandAsNumber(value, inferExpressionType(item, columnTypes));
+    }
     if (value === null || typeof value === 'number' || typeof value === 'bigint' || typeof value === 'string' || typeof value === 'boolean') return value;
     throw new Error(`${name} has an unsupported parameter`);
   };
+  if (NO_PARAMETERS.test(name)) {
+    if (expressions.length === 0) return undefined;
+    throw withoutParameters(bareName);
+  }
+  if (quantile !== undefined) {
+    checkQuantileParameters(quantile, expressions.length, isDDQuantileFunction(quantile) || isGKQuantileFunction(quantile));
+  }
+  if (quantile !== undefined || SIZED_AGGREGATE.test(name)) {
+    const variable = expressions.find((expression) => !constant(expression));
+    if (variable !== undefined) throw nonConstantParameter(bareName, expressionName(variable));
+  }
   if (/^groupconcat(?:if|array|foreach|map|distinct|ornull|ordefault|state|merge|mergestate)*$/.test(name)) {
     const concatConstant = (item: Expression): boolean => constant(item) ||
       item.kind === 'function' && item.parameters === undefined &&
@@ -27929,14 +28712,6 @@ function resolveAggregateParameters(
       return typeof value === 'boolean' ? BigInt(value) : value;
     });
   }
-  if (/^timeseries(?:grouparray|lasttwosamples)(?:if|array|foreach|map|distinct|ornull|ordefault|state|merge|mergestate)*$/.test(name)) {
-    if (expressions.length !== 0) throw new Error(`${name} does not accept parameters`);
-    return undefined;
-  }
-  if (/^simplelinearregression(?:if|array|foreach|map|distinct|ornull|ordefault|state|merge|mergestate)*$/.test(name)) {
-    if (expressions.length !== 0) throw new Error(`${name} does not accept parameters`);
-    return undefined;
-  }
   if (MASKS_NAME.test(name)) {
     if (expressions.length === 0) return undefined;
     throw new ClickHouseError('AGGREGATE_FUNCTION_DOESNT_ALLOW_PARAMETERS',
@@ -27948,14 +28723,6 @@ function resolveAggregateParameters(
     checkVectorParameters(values);
     return values.length === 0 ? undefined : values;
   }
-  if (/^groupbitmap(?:and|or|xor)?(?:if|array|foreach|map|distinct|ornull|ordefault|state|merge|mergestate)*$/.test(name)) {
-    if (expressions.length !== 0) throw new Error(`${name} does not accept parameters`);
-    return undefined;
-  }
-  if (/^retention(?:if|array|foreach|map|distinct|ornull|ordefault|state|merge|mergestate)*$/.test(name)) {
-    if (expressions.length !== 0) throw new Error('retention does not accept parameters');
-    return undefined;
-  }
   if (/^sequence(?:match|count|matchevents)(?:if|array|foreach|map|distinct|ornull|ordefault|state|merge|mergestate)*$/.test(name)) {
     const patternConstant = (item: Expression): boolean => constant(item) ||
       item.kind === 'function' && item.parameters === undefined &&
@@ -27966,14 +28733,11 @@ function resolveAggregateParameters(
     return values;
   }
   if (/^windowfunnel(?:if|array|foreach|map|distinct|ornull|ordefault|state|merge|mergestate)*$/.test(name)) {
-    if (expressions.length === 0 || !expressions.every(constant)) throw new Error(`${name} expects a window and optional modes`);
+    if (expressions.length === 0) throw missingFunnelWindow();
+    if (!expressions.every(constant)) throw new Error(`${name} expects a window and optional modes`);
     const values = expressions.map(parameter);
     if (typeof values[0] === 'boolean') values[0] = BigInt(values[0]);
     return values;
-  }
-  if (/^avgweighted(?:if|array|foreach|map|distinct|ornull|ordefault|state|merge|mergestate)*$/.test(name)) {
-    if (expressions.length !== 0) throw new Error(name + ' does not accept parameters');
-    return undefined;
   }
   if (/^argand(?:min|max)(?:if|array|foreach|map|distinct|ornull|ordefault|state|merge|mergestate)*$/.test(name)) {
     if (!expressions.every(constant)) throw new Error(`${name} expects constant parameters`);
@@ -27992,25 +28756,25 @@ function resolveAggregateParameters(
     return values;
   }
   if (/^(?:topk|topkweighted)(?:if|state|merge|mergestate)*$/.test(name)) {
-    if (expressions.length < 1 || expressions.length > 3) throw new Error(`${name} expects up to three parameters`);
+    if (expressions.length > 3) {
+      throw new ClickHouseError('TOO_MANY_ARGUMENTS_FOR_FUNCTION', `Aggregate function '${aggregateFunctionDisplayName(bareName)}' requires three parameters or less`);
+    }
+    if (expressions.length === 0) return undefined;
     const values: AggregateFunctionParameter[] = expressions.map((expression, index) => {
       if (!constant(expression)) throw new Error(`${name} parameters must be constant integers`);
       const value = evaluate(expression, {}, [], columnTypes);
       if (index === 2 && value === 'counts') return 'counts';
-      if ((typeof value !== 'bigint' && !(typeof value === 'number' && Number.isSafeInteger(value))) || BigInt(value) <= 0n) {
-        throw new Error(`${name} parameters must be positive integers`);
+      const size = Math.trunc(Number(numericParameter(value, 'unsigned long')));
+      if (!(size > 0 && size <= Number.MAX_SAFE_INTEGER)) {
+        throw new ClickHouseError('ARGUMENT_OUT_OF_BOUND', `Parameter ${size} is illegal for aggregate function '${aggregateFunctionDisplayName(bareName)}'`);
       }
       if (index === 2) throw new Error(`${name} only supports the counts option`);
-      return BigInt(value);
+      return BigInt(size);
     });
     if ((values[0] as bigint) * (values[1] as bigint | undefined ?? 3n) > 0xff_ffffn) throw new Error(`${name} capacity is too large`);
     return values;
   }
   if (quantile !== undefined && isGKQuantileFunction(quantile)) {
-    if (expressions.length < (quantile.startsWith('quantiles') ? 2 : 1) ||
-        !quantile.startsWith('quantiles') && expressions.length > 2 || !expressions.every(constant)) {
-      throw new Error(`${name} has invalid accuracy or levels`);
-    }
     return expressions.map((expression, index) => {
       const raw = evaluate(expression, {}, [], columnTypes);
       if (index === 0) {
@@ -28018,22 +28782,16 @@ function resolveAggregateParameters(
         if (type === undefined || !/^(?:U?Int(?:8|16|32|64))$/.test(type) ||
             typeof raw !== 'bigint' && !(typeof raw === 'number' && Number.isSafeInteger(raw)) ||
             BigInt(raw as number | bigint) <= 0n || BigInt(raw as number | bigint) > 0x7fff_ffff_ffff_ffffn) {
-          throw new Error(`${name} accuracy must be a positive integer`);
+          throw new ClickHouseError(BigInt(typeof raw === 'bigint' || typeof raw === 'number' && Number.isInteger(raw) ? raw : 1) <= 0n
+            ? 'BAD_ARGUMENTS' : 'ILLEGAL_TYPE_OF_ARGUMENT',
+            `Aggregate function ${aggregateFunctionDisplayName(bareName)} requires accuracy parameter with positive value`);
         }
         return BigInt(raw as number | bigint);
       }
-      const level = typeof raw === 'bigint' || typeof raw === 'boolean' ? Number(raw) : raw;
-      if (typeof level !== 'number' || !Number.isFinite(level) || level < 0 || level > 1) {
-        throw new Error(`${name} levels must be constant numbers in [0, 1]`);
-      }
-      return level;
+      return quantileLevel(raw);
     });
   }
   if (quantile !== undefined && isDDQuantileFunction(quantile)) {
-    if (expressions.length < (quantile.startsWith('quantiles') ? 2 : 1) ||
-        !quantile.startsWith('quantiles') && expressions.length > 2 || !expressions.every(constant)) {
-      throw new Error(`${name} has invalid relative accuracy or levels`);
-    }
     return expressions.map((expression, index) => {
       const raw = evaluate(expression, {}, [], columnTypes);
       if (index === 0) {
@@ -28042,56 +28800,49 @@ function resolveAggregateParameters(
         }
         return raw;
       }
-      const level = typeof raw === 'bigint' || typeof raw === 'boolean' ? Number(raw) : raw;
-      if (typeof level !== 'number' || !Number.isFinite(level) || level < 0 || level > 1) {
-        throw new Error(`${name} levels must be constant numbers in [0, 1]`);
-      }
-      return level;
+      return quantileLevel(raw);
     });
   }
   if (quantile !== undefined) {
     if (expressions.length === 0 && (isTDigestQuantileFunction(quantile) || isTimingQuantileFunction(quantile) || isDeterministicQuantileFunction(quantile)) && !quantile.startsWith('quantiles')) return undefined;
-    if (expressions.length === 0 || !quantile.startsWith('quantiles') && expressions.length !== 1) {
-      throw new Error(`${name} has an invalid number of quantile levels`);
-    }
     return expressions.map((expression) => {
-      if (!constant(expression)) throw new Error(`${name} levels must be constant numbers in [0, 1]`);
-      const raw = evaluate(expression, {}, [], columnTypes);
-      const value = typeof raw === 'bigint' || typeof raw === 'boolean' ? Number(raw) : raw;
-      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
-        throw new Error(`${name} levels must be constant numbers in [0, 1]`);
-      }
-      return value;
+      const level = evaluate(expression, {}, [], columnTypes);
+      return quantileLevel(typeof level === 'bigint' ? decimalOperandAsNumber(level, inferExpressionType(expression, columnTypes)) : level);
     });
   }
   if (/^uniqupto(?:if|state|merge|mergestate)*$/.test(name)) {
-    if (expressions.length !== 1 || !constant(expressions[0]!)) throw new Error(`${name} expects one threshold`);
-    const value = evaluate(expressions[0]!, {}, [], columnTypes);
-    if ((typeof value !== 'bigint' && typeof value !== 'number') || !Number.isFinite(Number(value)) ||
-        Number(value) < 0 || Number(value) > 100) throw new Error(`${name} threshold must be between 0 and 100`);
+    if (expressions.length === 0) return undefined;
+    if (expressions.length > 1) throw wrongParameterCount('Aggregate function uniqUpTo requires one parameter or less');
+    const value = numericParameter(evaluate(expressions[0]!, {}, [], columnTypes), 'unsigned long');
+    if (!(Number(value) >= 0 && Number(value) <= 100)) {
+      throw new ClickHouseError('ARGUMENT_OUT_OF_BOUND', 'Too large parameter for aggregate function uniqUpTo. Maximum: 100');
+    }
     return [Number.isInteger(Number(value)) ? BigInt(value) : value];
   }
   if (/^uniqcombined(?:64)?(?:if|state|merge|mergestate)*$/.test(name)) {
-    if (expressions.length !== 1 || !constant(expressions[0]!)) throw new Error(`${name} expects one precision parameter`);
-    const value = evaluate(expressions[0]!, {}, [], columnTypes);
-    if ((typeof value !== 'bigint' && typeof value !== 'number') || !Number.isInteger(Number(value)) ||
-        Number(value) < 12 || Number(value) > 20) throw new Error(`${name} precision must be between 12 and 20`);
+    const display = aggregateFunctionDisplayName(bareName);
+    if (expressions.length === 0) return undefined;
+    if (expressions.length > 1) throw wrongParameterCount(`Aggregate function ${display} requires one parameter or less`);
+    const value = numericParameter(evaluate(expressions[0]!, {}, [], columnTypes), 'unsigned long');
+    if (!Number.isInteger(Number(value)) || Number(value) < 12 || Number(value) > 20) {
+      throw new ClickHouseError('ARGUMENT_OUT_OF_BOUND', `Parameter for aggregate function ${display} is out of range: [12, 20]`);
+    }
     return [BigInt(value)];
   }
-  if (!/^(?:grouparray|grouparraylast|grouparraysorted|grouparraymovingavg|grouparraymovingsum|grouparrayarray|groupuniqarray|array_agg)(?:if|state|merge|mergestate)*$/.test(name) || expressions.length !== 1) {
-    throw new Error(`${name} expects one size parameter`);
+  if (!/^(?:grouparray|grouparraylast|grouparraysorted|grouparraymovingavg|grouparraymovingsum|grouparrayarray|groupuniqarray|array_agg)(?:if|state|merge|mergestate)*$/.test(name)) throw withoutParameters(bareName);
+  const wrongSize = (): ClickHouseError => new ClickHouseError('BAD_ARGUMENTS',
+    `Parameter for aggregate function ${aggregateFunctionDisplayName(bareName)} should be positive ${name.startsWith('grouparraymoving') ? 'integer' : 'number'}`);
+  if (expressions.length === 0) return undefined;
+  if (expressions.length > 1) {
+    throw wrongParameterCount(`Incorrect number of parameters for aggregate function ${aggregateFunctionDisplayName(bareName)}, should be 0 or 1`);
   }
   const expression = expressions[0]!;
   const type = inferExpressionType(expression, columnTypes);
-  if (!constant(expression) || type === undefined || !/^(?:Bool|(?:U?Int)(?:8|16|32|64|128|256|512))$/.test(type)) {
-    throw new Error(`${name} size must be a constant positive integer`);
-  }
+  if (type === undefined || !/^(?:Bool|(?:U?Int)(?:8|16|32|64|128|256|512))$/.test(comparisonStructureType(type) ?? '')) throw wrongSize();
   const raw = evaluate(expression, {}, [], columnTypes);
   const value = typeof raw === 'boolean' ? Number(raw) : raw;
   if ((typeof value !== 'bigint' && !(typeof value === 'number' && Number.isSafeInteger(value))) ||
-      BigInt(value) <= 0n || BigInt(value) > 0xffff_ffff_ffff_ffffn) {
-    throw new Error(`${name} size must be a constant positive integer`);
-  }
+      BigInt(value) <= 0n || BigInt(value) > 0xffff_ffff_ffff_ffffn) throw wrongSize();
   return [BigInt(value)];
 }
 
@@ -28442,522 +29193,110 @@ function orderValue(
   return evaluateResultExpression(expression, result, columnTypes);
 }
 
-type FillIncrement =
-  | { readonly kind: 'numeric'; readonly amount: number | bigint }
-  | { readonly kind: 'interval'; readonly interval: EvaluatedInterval };
-
-function applyOrderByFill(
-  sourceRows: readonly EvaluatedResult[],
-  orderBy: SelectStatement['orderBy'],
-  interpolate: SelectStatement['interpolate'],
-  items: readonly SelectItem[],
-  sourceTypes: ReadonlyMap<string, DataType>,
-): EvaluatedResult[] {
-  if (interpolate !== undefined && !orderBy.some((item) => item.fill !== undefined)) {
-    throw new Error('INTERPOLATE requires ORDER BY WITH FILL');
-  }
-
-  const outputTypes = new Map(sourceTypes);
+/** What the engine knows about the types of the output columns. */
+function outputColumnTypes(items: readonly SelectItem[], sourceTypes: ReadonlyMap<string, DataType>): ReadonlyMap<string, DataType> {
+  const types = new Map(sourceTypes);
   for (const item of items) {
     const type = inferExpressionType(item.expression, sourceTypes);
-    if (type !== undefined) outputTypes.set(itemName(item), type);
+    if (type !== undefined) types.set(itemName(item), type);
   }
-  const interpolation = interpolate;
-  let rows = [...sourceRows];
-  for (let orderIndex = 0; orderIndex < orderBy.length; orderIndex += 1) {
-    const order = orderBy[orderIndex]!;
-    if (order.fill === undefined) continue;
-    if (order.fill.from !== undefined && order.fill.staleness !== undefined) {
-      throw new Error('WITH FILL cannot combine FROM and STALENESS');
-    }
-    const keyType = inferExpressionType(order.expression, outputTypes);
-    if (keyType === undefined || (!isNumericBaseType(keyType) && !isDateType(keyType))) {
-      throw new Error('WITH FILL supports numeric, Date, Date32, DateTime, and DateTime64 ORDER BY expressions');
-    }
-    const groups: { readonly prefix: readonly unknown[]; readonly rows: EvaluatedResult[] }[] = [];
-    const groupsByPrefix = new Map<string, { readonly prefix: readonly unknown[]; readonly rows: EvaluatedResult[] }>();
-    for (const row of rows) {
-      const prefix = mapPreservingFloatBits(orderBy.slice(0, orderIndex), (item, index) =>
-        orderValue(item.expression, row, outputTypes, index),
-      );
-      const groupKey = valueListKey(prefix, false);
-      let group = groupsByPrefix.get(groupKey);
-      if (group === undefined) {
-        group = { prefix, rows: [] };
-        groups.push(group);
-        groupsByPrefix.set(groupKey, group);
-      }
-      group.rows.push(row);
-    }
-    if (groups.length === 0 && orderIndex === 0 && order.fill.from !== undefined && order.fill.to !== undefined) {
-      groups.push({ prefix: [], rows: [] });
-    }
-    rows = groups.flatMap((group) => fillOrderedGroup(
-      group.rows,
-      group.prefix,
-      orderIndex,
-      orderBy,
-      order.fill!,
-      keyType,
-      interpolation,
-      items,
-      sourceTypes,
-      outputTypes,
-    ));
-  }
-  return rows;
+  return types;
 }
 
-function fillOrderedGroup(
-  rows: readonly EvaluatedResult[],
-  prefix: readonly unknown[],
-  orderIndex: number,
-  orderBy: SelectStatement['orderBy'],
-  fill: NonNullable<SelectStatement['orderBy'][number]['fill']>,
-  keyType: DataType,
-  interpolate: SelectStatement['interpolate'],
-  items: readonly SelectItem[],
-  sourceTypes: ReadonlyMap<string, DataType>,
-  outputTypes: ReadonlyMap<string, DataType>,
-): EvaluatedResult[] {
-  const order = orderBy[orderIndex]!;
-  const direction = order.direction === 'ASC' ? 1 : -1;
-  const sorted = rows.map((row, index) => ({ row, index, key: orderValue(order.expression, row, outputTypes, orderIndex) }))
-    .sort((left, right) => compareFillDirection(left.key, right.key, direction) || left.index - right.index);
-  const actualKeys = sorted.flatMap((item) => item.key === null || item.key === undefined ? [] : [item.key]);
-  const context = sorted[0]?.row;
-  const from = fill.from === undefined
-    ? undefined
-    : normalizeFillKey(evaluateFillExpression(fill.from, context, outputTypes), fill.from, keyType, outputTypes);
-  const to = fill.to === undefined
-    ? undefined
-    : normalizeFillKey(evaluateFillExpression(fill.to, context, outputTypes), fill.to, keyType, outputTypes);
-  const increment = fill.step === undefined
-    ? defaultFillIncrement(keyType)
-    : fillIncrementFromExpression(fill.step, context, keyType, outputTypes);
-  if (increment.kind === 'interval' && increment.interval.offset <= 0) {
-    throw new Error('WITH FILL STEP must be greater than zero');
-  }
-  const staleness = fill.staleness === undefined
-    ? undefined
-    : fillIncrementFromExpression(fill.staleness, context, keyType, outputTypes);
-  if (staleness?.kind === 'numeric' && staleness.amount === 0 ||
-      staleness?.kind === 'numeric' && staleness.amount === 0n ||
-      staleness?.kind === 'interval' && staleness.interval.offset <= 0) {
-    throw new Error('WITH FILL STALENESS must be greater than zero');
-  }
-  const start = from ?? actualKeys[0];
-  const end = to ?? actualKeys[actualKeys.length - 1];
-  if (start === undefined || end === undefined) return rows.slice();
-  const insideRange = (value: unknown): boolean =>
-    compareFillDirection(value, start, direction) >= 0 &&
-    compareFillDirection(value, end, direction) < 0;
-  const output: EvaluatedResult[] = [];
-  let previous: EvaluatedResult | undefined;
-  let cursor: unknown = start;
-  let previousOriginal: unknown;
-  let startEmitted = from === undefined;
-  const outputKeyNames = fillOutputColumnNames(orderBy, items);
-
-  const generate = (value: unknown): void => {
-    output.push(createFilledResult(
-      normalizeFillGeneratedValue(value, keyType),
-      prefix,
-      orderIndex,
-      orderBy,
-      interpolate,
-      items,
-      sourceTypes,
-      outputTypes,
-      outputKeyNames,
-      previous,
-    ));
-    previous = output[output.length - 1];
-  };
-
-  for (const item of sorted) {
-    if (item.key === null || item.key === undefined) {
-      output.push(item.row);
-      previous = item.row;
-      continue;
-    }
-    if (compareFillDirection(item.key, start, direction) < 0) {
-      output.push(item.row);
-      previous = item.row;
-      continue;
-    }
-    if (!startEmitted && compareFillDirection(item.key, start, direction) > 0) {
-      if (insideRange(start)) generate(start);
-      startEmitted = true;
-    }
-    if (compareValues(item.key, start) === 0) startEmitted = true;
-
-    if (staleness === undefined) {
-      let reachesOriginal = false;
-      while (true) {
-        if (compareFillDirection(cursor, end, direction) >= 0) break;
-        const candidate = tryAddFillIncrement(cursor, increment, direction, keyType);
-        if (candidate === undefined) break;
-        if (!insideRange(candidate) || compareFillDirection(candidate, item.key, direction) >= 0) break;
-        assertFillProgress(cursor, candidate, direction);
-        generate(candidate);
-        cursor = candidate;
-      }
-      if (compareFillDirection(cursor, end, direction) < 0) {
-        const next = tryAddFillIncrement(cursor, increment, direction, keyType);
-        reachesOriginal = next !== undefined && insideRange(next) && compareValues(next, item.key) === 0;
-      }
-      if (reachesOriginal) cursor = item.key;
-    } else if (previousOriginal !== undefined) {
-      const staleEnd = tryAddFillIncrement(previousOriginal, staleness, direction, keyType);
-      while (true) {
-        if (compareFillDirection(cursor, end, direction) >= 0) break;
-        const candidate = tryAddFillIncrement(cursor, increment, direction, keyType);
-        if (candidate === undefined) break;
-        if (!insideRange(candidate) || compareFillDirection(candidate, item.key, direction) >= 0 ||
-            staleEnd !== undefined && compareFillDirection(candidate, staleEnd, direction) >= 0) break;
-        assertFillProgress(cursor, candidate, direction);
-        generate(candidate);
-        cursor = candidate;
-      }
-    }
-
-    output.push(item.row);
-    previous = item.row;
-    if (staleness !== undefined) {
-      cursor = item.key;
-      previousOriginal = item.key;
-    }
-  }
-
-  if (!startEmitted && from !== undefined && insideRange(start)) {
-    generate(start);
-    startEmitted = true;
-  }
-  if (staleness === undefined || previousOriginal !== undefined) {
-    while (true) {
-      const anchor = staleness === undefined ? cursor : previousOriginal;
-      if (anchor === undefined) break;
-      if (compareFillDirection(cursor, end, direction) >= 0) break;
-      const candidate = tryAddFillIncrement(cursor, increment, direction, keyType);
-      if (candidate === undefined) break;
-      if (!insideRange(candidate)) break;
-      if (staleness !== undefined) {
-        const staleEnd = tryAddFillIncrement(anchor, staleness, direction, keyType);
-        if (staleEnd !== undefined && compareFillDirection(candidate, staleEnd, direction) >= 0) break;
-      }
-      assertFillProgress(cursor, candidate, direction);
-      generate(candidate);
-      cursor = candidate;
-    }
-  }
-  return output;
-}
-
-function evaluateFillExpression(
-  expression: Expression,
-  result: EvaluatedResult | undefined,
-  columnTypes: ReadonlyMap<string, DataType>,
-): unknown {
-  if (result === undefined) return evaluate(expression, {}, [], columnTypes);
-  const row = copyRow(result.sourceRow, result.values);
-  return evaluateGroupedExpression(
-    expression,
-    row,
-    result.groupRows,
-    columnTypes,
-    result.groupingContext,
-  );
-}
-
-function normalizeFillKey(
-  value: unknown,
-  expression: Expression,
-  type: DataType,
-  columnTypes: ReadonlyMap<string, DataType>,
-): ColumnValue {
-  if (value === null || value === undefined || intervalUnitForExpression(expression, columnTypes) !== undefined ||
-      typeof value === 'number' && !Number.isFinite(value)) {
-    throw new Error('WITH FILL FROM and TO values must be non-NULL values matching the ORDER BY expression');
-  }
-  const expressionType = inferExpressionType(expression, columnTypes);
-  if (expressionType === type && typeof value === 'bigint' &&
-      (baseDataType(type) === 'DateTime64' || scalarDecimalTypeInfo(type) !== undefined)) {
-    return value;
-  }
-  if (expressionType !== undefined &&
-      (scalarDecimalTypeInfo(expressionType) !== undefined && scalarDecimalTypeInfo(type) !== undefined ||
-        isDateType(expressionType) && isDateType(type))) {
-    return convertInsertSelectValue(value, expressionType, type) as ColumnValue;
-  }
-  const numericText = numericTextOf(expression);
-  const input = numericText === undefined ? value : exactNumericLiteral(numericText);
-  return normalizeValue(type, input);
-}
-
-function normalizeFillGeneratedValue(value: unknown, type: DataType): ColumnValue {
-  if (typeof value === 'bigint') {
-    const decimal = scalarDecimalTypeInfo(type);
-    if (decimal !== undefined) {
-      const limit = 10n ** BigInt(decimal.maxPrecision);
-      if (value <= -limit || value >= limit) {
-        throw new Error(`WITH FILL value is outside the range of ${type}`);
-      }
-      return value;
-    }
-    if (baseDataType(type) === 'DateTime64') {
-      formatDateTime64Value(value, dateTime64PrecisionOf(type) ?? 3, timeZoneOf(type));
-      return value;
-    }
-  }
-  return normalizeValue(type, value);
-}
-
-function tryAddFillIncrement(
-  value: unknown,
-  increment: FillIncrement,
-  direction: 1 | -1,
-  type: DataType,
-): ColumnValue | undefined {
-  try {
-    return addFillIncrement(value, increment, direction, type);
-  } catch (error) {
-    if (error instanceof Error && /outside (?:the )?(?:supported )?range/i.test(error.message)) {
-      return undefined;
-    }
-    throw error;
-  }
-}
-
-function defaultFillIncrement(type: DataType): FillIncrement {
-  if (isDateType(type)) {
-    const unit: WindowIntervalUnit = baseDataType(type) === 'Date' || baseDataType(type) === 'Date32'
-      ? 'DAY'
-      : 'SECOND';
-    return { kind: 'interval', interval: { offset: 1, unit } };
-  }
-  const decimal = scalarDecimalTypeInfo(type);
-  if (decimal !== undefined) return { kind: 'numeric', amount: 10n ** BigInt(decimal.scale) };
-  const base = baseDataType(type);
-  if (base === 'Int64' || base === 'UInt64' || isDynamicIntegerType(base)) {
-    return { kind: 'numeric', amount: 1n };
-  }
-  return { kind: 'numeric', amount: 1 };
-}
-
-function fillIncrementFromExpression(
-  expression: Expression,
-  result: EvaluatedResult | undefined,
-  type: DataType,
-  columnTypes: ReadonlyMap<string, DataType>,
-): FillIncrement {
-  const value = evaluateFillExpression(expression, result, columnTypes);
-  const intervalType = intervalUnitForExpression(expression, columnTypes);
-  if (intervalType !== undefined && value !== null) return { kind: 'interval', interval: { offset: Number(value), unit: intervalType } };
-  if ((typeof value !== 'number' && typeof value !== 'bigint') ||
-      (typeof value === 'number' && !Number.isFinite(value))) {
-    throw new Error('WITH FILL STEP and STALENESS must be numeric values or INTERVAL expressions');
-  }
-  const expressionType = inferExpressionType(expression, columnTypes);
-  if (expressionType !== undefined && !isNumericBaseType(expressionType)) {
-    throw new Error('WITH FILL STEP and STALENESS expressions must be numeric');
-  }
-  const base = baseDataType(type);
-  const numericText = numericTextOf(expression);
-  const exactValue = numericText === undefined ? value : exactNumericLiteral(numericText);
-  let amount: number | bigint;
-  const sourceDecimal = expressionType === undefined ? undefined : scalarDecimalTypeInfo(expressionType);
-  const targetDecimal = scalarDecimalTypeInfo(type);
-  if (targetDecimal !== undefined) {
-    amount = sourceDecimal !== undefined && typeof value === 'bigint'
-      ? expressionType === type
-        ? value
-        : convertInsertSelectValue(value, expressionType!, type) as number | bigint
-      : normalizeValue(type, exactValue) as number | bigint;
-  } else if (base === 'DateTime64') {
-    const decimalText = sourceDecimal !== undefined && typeof value === 'bigint'
-      ? formatDecimalValue(value, sourceDecimal.scale)
-      : undefined;
-    amount = normalizeValue(type, decimalText === undefined
-      ? exactValue
-      : exactNumericLiteral(decimalText)) as number | bigint;
-  } else if (base === 'Float32' || base === 'Float64') {
-    amount = Number(value);
-  } else if (typeof value === 'bigint') {
-    amount = isNumericBaseType(type) ? normalizeValue(type, exactValue) as number | bigint : value;
-  } else {
-    const numericAmount = Number(value);
-    if (!Number.isSafeInteger(numericAmount)) {
-      throw new Error('WITH FILL STEP and STALENESS must use whole units for integer and Date keys');
-    }
-    amount = isNumericBaseType(type) ? normalizeValue(type, exactValue) as number | bigint : numericAmount;
-  }
-  if (typeof amount === 'bigint') amount = amount < 0n ? -amount : amount;
-  else amount = Math.abs(amount);
-  if (amount === 0 || amount === 0n) {
-    throw new Error('WITH FILL STEP and STALENESS must be greater than zero');
-  }
-  return { kind: 'numeric', amount };
-}
-
-function addFillIncrement(
-  value: unknown,
-  increment: FillIncrement,
-  direction: 1 | -1,
-  type: DataType,
-): ColumnValue {
-  if (increment.kind === 'interval') {
-    const result = addExpressionInterval(value, increment.interval, direction, type);
-    if (baseDataType(type) === 'DateTime64' && typeof result === 'bigint') {
+function orderFillColumns(
+  orderBy: SelectStatement['orderBy'], items: readonly SelectItem[], sourceTypes: ReadonlyMap<string, DataType>,
+): readonly FillColumn[] {
+  if (orderBy.every((item) => item.fill === undefined)) return [];
+  const types = outputColumnTypes(items, sourceTypes);
+  return readFillColumns(orderBy, {
+    typeOf: (expression) => inferExpressionType(expression, types), isConstant: isConstantTableArgument,
+    evaluate: (expression) => evaluate(expression, {}, [], types), key: expressionKey, text: expressionName,
+    intervalUnit: (expression) => intervalUnitForExpression(expression, types),
+    addInterval: (value, unit, count, type) => {
+      const interval = { offset: count, unit: unit as WindowIntervalUnit };
+      const result = addExpressionInterval(value, interval, 1, type);
+      if (baseDataType(type) !== 'DateTime64' || typeof result !== 'bigint') return result;
       const precision = dateTime64PrecisionOf(type) ?? 3;
-      const resultType = calendarFunctionType(intervalArithmeticName(increment.interval.unit), [type, 'Int64'], []);
-      const resultPrecision = resultType === undefined ? precision : dateTime64PrecisionOf(resultType) ?? precision;
-      return rescaleDateTime64(result, resultPrecision, precision);
-    }
-    return result;
-  }
-  if (typeof value !== 'number' && typeof value !== 'bigint') {
-    throw new Error('WITH FILL can only increment numeric and date/time values');
-  }
-  const base = baseDataType(type);
-  if (base === 'Date' || base === 'Date32') {
-    const days = typeof increment.amount === 'bigint' ? Number(increment.amount) : increment.amount;
-    if (!Number.isSafeInteger(days)) throw new Error('WITH FILL step is outside the supported date range');
-    const next = Number(value) + days * direction;
-    if (!Number.isSafeInteger(next)) throw new Error('WITH FILL value is outside the supported date range');
-    return next;
-  }
-  if (base === 'DateTime') {
-    const seconds = typeof increment.amount === 'bigint' ? Number(increment.amount) : increment.amount;
-    if (!Number.isSafeInteger(seconds)) throw new Error('WITH FILL step is outside the supported DateTime range');
-    const next = Number(value) + seconds * direction;
-    if (!Number.isSafeInteger(next)) throw new Error('WITH FILL value is outside the supported DateTime range');
-    return next;
-  }
-  if (typeof value === 'bigint') {
-    const amount = typeof increment.amount === 'bigint'
-      ? increment.amount
-      : Number.isSafeInteger(increment.amount) ? BigInt(increment.amount) : undefined;
-    if (amount === undefined) throw new Error('WITH FILL step cannot be represented as an integer');
-    return value + amount * BigInt(direction);
-  }
-  const amount = typeof increment.amount === 'bigint' ? Number(increment.amount) : increment.amount;
-  const next = value + amount * direction;
-  if (!Number.isFinite(next)) throw new Error('WITH FILL step is outside the supported numeric range');
-  return normalizeValue(type, next);
+      const resultType = calendarFunctionType(intervalArithmeticName(interval.unit), [type, 'Int64'], []);
+      return rescaleDateTime64(result, resultType === undefined ? precision : dateTime64PrecisionOf(resultType) ?? precision, precision);
+    },
+    toDecimal: (value, expression, type) => {
+      const source = inferExpressionType(expression, types);
+      const text = numericTextOf(expression);
+      return (source !== undefined && scalarDecimalTypeInfo(source) !== undefined ? convertInsertSelectValue(value, source, type)
+        : normalizeValue(type, text === undefined ? value : exactNumericLiteral(text))) as bigint;
+    },
+  });
 }
 
-function compareFillDirection(left: unknown, right: unknown, direction: 1 | -1): number {
-  return compareValues(left, right) * direction;
-}
-
-function assertFillProgress(previous: unknown, next: unknown, direction: 1 | -1): void {
-  if (compareFillDirection(next, previous, direction) <= 0) {
-    throw new Error('WITH FILL STEP must advance the ORDER BY value');
-  }
-}
-
-function fillOutputColumnNames(
-  orderBy: SelectStatement['orderBy'],
-  items: readonly SelectItem[],
-): ReadonlySet<string> {
-  const names = new Set<string>();
-  for (const order of orderBy) {
-    const name = expressionName(order.expression);
-    names.add(name);
-    if (order.expression.kind === 'identifier') names.add(order.expression.name);
-    for (const item of items) {
-      if (expressionName(item.expression) === name) names.add(itemName(item));
+/** Creates the rows of WITH FILL. Columns outside of ORDER BY get their defaults, or what INTERPOLATE makes of the row before. */
+function filledRowFactory(
+  columns: readonly FillColumn[], orderBy: SelectStatement['orderBy'], interpolate: SelectStatement['interpolate'],
+  items: readonly SelectItem[], sourceTypes: ReadonlyMap<string, DataType>, prefixLength: number,
+): FillSource<EvaluatedResult>['create'] {
+  const types = outputColumnTypes(items, sourceTypes);
+  const defaultValues: Record<string, unknown> = {};
+  for (const item of items) defaultValues[projectionValueKey(item)] = defaultValueForType(types.get(itemName(item)));
+  const defaultRow: Record<string, ColumnValue> = {};
+  for (const [name, type] of sourceTypes) defaultRow[name] = defaultValueForType(type);
+  const targets = orderBy.map(({ expression }) => {
+    const name = expressionName(expression);
+    const values = [name, ...items.filter((item) => expressionName(item.expression) === name).map(projectionValueKey)];
+    if (expression.kind === 'identifier' && Object.hasOwn(defaultValues, expression.name)) values.push(expression.name);
+    return { values, source: expression.kind === 'identifier' && expression.name in defaultRow ? expression.name : undefined };
+  });
+  const orderDefaults = orderBy.map(({ expression }) => defaultValueForType(inferExpressionType(expression, types)));
+  const orderNames = new Set(orderBy.flatMap(({ expression }) => {
+    const name = expressionName(expression);
+    return [name, ...items.filter((item) => expressionName(item.expression) === name).map(itemName)];
+  }));
+  const isBool = columns.map((column) => column.type === 'Bool');
+  const interpolated = interpolate === undefined ? [] : (interpolate.items ?? items.filter((item) => !orderNames.has(itemName(item)))
+    .map((item): { readonly column: string; readonly expression?: Expression } => ({ column: itemName(item) })))
+    .flatMap(({ column, expression }) => {
+      if (orderNames.has(column)) {
+        throw new ClickHouseError('INVALID_WITH_FILL_EXPRESSION',
+          `Column '${column}' is participating in ORDER BY expression and can't be INTERPOLATE output`);
+      }
+      const item = items.find((candidate) => itemName(candidate) === column);
+      if (item === undefined) {
+        if (sourceTypes.has(column)) return [];
+        throw new ClickHouseError('UNKNOWN_IDENTIFIER', `Unknown expression identifier \`${column}\``);
+      }
+      const from = expression === undefined ? undefined : inferExpressionType(expression, types);
+      const to = types.get(column);
+      const convert = (value: unknown): unknown => to === undefined || expression === undefined ? value : castToColumn(value, from, to);
+      return [{ column, key: projectionValueKey(item), expression, convert }];
+    });
+  return (keys, group, previous) => {
+    const values = { ...defaultValues };
+    const sourceRow = { ...defaultRow };
+    const fillOrderValues = [...orderDefaults] as unknown[];
+    if (group !== undefined) {
+      for (let index = 0; index < prefixLength; index += 1) {
+        fillOrderValues[index] = orderValue(orderBy[index]!.expression, group, sourceTypes, index);
+      }
     }
-  }
-  return names;
-}
-
-function createFilledResult(
-  value: unknown,
-  prefix: readonly unknown[],
-  orderIndex: number,
-  orderBy: SelectStatement['orderBy'],
-  interpolate: SelectStatement['interpolate'],
-  items: readonly SelectItem[],
-  sourceTypes: ReadonlyMap<string, DataType>,
-  outputTypes: ReadonlyMap<string, DataType>,
-  orderOutputNames: ReadonlySet<string>,
-  previous: EvaluatedResult | undefined,
-): EvaluatedResult {
-  const values: Record<string, unknown> = {};
-  for (const item of items) {
-    const name = itemName(item);
-    values[projectionValueKey(item)] = defaultValueForType(outputTypes.get(name));
-  }
-  const sourceRow: Record<string, ColumnValue> = {};
-  for (const [name, type] of sourceTypes) sourceRow[name] = defaultValueForType(type);
-  const fillOrderValues: unknown[] = orderBy.map((_order, index) =>
-    index < orderIndex ? prefix[index] : undefined,
-  );
-  for (let index = 0; index <= orderIndex; index += 1) {
-    const keyValue = index === orderIndex ? value : prefix[index];
-    if (keyValue === undefined) continue;
-    fillOrderValues[index] = keyValue;
-    setFilledOrderValue(orderBy[index]!.expression, keyValue, values, sourceRow, items);
-  }
-  let result: EvaluatedResult = { values, sourceRow, groupRows: [], fillOrderValues };
-  if (interpolate === undefined || previous === undefined) return result;
-  const targets: readonly { readonly column: string; readonly expression?: Expression }[] = interpolate.items ?? items
-    .filter((item) => !orderOutputNames.has(itemName(item)))
-    .map((item) => ({ column: itemName(item) }));
-  const previousRow = copyRow(previous.sourceRow, previous.values);
-  const interpolatedSourceRow = copyRow(result.sourceRow);
-  for (const target of targets) {
-    if (orderOutputNames.has(target.column)) {
-      throw new Error(`INTERPOLATE cannot replace ORDER BY column ${target.column}`);
+    columns.forEach(({ orderIndex }, index) => {
+      const key = keys[index];
+      if (key !== undefined) fillOrderValues[orderIndex] = isBool[index] ? key !== 0 : key;
+    });
+    targets.forEach((target, index) => {
+      for (const name of target.values) values[name] = fillOrderValues[index];
+      if (target.source !== undefined) sourceRow[target.source] = fillOrderValues[index] as ColumnValue;
+    });
+    if (interpolated.length > 0) {
+      const last = previous ?? { values: defaultValues, sourceRow: defaultRow, groupRows: [] };
+      const lastRow = copyRow(last.sourceRow, last.values);
+      for (const { column, key, expression, convert } of interpolated) {
+        const value = convert(expression === undefined ? last.values[key]
+          : evaluateGroupedExpression(expression, lastRow, last.groupRows, types, last.groupingContext));
+        values[key] = value;
+        if (Object.hasOwn(sourceRow, column)) sourceRow[column] = value as ColumnValue;
+      }
     }
-    const projection = items.find((item) => itemName(item) === target.column);
-    if (projection === undefined) throw new Error(`INTERPOLATE refers to unknown output column ${target.column}`);
-    const interpolated = target.expression === undefined
-      ? previous.values[target.column]
-      : evaluateGroupedExpression(
-          target.expression,
-          previousRow,
-          previous.groupRows,
-          outputTypes,
-          previous.groupingContext,
-        );
-    const type = outputTypes.get(target.column);
-    const expressionType = target.expression === undefined
-      ? undefined
-      : inferExpressionType(target.expression, outputTypes);
-    const normalized = type === undefined || target.expression === undefined
-      ? interpolated
-      : expressionType === undefined
-        ? normalizeValue(type, interpolated)
-        : convertInsertSelectValue(interpolated, expressionType, type);
-    result.values[target.column] = normalized;
-    if (Object.prototype.hasOwnProperty.call(interpolatedSourceRow, target.column)) {
-      interpolatedSourceRow[target.column] = normalized as ColumnValue;
-    }
-  }
-  return { ...result, sourceRow: interpolatedSourceRow };
-}
-
-function setFilledOrderValue(
-  expression: Expression,
-  value: unknown,
-  values: Record<string, unknown>,
-  sourceRow: Record<string, ColumnValue>,
-  items: readonly SelectItem[],
-): void {
-  const name = expressionName(expression);
-  values[name] = value;
-  for (const item of items) {
-    if (expressionName(item.expression) === name) values[projectionValueKey(item)] = value;
-  }
-  if (expression.kind === 'identifier') {
-    if (Object.prototype.hasOwnProperty.call(values, expression.name)) values[expression.name] = value;
-    if (expression.name in sourceRow) {
-      sourceRow[expression.name] = value as ColumnValue;
-    }
-  }
+    return { values, sourceRow, groupRows: [], fillOrderValues };
+  };
 }
 
 function evaluateResultExpression(
@@ -29051,6 +29390,8 @@ function applyGroupingSetValues(
       }
       value = (value << 1n) | (context.totals === 'plain' || context.activeKeyExpressions.has(key) ? 0n : 1n);
     }
+    // Without the standard a bit says that the key is part of the group.
+    if (expressionSetting('force_grouping_standard_compatibility') === false) value ^= (1n << BigInt(expression.arguments.length)) - 1n;
     return { kind: 'literal', value, dataType: 'UInt64' };
   }
 
@@ -29058,14 +29399,15 @@ function applyGroupingSetValues(
   if (context.keyExpressions.has(key)) {
     const type = inferExpressionType(expression, columnTypes);
     const outputType = type === undefined || !context.nullableKeys ? type : nullableType(type);
-    if (context.activeKeyExpressions.has(key)) {
+    // A constant has the same value in every row, also where its key is left out.
+    if (context.activeKeyExpressions.has(key) || isConstantTableArgument(expression)) {
       return outputType === type ? expression : { kind: 'function', name: 'tonullable', arguments: [expression] };
     }
     return {
       kind: 'literal',
       value: outputType === undefined ? null : context.totals !== undefined && type !== undefined
-        ? defaultValueForStorageType(type) : context.nullableKeys && isNullableType(outputType)
-          ? null : defaultValueForStorageType(outputType),
+        ? blankValueForType(type) : context.nullableKeys && isNullableType(outputType)
+          ? null : blankValueForType(outputType),
       ...(outputType === undefined ? {} : { dataType: outputType }),
     };
   }
@@ -29142,14 +29484,17 @@ function applyGroupingSetValues(
 function inferTupleDataType(
   expressions: readonly Expression[],
   columnTypes: ReadonlyMap<string, DataType>,
+  elementNames?: readonly string[],
 ): DataType | undefined {
   if (expressions.length === 0) return tupleDataType([]);
-  const fields: { readonly type: DataType }[] = [];
-  for (const expression of expressions) {
+  const names = elementNames?.length === expressions.length && expressionSetting('enable_named_columns_in_function_tuple') === true
+    ? elementNames : undefined;
+  const fields: { readonly name?: string; readonly type: DataType }[] = [];
+  for (const [index, expression] of expressions.entries()) {
     const type = inferTupleIntegerLiteralType(expression) ?? inferExpressionType(expression, columnTypes) ??
       (expression.kind === 'literal' && expression.value === null ? 'Nullable(Nothing)' : undefined);
     if (type === undefined) return undefined;
-    fields.push({ type });
+    fields.push(names === undefined ? { type } : { name: names[index]!, type });
   }
   try {
     return tupleDataType(fields);
@@ -29253,6 +29598,32 @@ function normalizeEvaluatedValue(type: DataType, value: unknown): ColumnValue {
   return normalizeValue(type, value);
 }
 
+/** The Tuple in a type that is one, or that is an array of them; tupleElement then takes the element of each one. */
+function nestedTupleType(
+  type: DataType,
+): { readonly type: DataType; readonly depth: number; readonly fieldType: (field: DataType) => DataType } | undefined {
+  let depth = 0;
+  while (isArrayDataType(type)) {
+    type = arrayElementDataType(type);
+    depth += 1;
+  }
+  const tuple = tupleTypeOf(type);
+  return tuple === undefined ? undefined : { type: tuple, depth, fieldType: (field) => tuple === type ? field : nullableFieldType(field) };
+}
+
+/** The Tuple itself of Tuple(...) and Nullable(Tuple(...)). */
+function tupleTypeOf(type: DataType): TupleDataType | undefined {
+  if (isTupleDataType(type)) return type;
+  const inner = isNullableDataType(type) ? unionScalarType(type) : type;
+  return isTupleDataType(inner) ? inner : undefined;
+}
+
+/** The type of a field of a Nullable(Tuple(...)). What cannot be NULL is empty where the tuple is NULL. */
+function nullableFieldType(field: DataType): DataType {
+  return isArrayDataType(field) || isMapDataType(field) || isVariantDataType(field) || field === 'Dynamic' ||
+    isAggregateFunctionDataType(field) ? field : nullableType(field);
+}
+
 function missingTupleElement(type: DataType, selector: unknown): Error {
   return typeof selector === 'string'
     ? new ClickHouseError('BAD_ARGUMENTS', `Tuple doesn't have element with name '${selector}'`)
@@ -29264,7 +29635,7 @@ function tupleElementIndex(
   selector: unknown,
 ): number | undefined {
   if (typeof selector === 'string') {
-    const index = fields.findIndex((field) => field.name === selector);
+    const index = fields.findIndex((field, position) => (field.name ?? String(position + 1)) === selector);
     return index < 0 ? undefined : index;
   }
   if (typeof selector !== 'number' && typeof selector !== 'bigint') return undefined;
@@ -29282,16 +29653,17 @@ function tupleFieldReference(
   while (dot > 0) {
     const column = name.slice(0, dot);
     let type = columnTypes.get(column);
-    if (type !== undefined && isTupleDataType(type)) {
+    if (type !== undefined && tupleTypeOf(type) !== undefined) {
       const indexes: number[] = [];
       const path = name.slice(dot + 1).split('.');
       for (const field of path) {
-        if (!isTupleDataType(type)) break;
-        const fields = tupleFields(type);
+        const tuple = tupleTypeOf(type);
+        if (tuple === undefined) break;
+        const fields = tupleFields(tuple);
         const index = tupleElementIndex(fields, field);
         if (index === undefined) break;
         indexes.push(index);
-        type = fields[index]!.type;
+        type = tuple === type ? fields[index]!.type : nullableFieldType(fields[index]!.type);
       }
       if (indexes.length === path.length) return { column, indexes, type };
     }
@@ -29430,7 +29802,7 @@ function computeExpressionType(
     case 'star':
       return undefined;
     case 'tuple':
-      return inferTupleDataType(expression.elements, columnTypes);
+      return inferTupleDataType(expression.elements, columnTypes, expression.elementNames);
     case 'case':
       return inferCaseResultType(expression, columnTypes);
     case 'scalarSubquery':
@@ -29459,13 +29831,13 @@ function computeExpressionType(
       const operand = inferExpressionType(expression.operand, columnTypes);
       checkMembershipOperand(operand, expression.negated);
       if (expression.constants !== undefined) constantSetOf(expression.constants, operand);
-      if (expression.nullAsFalse || transformNullIn()) return 'UInt8';
-      if (expression.operand.kind === 'literal' && expression.operand.value === null || operand === 'Nullable(Nothing)') {
+      const comparesNull = expression.nullAsFalse === true || transformNullIn();
+      if (!comparesNull && (expression.operand.kind === 'literal' && expression.operand.value === null || operand === 'Nullable(Nothing)')) {
         return 'Nullable(Nothing)';
       }
-      const nullable = isNullableType(operand) || operand !== undefined && isVariantDataType(operand) ||
+      const nullable = !comparesNull && (isNullableType(operand) || operand !== undefined && isVariantDataType(operand) ||
         expression.constants === undefined && expression.subquery === undefined && !expression.constantSet &&
-        expression.preparedSet === undefined && !isScalarCall(expression.values, columnTypes);
+        expression.preparedSet === undefined && !isScalarCall(expression.values, columnTypes));
       if (operand !== undefined && isLowCardinalityDataType(operand) &&
           (expression.constants !== undefined || expression.constantSet || expression.preparedSet !== undefined || expression.subquery !== undefined)) {
         return nullable ? 'LowCardinality(Nullable(UInt8))' : 'LowCardinality(UInt8)';
@@ -29513,137 +29885,142 @@ function computeExpressionType(
       return inferExpressionType(expression.operand, columnTypes);
     case 'binary': {
       if (expression.operator === '%') return functionCallType(moduloCall(expression), columnTypes);
-      const varying = varyingOperator(expression, columnTypes);
-      if (varying !== undefined) return varying.type;
-      if (expression.operator === 'AND' || expression.operator === 'OR') {
-        return logicalFunctionType(expression.operator.toLowerCase(), [expression.left, expression.right], columnTypes);
-      }
-      if (expression.operator === 'BETWEEN' || expression.operator === 'NOT BETWEEN') {
-        const bounds = tupleExpressionElements(expression.right) ?? [];
-        if ([expression.left, ...bounds].some((item) => isVaryingOperand(item, columnTypes))) return 'Nullable(UInt8)';
-        const nullable = expressionCanBeNull(expression.left, columnTypes) ||
-          comparisonTypeCanBeNull(inferExpressionType(expression.left, columnTypes)) ||
-          bounds.some((bound) => expressionCanBeNull(bound, columnTypes) ||
-            comparisonTypeCanBeNull(inferExpressionType(bound, columnTypes)));
-        return nullable ? 'Nullable(UInt8)' : 'UInt8';
-      }
-      if (isPatternMatchOperator(expression.operator)) {
-        const parts = tupleExpressionElements(expression.right);
-        const pattern = parts?.[0] ?? expression.right;
-        const leftType = inferExpressionType(expression.left, columnTypes);
-        const patternType = inferExpressionType(pattern, columnTypes);
-        if (isNullExpression(expression.left, leftType) || isNullExpression(pattern, patternType)) {
-          return 'Nullable(Nothing)';
-        }
-        const functionName = ({ LIKE: 'like', 'NOT LIKE': 'notLike', ILIKE: 'ilike', 'NOT ILIKE': 'notILike' } as Record<string, string>)[expression.operator]!;
-        for (const [index, type] of [leftType, patternType].entries()) {
-          if (type === undefined || type === 'Dynamic' || isVariantDataType(type)) continue;
-          let scalar: DataType = type;
-          if (isLowCardinalityDataType(scalar)) scalar = lowCardinalityElementDataType(scalar);
-          scalar = nullableTypeBase(scalar);
-          const base = isArrayDataType(scalar) ? undefined : baseDataType(scalar);
-          if (base === 'String' || index === 0 && base !== undefined &&
-              (isFixedStringDataType(base) || base === 'Enum8' || base === 'Enum16')) continue;
-          throw new Error('Illegal type ' + scalar + ' of argument of function ' + functionName);
-        }
-        const nullable = expressionCanBeNull(expression.left, columnTypes) ||
-          expressionCanBeNull(parts?.[0] ?? expression.right, columnTypes) ||
-          (parts?.[1] !== undefined && expressionCanBeNull(parts[1], columnTypes)) ||
-          [expression.left, pattern].some((item) => {
-            const type = inferExpressionType(item, columnTypes);
-            return type !== undefined && isVariantDataType(type);
-          });
-        return nullable ? 'Nullable(UInt8)' : 'UInt8';
-      }
-      if (isComparisonOperator(expression.operator)) {
-        const left = inferExpressionType(expression.left, columnTypes);
-        const right = inferExpressionType(expression.right, columnTypes);
-        if (isComparisonOperator(expression.operator) &&
-            (isNullExpression(expression.left, left) || isNullExpression(expression.right, right))) {
-          return 'Nullable(Nothing)';
-        }
-        if (left !== undefined && isVariantDataType(left) || right !== undefined && isVariantDataType(right) ||
-            left === 'Dynamic' || right === 'Dynamic') {
-          return 'Nullable(UInt8)';
-        }
-        if (left !== undefined && right !== undefined) {
-          comparisonPlanOf(expression, left, right);
-          if (keepsLowCardinality([expression.left, expression.right], [left, right])) {
-            return comparisonTypeCanBeNull(left) || comparisonTypeCanBeNull(right)
-              ? 'LowCardinality(Nullable(UInt8))' : 'LowCardinality(UInt8)';
-          }
-        }
-        const nullable = comparisonTypeCanBeNull(left) || comparisonTypeCanBeNull(right) ||
-          expression.left.kind === 'literal' && expression.left.value === null ||
-          expression.right.kind === 'literal' && expression.right.value === null;
-        return nullable ? 'Nullable(UInt8)' : 'UInt8';
-      }
-      const inferredLeftType = inferExpressionType(expression.left, columnTypes);
-      const inferredRightType = inferExpressionType(expression.right, columnTypes);
-      let leftType = inferredLeftType === undefined ? undefined : simpleAggregateValueType(inferredLeftType);
-      let rightType = inferredRightType === undefined ? undefined : simpleAggregateValueType(inferredRightType);
-      if (hasAddressOperand(expression.operator, leftType, rightType)) {
-        [leftType, rightType] = addressArithmeticTypes(expression.operator, leftType, rightType);
-      }
-      if (['+', '-', '*', '/', '%'].includes(expression.operator) &&
-          (isNullExpression(expression.left, leftType) || isNullExpression(expression.right, rightType))) {
-        return 'Nullable(Nothing)';
-      }
-      if (isIntervalArithmetic(expression.operator, leftType, rightType)) {
-        const result = resolveIntervalArithmetic(expression.operator, leftType!, rightType!, DATE_SHIFT).type;
-        return keepsLowCardinality([expression.left, expression.right], [inferredLeftType!, inferredRightType!])
-          ? lowCardinalityDataType(result as Parameters<typeof lowCardinalityDataType>[0]) : result;
-      }
-      if (['+', '-', '*', '/'].includes(expression.operator)) {
-        const compound = compoundArithmeticType(expression.operator, leftType, rightType);
-        if (compound !== undefined) return compound;
-      }
-      if (leftType !== undefined && isVariantDataType(leftType) || rightType !== undefined && isVariantDataType(rightType)) {
-        if (isNullExpression(expression.left, leftType) || isNullExpression(expression.right, rightType)) {
-          return 'Nullable(Nothing)';
-        }
-        return variantBinaryType(expression.operator, leftType, rightType);
-      }
-      if (['+', '-', '*', '/'].includes(expression.operator) && hasUnsupportedBFloatArithmetic(leftType, rightType)) {
-        throw new Error('Cannot apply ' + expression.operator + ' to ' + leftType + ' and ' + rightType);
-      }
-      if (expression.operator === '+' || expression.operator === '-') {
-        if ((timeScalarPrecision(leftType) !== undefined || timeScalarPrecision(rightType) !== undefined) &&
-            (isNullExpression(expression.left, leftType) || isNullExpression(expression.right, rightType))) {
-          return 'Nullable(Nothing)';
-        }
-        const timeType = timeBinaryType(expression.operator, leftType, rightType);
-        if (timeType !== undefined) return timeType;
-      }
-      if (
-        expression.operator === '+' && leftType !== undefined && isDateType(leftType)
-      ) {
-        return leftType;
-      }
-      if (expression.operator === '+' && rightType !== undefined && isDateType(rightType)) return rightType;
-      if (expression.operator === '-' && leftType !== undefined && isDateType(leftType)) {
-        if (rightType !== undefined && isDateType(rightType)) {
-          const leftBase = baseDataType(leftType);
-          const rightBase = baseDataType(rightType);
-          return leftBase !== 'DateTime' && leftBase !== 'DateTime64' &&
-              rightBase !== 'DateTime' && rightBase !== 'DateTime64'
-            ? 'Int32'
-            : 'Int64';
-        }
-        return leftType;
-      }
-      if ((decimalTypeInfo(leftType ?? '') !== undefined || decimalTypeInfo(rightType ?? '') !== undefined) &&
-          (isFloatType(leftType) || isFloatType(rightType))) {
-        return isNullableType(leftType) || isNullableType(rightType) ? 'Nullable(Float64)' : 'Float64';
-      }
-      const decimalType = decimalResultType(leftType, rightType, expression.operator, decimalCheckOverflow());
-      if (decimalType !== undefined && isDataType(decimalType)) return decimalType;
-      const numericType = arithmeticResultType(leftType, rightType, expression.operator);
-      if (numericType !== undefined) return numericType;
-      return leftType ?? inferExpressionType(expression.right, columnTypes);
+      const type = binaryOperatorType(expression, columnTypes);
+      if (type === undefined || type === 'Dynamic' || ['AND', 'OR', 'BETWEEN', 'NOT BETWEEN'].includes(expression.operator)) return type;
+      const sides = isPatternMatchOperator(expression.operator)
+        ? [expression.left, ...tupleExpressionElements(expression.right) ?? [expression.right]] : [expression.left, expression.right];
+      const types = sides.map((side) => inferExpressionType(side, columnTypes));
+      return types.every((side) => side !== undefined) ? sharedLowCardinalityType(type, sides, types) : type;
     }
     case 'function': return functionCallType(expression, columnTypes);
   }
+}
+
+function binaryOperatorType(
+  expression: Extract<Expression, { readonly kind: 'binary' }>, columnTypes: ReadonlyMap<string, DataType>,
+): DataType | undefined {
+  const varying = varyingOperator(expression, columnTypes);
+  if (varying !== undefined) return varying.type;
+  if (expression.operator === 'AND' || expression.operator === 'OR') {
+    return logicalFunctionType(expression.operator.toLowerCase(), [expression.left, expression.right], columnTypes);
+  }
+  if (expression.operator === 'BETWEEN' || expression.operator === 'NOT BETWEEN') {
+    const bounds = tupleExpressionElements(expression.right) ?? [];
+    if ([expression.left, ...bounds].some((item) => isVaryingOperand(item, columnTypes))) return 'Nullable(UInt8)';
+    const nullable = expressionCanBeNull(expression.left, columnTypes) ||
+      comparisonTypeCanBeNull(inferExpressionType(expression.left, columnTypes)) ||
+      bounds.some((bound) => expressionCanBeNull(bound, columnTypes) ||
+        comparisonTypeCanBeNull(inferExpressionType(bound, columnTypes)));
+    return nullable ? 'Nullable(UInt8)' : 'UInt8';
+  }
+  if (isPatternMatchOperator(expression.operator)) {
+    const parts = tupleExpressionElements(expression.right);
+    const pattern = parts?.[0] ?? expression.right;
+    const leftType = inferExpressionType(expression.left, columnTypes);
+    const patternType = inferExpressionType(pattern, columnTypes);
+    if (isNullExpression(expression.left, leftType) || isNullExpression(pattern, patternType)) {
+      return 'Nullable(Nothing)';
+    }
+    const functionName = ({ LIKE: 'like', 'NOT LIKE': 'notLike', ILIKE: 'ilike', 'NOT ILIKE': 'notILike' } as Record<string, string>)[expression.operator]!;
+    for (const [index, type] of [leftType, patternType].entries()) {
+      if (type === undefined || type === 'Dynamic' || isVariantDataType(type)) continue;
+      let scalar: DataType = type;
+      if (isLowCardinalityDataType(scalar)) scalar = lowCardinalityElementDataType(scalar);
+      scalar = nullableTypeBase(scalar);
+      const base = isArrayDataType(scalar) ? undefined : baseDataType(scalar);
+      if (base === 'String' || index === 0 && base !== undefined &&
+          (isFixedStringDataType(base) || base === 'Enum8' || base === 'Enum16')) continue;
+      throw new Error('Illegal type ' + scalar + ' of argument of function ' + functionName);
+    }
+    const nullable = expressionCanBeNull(expression.left, columnTypes) ||
+      expressionCanBeNull(parts?.[0] ?? expression.right, columnTypes) ||
+      (parts?.[1] !== undefined && expressionCanBeNull(parts[1], columnTypes)) ||
+      [expression.left, pattern].some((item) => {
+        const type = inferExpressionType(item, columnTypes);
+        return type !== undefined && isVariantDataType(type);
+      });
+    return nullable ? 'Nullable(UInt8)' : 'UInt8';
+  }
+  if (isComparisonOperator(expression.operator)) {
+    const left = inferExpressionType(expression.left, columnTypes);
+    const right = inferExpressionType(expression.right, columnTypes);
+    if (isComparisonOperator(expression.operator) &&
+        (isNullExpression(expression.left, left) || isNullExpression(expression.right, right))) {
+      return 'Nullable(Nothing)';
+    }
+    if (left !== undefined && isVariantDataType(left) || right !== undefined && isVariantDataType(right) ||
+        left === 'Dynamic' || right === 'Dynamic') {
+      return 'Nullable(UInt8)';
+    }
+    if (left !== undefined && right !== undefined) {
+      comparisonPlanOf(expression, left, right);
+    }
+    const nullable = comparisonTypeCanBeNull(left) || comparisonTypeCanBeNull(right) ||
+      expression.left.kind === 'literal' && expression.left.value === null ||
+      expression.right.kind === 'literal' && expression.right.value === null;
+    return nullable ? 'Nullable(UInt8)' : 'UInt8';
+  }
+  const inferredLeftType = inferExpressionType(expression.left, columnTypes);
+  const inferredRightType = inferExpressionType(expression.right, columnTypes);
+  let leftType = inferredLeftType === undefined ? undefined : simpleAggregateValueType(inferredLeftType);
+  let rightType = inferredRightType === undefined ? undefined : simpleAggregateValueType(inferredRightType);
+  if (hasAddressOperand(expression.operator, leftType, rightType)) {
+    [leftType, rightType] = addressArithmeticTypes(expression.operator, leftType, rightType);
+  }
+  if (['+', '-', '*', '/', '%'].includes(expression.operator) &&
+      (isNullExpression(expression.left, leftType) || isNullExpression(expression.right, rightType))) {
+    return 'Nullable(Nothing)';
+  }
+  if (isIntervalArithmetic(expression.operator, leftType, rightType)) {
+    return resolveIntervalArithmetic(expression.operator, leftType!, rightType!, DATE_SHIFT).type;
+  }
+  if (['+', '-', '*', '/'].includes(expression.operator)) {
+    const compound = compoundArithmeticType(expression.operator, leftType, rightType);
+    if (compound !== undefined) return compound;
+  }
+  if (leftType !== undefined && isVariantDataType(leftType) || rightType !== undefined && isVariantDataType(rightType)) {
+    if (isNullExpression(expression.left, leftType) || isNullExpression(expression.right, rightType)) {
+      return 'Nullable(Nothing)';
+    }
+    return variantBinaryType(expression.operator, leftType, rightType);
+  }
+  if (['+', '-', '*', '/'].includes(expression.operator) && hasUnsupportedBFloatArithmetic(leftType, rightType)) {
+    throw new Error('Cannot apply ' + expression.operator + ' to ' + leftType + ' and ' + rightType);
+  }
+  if (expression.operator === '+' || expression.operator === '-') {
+    if ((timeScalarPrecision(leftType) !== undefined || timeScalarPrecision(rightType) !== undefined) &&
+        (isNullExpression(expression.left, leftType) || isNullExpression(expression.right, rightType))) {
+      return 'Nullable(Nothing)';
+    }
+    const timeType = timeBinaryType(expression.operator, leftType, rightType);
+    if (timeType !== undefined) return timeType;
+  }
+  if (
+    expression.operator === '+' && leftType !== undefined && isDateType(leftType)
+  ) {
+    return leftType;
+  }
+  if (expression.operator === '+' && rightType !== undefined && isDateType(rightType)) return rightType;
+  if (expression.operator === '-' && leftType !== undefined && isDateType(leftType)) {
+    if (rightType !== undefined && isDateType(rightType)) {
+      const leftBase = baseDataType(leftType);
+      const rightBase = baseDataType(rightType);
+      return leftBase !== 'DateTime' && leftBase !== 'DateTime64' &&
+          rightBase !== 'DateTime' && rightBase !== 'DateTime64'
+        ? 'Int32'
+        : 'Int64';
+    }
+    return leftType;
+  }
+  if ((decimalTypeInfo(leftType ?? '') !== undefined || decimalTypeInfo(rightType ?? '') !== undefined) &&
+      (isFloatType(leftType) || isFloatType(rightType))) {
+    return isNullableType(leftType) || isNullableType(rightType) ? 'Nullable(Float64)' : 'Float64';
+  }
+  const decimalType = decimalResultType(leftType, rightType, expression.operator, decimalCheckOverflow());
+  if (decimalType !== undefined && isDataType(decimalType)) return decimalType;
+  const numericType = arithmeticResultType(leftType, rightType, expression.operator);
+  if (numericType !== undefined) return numericType;
+  return leftType ?? inferExpressionType(expression.right, columnTypes);
 }
 
 /** The type of a function call after the rules for NULL and LowCardinality that most functions share. */
@@ -29765,16 +30142,48 @@ function elementwiseCall(
   };
 }
 
+const tupleLambdaCalls = new WeakMap<FunctionExpression, { readonly type: DataType; readonly call: FunctionExpression | undefined }>();
+
+/** An array function whose lambda has a parameter for each field of the tuples in its only array, as a call whose lambda takes the tuple. */
+function tupleLambdaCall(expression: FunctionExpression, columnTypes: ReadonlyMap<string, DataType>): FunctionExpression | undefined {
+  const { name, arguments: args } = expression;
+  const lambda = args[0];
+  if (lambda?.kind !== 'lambda' || lambda.parameters.length < 2 || !name.startsWith('array') || name === 'arrayfold' ||
+      lambdaArrayCount(name, args.length) !== 1) return undefined;
+  const type = inferExpressionType(args.at(-1)!, columnTypes);
+  if (type === undefined || !isArrayDataType(type)) return undefined;
+  const known = tupleLambdaCalls.get(expression);
+  if (known?.type === type) return known.call;
+  const element = removeLowCardinalityFromType(arrayElementDataType(type));
+  let call: FunctionExpression | undefined;
+  if (isTupleDataType(element) && tupleFields(element).length === lambda.parameters.length) {
+    const tuple: Expression = { kind: 'identifier', name: `__tuple(${lambda.parameters.join(', ')})` };
+    const fields = new Map(lambda.parameters.map((parameter, index): [string, Expression] => [parameter, {
+      kind: 'function', name: 'tupleelement', arguments: [tuple, { kind: 'literal', value: index + 1 }],
+    }]));
+    call = { ...expression, arguments: [
+      { ...lambda, parameters: [tuple.name], body: substituteSqlFunction(lambda.body, fields) }, ...args.slice(1),
+    ] };
+  }
+  tupleLambdaCalls.set(expression, { type, call });
+  return call;
+}
+
 function functionCallType(
   expression: Extract<Expression, { kind: 'function' }>, columnTypes: ReadonlyMap<string, DataType>,
 ): DataType | undefined {
   const varying = varyingCalls.resolve(expression, columnTypes);
   if (varying !== undefined) return varying.type;
+  const tupleLambda = tupleLambdaCall(expression, columnTypes);
+  if (tupleLambda !== undefined) return functionCallType(tupleLambda, columnTypes);
   const numeric = numericOperandCall(expression, columnTypes);
   if (numeric !== undefined) return numeric.kind === 'elements' ? numeric.type : functionCallType(numeric.call, columnTypes);
   const { name, arguments: args } = expression;
   const traits = functionTraits(name);
-  if (traits === undefined) return ownFunctionCallType(expression, columnTypes);
+  if (traits === undefined) {
+    const type = ownFunctionCallType(expression, columnTypes);
+    return type === undefined ? undefined : typeWithoutNestedLowCardinality(name, type);
+  }
   if (name === 'cast' && expression.displayName === '_CAST' && args.length !== 2) throw wrongCount('_CAST', args.length, '2');
   const countError = argumentCountError(traits, args.length, expression.originalName ?? expression.displayName ?? name);
   if (args.some((argument) => argument.kind === 'lambda')) {
@@ -29782,16 +30191,17 @@ function functionCallType(
     const error = lambdaArgumentError(name, expression.originalName ?? expression.displayName ?? name);
     if (error !== undefined) throw error;
     if (args[0]!.kind === 'lambda' && /^(?:array|map)/.test(name)) {
+      const shown = expression.originalName ?? expression.displayName ?? writtenFunctionName(name);
       checkLambdaOperands(name, args.map((argument) => argument.kind === 'lambda' ? undefined
-        : argument.kind === 'literal' && argument.value === null ? 'Nullable(Nothing)' : inferExpressionType(argument, columnTypes)),
-      expression.originalName ?? expression.displayName ?? name);
+        : argument.kind === 'literal' && argument.value === null ? 'Nullable(Nothing)' : inferExpressionType(argument, columnTypes)), shown);
+      if (countError === undefined) checkLambdaParameters(name, args[0]!.parameters.length, args.length, shown);
     }
   }
   const checkTypes = argumentCheck(name);
   if (checkTypes !== undefined && countError === undefined) {
     checkTypes(args.map((argument) => inferExpressionType(argument, columnTypes)), expression.originalName ?? expression.displayName ?? name);
   }
-  if (countError === undefined && COMMON_ELEMENT_FUNCTIONS.has(name)) requireElementType(args, columnTypes);
+  if (countError === undefined && COMMON_ELEMENT_FUNCTIONS.has(name)) requireElementType(name, args, columnTypes);
   if (countError === undefined && name === 'rounddown' && !isConstantRoundingBoundary(args[1]!)) throw roundDownBoundariesError();
   // A Dynamic argument decides the type of a result that would otherwise be NULL.
   const isDecidedByNull = (): boolean => nullDecides(traits, args.length) &&
@@ -29813,20 +30223,48 @@ function functionCallType(
     }
     return undefined;
   }
-  if (!traits.nulls && !traits.lowCardinality || isLowCardinalityDataType(type) || type === 'Dynamic') return type;
+  if (type === 'Dynamic') return type;
+  if (!traits.nulls && !traits.lowCardinality) return typeWithoutNestedLowCardinality(name, type);
   const types = args.map((argument) => inferExpressionType(argument, columnTypes));
   if (traits.nulls && types.includes('Nullable(Nothing)') && !types.includes('Dynamic')) return 'Nullable(Nothing)';
-  if (!traits.lowCardinality || !types.every((argument) => argument !== undefined) || !keepsLowCardinality(args, types)) return type;
-  const wrapped = `LowCardinality(${type})`;
-  return isDataType(wrapped) ? wrapped : type;
+  if (name === 'concat' && isMapDataType(type)) return type;
+  if (!traits.lowCardinality || OWN_LOW_CARDINALITY_FUNCTIONS.has(name)) return typeWithoutNestedLowCardinality(name, type);
+  return types.every((argument) => argument !== undefined) ? sharedLowCardinalityType(type, args, types) : type;
+}
+
+/** Functions that decide themselves where their result has LowCardinality, because they pass on an argument or name a type. */
+const OWN_LOW_CARDINALITY_FUNCTIONS = new Set([
+  'array', 'tuple', 'map', 'firstnondefault', 'materialize', 'identity', 'defaultvalueofargumenttype', '__scalarsubqueryresult',
+  'mapsort', 'mapreversesort', 'mappartialsort', 'mappartialreversesort', 'mapfilter', 'mapremove', 'mapconcat', 'mapfromarrays',
+  'emptyarraytosingle', 'arrayjoin', 'arrayfold', 'replicate', 'tupleelement', 'tonullable', 'tolowcardinality',
+  'cast', '_cast', 'accuratecast', 'accuratecastornull', 'accuratecastordefault', 'jsonextract', 'jsonextractcaseinsensitive',
+  'jsonextractkeysandvalues', 'jsonextractkeysandvaluescaseinsensitive', 'finalizeaggregation', 'reinterpret', 'dynamictype',
+]);
+
+/** The type of a result of a function without the shared rule: the types inside its arguments have lost LowCardinality. */
+function typeWithoutNestedLowCardinality(name: string, type: DataType): DataType {
+  if (!type.includes('LowCardinality(') || OWN_LOW_CARDINALITY_FUNCTIONS.has(name)) return type;
+  if ((name === 'if' || name === 'multiif') && isLowCardinalityDataType(type)) return type;
+  if (name !== 'arraymap') return removeLowCardinalityFromType(type);
+  // Only the result of the lambda itself loses it.
+  const element = isArrayDataType(type) ? arrayElementDataType(type) : type;
+  return isLowCardinalityDataType(element) ? `Array(${lowCardinalityElementDataType(element)})` as DataType : type;
+}
+
+/** Most functions see no LowCardinality in their arguments. Their result has it again if one column had it or only constants. */
+function sharedLowCardinalityType(type: DataType, args: readonly Expression[], types: readonly DataType[]): DataType {
+  if (isGeoDataType(type)) return type;
+  const plain = type.includes('LowCardinality(') ? removeLowCardinalityFromType(type) : type;
+  if (!types.some(isLowCardinalityDataType) || !keepsLowCardinality(args, types)) return plain;
+  return lowCardinalityIfAllowed(plain);
 }
 
 /** Functions of an array and a value that the elements are compared with or that becomes an element. */
 const COMMON_ELEMENT_FUNCTIONS = new Set(['has', 'nothas', 'countequal', 'indexof', 'arraypushback', 'arraypushfront', 'arrayresize']);
 
-function requireElementType(args: readonly Expression[], columnTypes: ReadonlyMap<string, DataType>): void {
+function requireElementType(name: string, args: readonly Expression[], columnTypes: ReadonlyMap<string, DataType>): void {
   const array = inferExpressionType(args[0]!, columnTypes);
-  const value = args.length > 1 ? inferExpressionType(args.at(-1)!, columnTypes) : undefined;
+  const value = args.length > (name === 'arrayresize' ? 2 : 1) ? inferExpressionType(args.at(-1)!, columnTypes) : undefined;
   if (array === undefined || value === undefined || !isArrayDataType(array) || args[0]!.kind === 'lambda') return;
   const element = arrayElementDataType(array);
   if (element === value || value === 'Nullable(Nothing)' || element === 'Nothing') return;
@@ -29846,7 +30284,8 @@ function ownFunctionCallType(
   if (bitmapFunctionName(expression.name) !== undefined) {
     if (expression.parameters !== undefined) throw new Error(`${expression.name} does not accept parameters`);
     const types = expression.arguments.map((argument) => inferExpressionType(argument, columnTypes));
-    return types.some((type) => type === undefined) ? undefined : bitmapFunctionResultType(expression.name, types as DataType[]);
+    return types.some((type) => type === undefined) ? undefined
+      : bitmapFunctionResultType(expression.name, (types as DataType[]).map(removeLowCardinalityFromType));
   }
   if (isCurrentTimeFunction(expression.name, expression.originalName)) {
     return currentTimeArguments(expression.name, expression.arguments, columnTypes, expression.parameters !== undefined).type;
@@ -30060,7 +30499,11 @@ function ownFunctionCallType(
       expression.parameters !== undefined).type;
   }
   if (isCalendarBucket(expression.name)) {
-    return calendarBucketArguments(expression.arguments, columnTypes)?.type;
+    const type = calendarBucketArguments(expression.arguments, columnTypes)?.type;
+    const [input] = expression.arguments;
+    const inputType = input === undefined ? undefined : inferExpressionType(input, columnTypes);
+    return type !== undefined && inputType !== undefined && keepsLowCardinality([input!], [inputType])
+      ? lowCardinalityIfAllowed(type) : type;
   }
   if (isTypedTryConversion(expression.name)) {
     return resolveTypedTryConversion(expression.name, expression.arguments, columnTypes,
@@ -30081,13 +30524,13 @@ function ownFunctionCallType(
     const types = expression.arguments.map((argument) => calendarArgumentType(argument, columnTypes));
     const result = calendarFunctionType(expression.name, types,
       calendarConstants(expression.name, expression.arguments, columnTypes));
-    if (result !== undefined && (isCalendarDateDiff(expression.name) || expression.name === 'timediff') &&
+    if (result !== undefined &&
         types.some((type) => type !== undefined && isLowCardinalityDataType(type))) {
       const dynamic = expression.arguments.flatMap((argument, index) =>
         isConstantTableArgument(argument) ? [] : [index]);
       if (dynamic.length === 0 || dynamic.length === 1 &&
           types[dynamic[0]!] !== undefined && isLowCardinalityDataType(types[dynamic[0]!]!)) {
-        return lowCardinalityDataType(result as Parameters<typeof lowCardinalityDataType>[0]);
+        return lowCardinalityIfAllowed(result);
       }
     }
     return result;
@@ -30145,11 +30588,13 @@ function ownFunctionCallType(
     if (argument.kind === 'literal' && argument.value === null) return 'Nullable(Nothing)';
     const type = inferExpressionType(argument, columnTypes);
     if (type === undefined) return undefined;
-    if (isArrayDataType(type) || isMapDataType(type)) return expression.name === 'tonullable' ? undefined : type;
-    if (expression.name === 'tonullable' && (type === 'Dynamic' || isVariantDataType(type))) {
+    if (expression.name === 'assumenotnull' && (isArrayDataType(type) || isMapDataType(type))) return type;
+    if (expression.name === 'tonullable' && (type === 'Dynamic' || isVariantDataType(type) || isArrayDataType(type) || isMapDataType(type))) {
       throw new ClickHouseError('ILLEGAL_TYPE_OF_ARGUMENT', `Nested type ${type} cannot be inside Nullable type`);
     }
-    return expression.name === 'tonullable' ? nullableType(type) : nullableTypeBase(type);
+    if (expression.name === 'tonullable') return nullableType(type);
+    return isLowCardinalityDataType(type)
+      ? lowCardinalityIfAllowed(nullableTypeBase(lowCardinalityElementDataType(type))) : nullableTypeBase(type);
   }
   const mathArity = mathFunctionArity(expression.name);
   if (mathArity !== undefined) {
@@ -30432,9 +30877,11 @@ function ownFunctionCallType(
     ) return undefined;
     const resultType = expression.name === 'toyear' ? 'UInt16' :
       expression.name === 'toyyyymm' ? 'UInt32' : 'UInt8';
-    return expressionCanBeNull(argument, columnTypes) ? nullableType(resultType) : resultType;
+    const type = expressionCanBeNull(argument, columnTypes) ? nullableType(resultType) : resultType;
+    const argumentType = inferExpressionType(argument, columnTypes);
+    return argumentType !== undefined && keepsLowCardinality([argument], [argumentType]) ? `LowCardinality(${type})` as DataType : type;
   }
-  if (expression.name === 'tuple') return inferTupleDataType(expression.arguments, columnTypes);
+  if (expression.name === 'tuple') return inferTupleDataType(expression.arguments, columnTypes, expression.elementNames);
   if (expression.name === 'map') return inferMapConstructorType(expression.arguments, columnTypes);
   if (expression.name === 'mapfromarrays') {
     return mapFromArraysType(expression.arguments, columnTypes);
@@ -30487,11 +30934,15 @@ function ownFunctionCallType(
     const selected = selector?.kind === 'literal' ? selector.value
       : selector?.kind === 'unary' && selector.operator === '-' && selector.operand.kind === 'literal' &&
           typeof selector.operand.value === 'number' ? -selector.operand.value : undefined;
-    if (tupleType === undefined || !isTupleDataType(tupleType) || selected === undefined) return undefined;
-    const index = tupleElementIndex(tupleFields(tupleType), selected);
+    const nested = tupleType === undefined ? undefined : nestedTupleType(tupleType);
+    if (nested === undefined || selected === undefined) return undefined;
+    const fields = tupleFields(nested.type);
+    const index = tupleElementIndex(fields, selected);
     if (index === undefined && expression.arguments[2] !== undefined) return inferExpressionType(expression.arguments[2], columnTypes);
-    if (index === undefined) throw missingTupleElement(tupleType, selected);
-    return tupleFields(tupleType)[index]?.type;
+    if (index === undefined) throw missingTupleElement(nested.type, selected);
+    let type = nested.fieldType(fields[index]!.type);
+    for (let depth = 0; depth < nested.depth; depth += 1) type = `Array(${type})` as DataType;
+    return type;
   }
   if (expression.name === 'modulo') {
     if (expression.arguments.length !== 2) return undefined;
@@ -30537,7 +30988,10 @@ function ownFunctionCallType(
     const sourceType = expression.arguments[0] === undefined
       ? undefined
       : inferExpressionType(expression.arguments[0], columnTypes);
-    return expectedLength && sourceType !== undefined && isArrayDataType(sourceType) ? sourceType : undefined;
+    if (!expectedLength || sourceType === undefined || !isArrayDataType(sourceType)) return undefined;
+    const element = removeLowCardinalityFromType(arrayElementDataType(sourceType));
+    // arrayDistinct leaves out NULL.
+    return expression.name === 'arraydistinct' && isNullableDataType(element) ? `Array(${element.slice(9, -1)})` as DataType : sourceType;
   }
   if (expression.name === 'arrayuniq') {
     const types = expression.arguments.map((argument) => inferExpressionType(argument, columnTypes));
@@ -30755,7 +31209,7 @@ function ownFunctionCallType(
     const indexType = inferExpressionType(expression.arguments[1]!, columnTypes);
     if (isNullExpression(expression.arguments[0]!, sourceType)) return 'Nullable(Nothing)';
     return sourceType !== undefined && isArrayDataType(sourceType) && indexType !== undefined &&
-      !isNullableType(indexType) && /^(?:U?Int(?:8|16|32|64))$/.test(indexType)
+      !isNullableType(indexType) && /^(?:U?Int(?:8|16|32|64)|Bool)$/.test(indexType)
       ? sourceType
       : undefined;
   }
@@ -30798,8 +31252,8 @@ function ownFunctionCallType(
     if (fill.kind === 'literal' && fill.value === null) return 'Nullable(Nothing)';
     const fillType = inferExpressionType(fill, columnTypes) ??
       (fill.kind === 'literal' && fill.value === null ? 'Nullable(Nothing)' : undefined);
-    return fillType !== undefined && arraySetElementType(arrayElementDataType(sourceType), fillType) ===
-      arrayElementDataType(sourceType) ? sourceType : undefined;
+    const element = removeLowCardinalityFromType(arrayElementDataType(sourceType));
+    return fillType !== undefined && arraySetElementType(element, fillType) === element ? sourceType : undefined;
   }
   if (expression.name === 'arrayresize') {
     if (expression.arguments.length < 2 || expression.arguments.length > 3) return undefined;
@@ -30857,8 +31311,8 @@ function ownFunctionCallType(
   if (['arrayfill', 'arrayreversefill', 'arraysplit', 'arrayreversesplit'].includes(expression.name)) {
     const lambda = expression.arguments[0];
     const arrays = expression.arguments.slice(1);
-    if (lambda?.kind !== 'lambda' || arrays.length === 0 ||
-        inferArrayLambdaColumnTypes(lambda, arrays, columnTypes) === undefined) return undefined;
+    if (lambda?.kind !== 'lambda' || arrays.length === 0) return undefined;
+    validateArrayPredicate(expression.name, expression.arguments, columnTypes);
     const sourceType = inferExpressionType(arrays[0]!, columnTypes);
     if (sourceType === undefined || !isArrayDataType(sourceType)) return undefined;
     if (expression.name === 'arrayfill' || expression.name === 'arrayreversefill') return sourceType;
@@ -30869,7 +31323,7 @@ function ownFunctionCallType(
     const lambda = expression.arguments[0]?.kind === 'lambda' ? expression.arguments[0] : undefined;
     if (lambda === undefined || expression.arguments.length < 2) return undefined;
     const arrayArguments = expression.arguments.slice(1);
-    if (inferArrayLambdaColumnTypes(lambda, arrayArguments, columnTypes) === undefined) return undefined;
+    validateArrayPredicate(expression.name, expression.arguments, columnTypes);
     if (expression.name === 'arrayfirstindex' || expression.name === 'arraylastindex') return 'UInt32';
     const sourceType = inferExpressionType(arrayArguments[0]!, columnTypes);
     if (sourceType === undefined || !isArrayDataType(sourceType)) return undefined;
@@ -31305,17 +31759,6 @@ function ownFunctionCallType(
     if (expression.arguments.length < 2 || expression.arguments.length > 3) return undefined;
     return 'Array(String)';
   }
-  if (expression.name === 'arraystringconcat' || expression.name === 'array_to_string') {
-    const arrayArgument = expression.arguments[0];
-    const arrayType = arrayArgument === undefined
-      ? undefined
-      : inferExpressionType(arrayArgument, columnTypes);
-    if (arrayArgument === undefined || expression.arguments.length < 1 || expression.arguments.length > 2 ||
-        arrayType === undefined || !isArrayDataType(arrayType)) return undefined;
-    return expression.arguments.some((argument) => expressionCanBeNull(argument, columnTypes))
-      ? nullableType('String')
-      : 'String';
-  }
   if (['position', 'positioncaseinsensitive', 'positionutf8', 'positioncaseinsensitiveutf8', 'instr', 'locate']
     .includes(expression.name)) {
     if (expression.arguments.length < 2 || expression.arguments.length > 3) return undefined;
@@ -31389,7 +31832,7 @@ function arrayElementResultType(
   if (index.kind === 'literal' && index.value === null) return 'Nullable(Nothing)';
   const indexType = inferExpressionType(index, columnTypes);
   const isArray = indexType !== undefined && isArrayDataType(indexType);
-  const itemType = isArray ? arrayElementDataType(indexType) : indexType;
+  const itemType = isArray ? removeLowCardinalityFromType(arrayElementDataType(indexType)) : indexType;
   const base = itemType === undefined ? undefined : nullableTypeBase(itemType);
   if (base === undefined || !/^(?:Bool|U?Int(?:8|16|32|64))$/.test(base)) {
     throw new Error('arrayElement expects an integer or an array of integers as its index');
@@ -31409,7 +31852,10 @@ function arrayMembershipElementType(left: DataType, right: DataType): DataType |
   if (right === 'Nothing' || right === 'Nullable(Nothing)') {
     try { return nullableType(left); } catch { return undefined; }
   }
-  try { return commonUnionType(left, right, false); } catch { return undefined; }
+  // A number is not true or false here, so 2 is not in [true].
+  const integer = (type: DataType, other: DataType): DataType => nullableTypeBase(removeLowCardinalityFromType(type)) === 'Bool' &&
+    integerUnionType(nullableTypeBase(removeLowCardinalityFromType(other))) !== undefined ? isNullableType(type) ? 'Nullable(UInt8)' : 'UInt8' : type;
+  try { return commonUnionType(integer(left, right), integer(right, left), false); } catch { return undefined; }
 }
 
 function isKeyValuePairsFunction(name: string): boolean {
@@ -31505,6 +31951,7 @@ function mapArithmeticTypes(
       if (type === undefined || !isMapDataType(type)) throw new Error('Map arithmetic expects Maps');
       fields = mapKeyValueDataTypes(type);
     }
+    fields = fields.map(removeLowCardinalityFromType) as [DataType, DataType];
     const promoted = mapPromotedValueType(fields[1]);
     if (key !== undefined && (key !== fields[0] || value !== promoted)) throw new Error('Map arithmetic requires matching key and promoted value types');
     key = fields[0];
@@ -31600,6 +32047,8 @@ function mapPopulateSeriesTypes(
   } else {
     throw new ClickHouseError('ILLEGAL_TYPE_OF_ARGUMENT', 'Function mapPopulateSeries only accepts one map or arrays');
   }
+  key = removeLowCardinalityFromType(key);
+  value = removeLowCardinalityFromType(value);
   const integer = (type: DataType): boolean => integerUnionType(type) !== undefined || type === 'Bool';
   if (!integer(key) || !integer(value)) throw new Error('mapPopulateSeries requires integer keys and values');
   if (max !== undefined) {
@@ -31709,7 +32158,9 @@ function resolveExtendedMapFunction(
     }
     if (name === 'mapupdate') {
       const second = source(args[1]!);
-      if (second.type !== first.type) throw new Error('mapUpdate expects identical Map types');
+      if (removeLowCardinalityFromType(second.type) !== removeLowCardinalityFromType(first.type)) {
+        throw new ClickHouseError('ILLEGAL_TYPE_OF_ARGUMENT', 'The Key And Value type of Map for function mapUpdate must be the same');
+      }
       return { sources: [first, second], output: first.type };
     }
     mapLookupFunctionType('mapcontainskey', args, columnTypes);
@@ -31857,7 +32308,7 @@ function evaluateExtendedMapFunction(
     return first.filter((entry) => !Array.isArray(entry) ||
       !mapKeyEqual(convert(entry[0], keyType), needle, common ?? keyType, common !== undefined));
   }
-  if (arrays.some((entries) => entries.length !== first.length)) throw new Error('Arrays passed to a higher-order function must have the same size');
+  requireEqualArraySizes(name, arrays);
   let keys: readonly unknown[] = first;
   if (resolved.lambda !== undefined) {
     const lambda = resolved.lambda;
@@ -31911,7 +32362,7 @@ function mapLookupFunctionType(
   const like = name.endsWith('like');
   if (like && needle === 'Nullable(Nothing)') return 'Nullable(Nothing)';
   if (like) {
-    const selected = name.includes('value') ? valueType : keyType;
+    const selected = removeLowCardinalityFromType(name.includes('value') ? valueType : keyType);
     if (selected !== 'String' && !isFixedStringDataType(selected)) {
       throw new Error(`${name} expects String or FixedString map entries`);
     }
@@ -31965,15 +32416,19 @@ function arraySetCommonElementType(types: readonly DataType[]): DataType | undef
   return common;
 }
 
+/** Whether a function takes the type as a number of elements. A size can be a fraction, a number of places can be missing. */
 function isArrayTransformCountType(type: DataType | undefined, allowFloat = false): type is DataType {
-  if (type === undefined || isNullableType(type)) return false;
-  return /^(?:U?Int(?:8|16|32|64))$/.test(type) ||
-    allowFloat && /^(?:Float32|Float64)$/.test(type);
+  if (type === undefined) return false;
+  const plain = removeLowCardinalityFromType(type);
+  return allowFloat ? /^(?:U?Int(?:8|16|32|64)|Bool|Float32|Float64)$/.test(plain)
+    : /^(?:Nullable\()?(?:U?Int(?:8|16|32|64)|Bool)\)?$/.test(plain);
 }
 
 function arrayTransformCount(value: unknown, type: DataType, label: string, allowFloat = false): bigint {
   if (!isArrayTransformCountType(type, allowFloat)) throw new Error(`${label} expects a non-nullable integer`);
+  if (value === null) return 0n;
   if (typeof value === 'bigint') return value;
+  if (typeof value === 'boolean') return BigInt(value);
   if (typeof value === 'number' && Number.isFinite(value) && (allowFloat || Number.isSafeInteger(value))) {
     return BigInt(allowFloat ? Math.trunc(value) : value);
   }
@@ -32007,11 +32462,16 @@ function checkNestedArrayAllocation(rows: number, width: number, elementType: Da
 }
 
 /** ClickHouse returns a union in the order of its hash table: 64 cells at first, and NULL at the end. */
+/** arrayUnion only has hash tables of their own for numbers and texts. All other values are kept as bytes. */
+function arrayUnionLayout(type: DataType): ValueSetLayout {
+  return valueSetLayout(type, !/^(?:U?Int(?:8|16|32|64|128|256)|Float(?:32|64)|BFloat16|Bool|String)$/.test(type));
+}
+
 function inHashOrder(values: readonly unknown[], elementType: DataType): readonly unknown[] {
   const present = values.filter((value) => value !== null);
   const plain = removeLowCardinalityFromType(elementType);
   const ordered = present.length < 2 ? present
-    : valueSetLayout(isNullableDataType(plain) ? plain.slice(9, -1) as DataType : plain).order(present, 64, true);
+    : arrayUnionLayout(isNullableDataType(plain) ? plain.slice(9, -1) as DataType : plain).order(present, 64, true);
   return present.length === values.length ? ordered : [...ordered, null];
 }
 
@@ -32118,7 +32578,7 @@ function isArrayAucNumericType(type: DataType | undefined): type is DataType {
   if (type === undefined) return false;
   const scalar = removeLowCardinalityFromType(type);
   return !isNullableType(scalar) &&
-    /^(?:U?Int(?:8|16|32|64)|Float32|Float64)$/.test(baseDataType(scalar));
+    /^(?:Bool|U?Int(?:8|16|32|64)|Float32|Float64)$/.test(baseDataType(scalar));
 }
 
 function isArrayNormalizedGiniNumericType(type: DataType | undefined): type is DataType {
@@ -32268,7 +32728,8 @@ function arrayAucValue(
   offsets?: readonly number[],
 ): number {
   if (scores.length !== labels.length) {
-    throw new Error(`First two arguments for function ${isRoc ? 'arrayROCAUC' : 'arrayAUCPR'} must be Arrays of equal sizes`);
+    throw new ClickHouseError('BAD_ARGUMENTS',
+      `First two arguments for function ${isRoc ? 'arrayROCAUC' : 'arrayAUCPR'} must be Arrays of equal sizes`);
   }
   if (scores.some((score) => typeof score === 'number' && Number.isNaN(score))) return Number.NaN;
 
@@ -32327,7 +32788,7 @@ function arrayNormalizedGiniValue(
   labels: readonly unknown[],
 ): readonly [number, number, number] {
   if (predicted.length !== labels.length) {
-    throw new Error('First and second arguments for function arrayNormalizedGini must be Arrays of equal sizes');
+    throw new ClickHouseError('BAD_ARGUMENTS', 'First and second arguments for function arrayNormalizedGini must be Arrays of equal sizes');
   }
   const length = labels.length;
   if (length === 0) return [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY, Number.NaN];
@@ -32480,25 +32941,17 @@ function flattenedArrayElementCount(values: readonly unknown[], arrayType: DataT
   return count;
 }
 
-function arraySortRank(value: unknown): number {
+function missingValueRank(value: unknown): number {
   if (isMissingValue(value)) return 2;
   return typeof value === 'number' && Number.isNaN(value) ? 1 : 0;
 }
 
-function compareArraySortKeys(left: unknown, right: unknown): number {
-  const leftRank = arraySortRank(left);
-  const rightRank = arraySortRank(right);
-  if (leftRank !== rightRank) return leftRank - rightRank;
-  if (leftRank !== 0) return 0;
-  return compareValues(left, right);
-}
+const compareArraySortKeys = (left: unknown, right: unknown): number => compareForSorting(left, right, 1);
 
 function compareArraySortKeysDescending(left: unknown, right: unknown): number {
-  const leftRank = arraySortRank(left);
-  const rightRank = arraySortRank(right);
-  if (leftRank !== rightRank) return leftRank - rightRank;
-  if (leftRank !== 0) return 0;
-  return compareValues(right, left);
+  const leftRank = missingValueRank(left);
+  const rightRank = missingValueRank(right);
+  return leftRank !== 0 || rightRank !== 0 ? leftRank - rightRank : compareForSorting(right, left, -1);
 }
 
 // Floyd–Rivest selection adapted from miniselect by Danila Kutenin.
@@ -32578,9 +33031,13 @@ function validateArrayPredicate(
   const lambda = args[0]?.kind === 'lambda' ? args[0] : undefined;
   if (lambda === undefined) {
     const type = args.length === 1 ? inferExpressionType(args[0]!, columnTypes) : undefined;
-    if (name === 'arrayfilter' || type === undefined || !isArrayDataType(type) ||
-        !['UInt8', 'Bool'].includes(arrayElementDataType(type))) {
-      throw new Error(`${name} expects an Array of UInt8 without a lambda`);
+    if (args.length !== 1 || !['arrayexists', 'arrayall', 'arraycount'].includes(name)) {
+      throw new ClickHouseError('ILLEGAL_TYPE_OF_ARGUMENT',
+        `First argument for function ${writtenFunctionName(name)} must be a function. Actual ${inferExpressionType(args[0]!, columnTypes) ?? 'unknown'}`);
+    }
+    if (type === undefined || !isArrayDataType(type) || !['UInt8', 'Bool'].includes(removeLowCardinalityFromType(arrayElementDataType(type)))) {
+      throw new ClickHouseError('ILLEGAL_TYPE_OF_ARGUMENT', `The 1st and only argument for function ${writtenFunctionName(name)} must be array of ` +
+        `UInt8. Found ${type ?? 'unknown'} instead`);
     }
     return;
   }
@@ -32590,7 +33047,8 @@ function validateArrayPredicate(
   const resultType = inferExpressionType(lambda.body, lambdaTypes);
   const base = resultType === undefined ? undefined : nullableTypeBase(removeLowCardinalityFromType(resultType));
   if (base === undefined || !['UInt8', 'Bool', 'Nothing'].includes(base)) {
-    throw new Error(`${name} lambda must return UInt8 or Nullable(UInt8)`);
+    throw new ClickHouseError('ILLEGAL_TYPE_OF_ARGUMENT',
+      `Expression for function ${writtenFunctionName(name)} must return UInt8 or Nullable(UInt8), found ${resultType ?? 'an unknown type'}`);
   }
 }
 
@@ -32607,7 +33065,7 @@ function inferArrayLambdaColumnTypes(
   for (let index = 0; index < arrayArguments.length; index += 1) {
     const arrayType = inferExpressionType(arrayArguments[index]!, columnTypes);
     if (arrayType === undefined || !isArrayDataType(arrayType)) return undefined;
-    result.set(lambda.parameters[index]!, arrayElementDataType(arrayType));
+    result.set(lambda.parameters[index]!, removeLowCardinalityFromType(arrayElementDataType(arrayType)));
   }
   known.set(first, result);
   return result;
@@ -32630,7 +33088,7 @@ function inferArrayExpressionType(
     }
     types.push(currentType);
   }
-  const elementType = commonUnionTypes(types);
+  const elementType = types.every((type) => type === types[0]) ? types[0] : commonUnionTypes(types);
   if (elementType === undefined) return undefined;
   const arrayType = `Array(${elementType})`;
   return isDataType(arrayType) ? arrayType : undefined;
@@ -32802,7 +33260,12 @@ function inferCaseResultType(
   if (resultTypes.length === 0) return undefined;
   if (expression.operand !== undefined && !resultTypes.some((type) => type.includes('Variant('))) requireCommonType(resultTypes);
 
-  return commonUnionTypes(resultTypes);
+  const type = commonUnionTypes(resultTypes);
+  if (type === undefined) return undefined;
+  if (expression.operand === undefined) return typeWithoutNestedLowCardinality('multiif', type);
+  const args = [expression.operand, ...expression.branches.map((branch) => branch.condition), ...resultExpressions];
+  const types = args.map((argument) => inferExpressionType(argument, columnTypes));
+  return types.every((argument) => argument !== undefined) ? sharedLowCardinalityType(type, args, types) : type;
 }
 
 function conditionalFunctionCase(
@@ -32942,7 +33405,7 @@ function hypotType(args: readonly Expression[], columns: ReadonlyMap<string, Dat
   const varying = args.flatMap((argument, index) => isConstantTableArgument(argument) ? [] : [index]);
   return !dynamic && known.some(isLowCardinalityDataType) &&
     (varying.length === 0 || varying.length === 1 && isLowCardinalityDataType(known[varying[0]!]!))
-    ? lowCardinalityDataType(result as Parameters<typeof lowCardinalityDataType>[0]) : result;
+    ? lowCardinalityIfAllowed(result) : result;
 }
 
 function evaluateHypot(
@@ -32985,7 +33448,7 @@ function firstNonDefaultType(
   const result = commonUnionTypes(ordinary, false);
   if (result === undefined) throw new Error('firstNonDefault arguments have no common type');
   return known.every(isLowCardinalityDataType)
-    ? lowCardinalityDataType(result as Parameters<typeof lowCardinalityDataType>[0]) : result;
+    ? lowCardinalityIfAllowed(result) : result;
 }
 
 function isColumnDefaultValue(value: unknown, type: DataType): boolean {
@@ -33078,7 +33541,7 @@ function numericHelperType(
   let result: DataType = 'UInt64';
   if (isNullableValueType(first)) result = nullableType(result);
   return isLowCardinalityDataType(first)
-    ? lowCardinalityDataType(result as Parameters<typeof lowCardinalityDataType>[0]) : result;
+    ? lowCardinalityIfAllowed(result) : result;
 }
 
 function evaluateNumericHelper(
@@ -33128,7 +33591,7 @@ function clampResultType(
   const dynamic = expressions.flatMap((argument, index) => isConstantTableArgument(argument) ? [] : [index]);
   if (known.some(isLowCardinalityDataType) &&
       (dynamic.length === 0 || dynamic.length === 1 && isLowCardinalityDataType(known[dynamic[0]!]!))) {
-    return lowCardinalityDataType(result as Parameters<typeof lowCardinalityDataType>[0]);
+    return lowCardinalityIfAllowed(result);
   }
   return result;
 }
@@ -33265,7 +33728,7 @@ function compareGreatestLeastValues(
 function dynamicSourceType(type: DataType): DataType {
   const scalar = unionScalarType(type);
   return isLowCardinalityDataType(type)
-    ? lowCardinalityDataType(scalar as Parameters<typeof lowCardinalityDataType>[0]) : scalar;
+    ? lowCardinalityIfAllowed(scalar) : scalar;
 }
 
 function castGreatestLeastResult(
@@ -33401,7 +33864,8 @@ function convertToVariant(
     return parseVariantText(value, target);
   }
   if (scalar !== undefined && variants.includes(scalar)) return new DynamicValue(scalar, value);
-  throw new Error(`Cannot convert ${source ?? typeof value} to ${target}`);
+  throw new ClickHouseError('CANNOT_CONVERT_TYPE', `Cannot convert type ${source ?? typeof value} to ${target}. ` +
+    'Conversion to Variant allowed only for types from this Variant');
 }
 
 function variantTextPriority(type: DataType): readonly [number, number] {
@@ -33518,7 +33982,7 @@ function charFunctionType(args: readonly Expression[], columnTypes: ReadonlyMap<
   const lowCardinality = known.some(isLowCardinalityDataType) &&
     (nonconstant.length === 0 || nonconstant.length === 1 && isLowCardinalityDataType(known[nonconstant[0]!]!));
   const result = nullable ? nullableType('String') : 'String';
-  return lowCardinality ? lowCardinalityDataType(result as Parameters<typeof lowCardinalityDataType>[0]) : result;
+  return lowCardinality ? lowCardinalityIfAllowed(result) : result;
 }
 
 function lowCardinalityResultType(args: readonly Expression[], columnTypes: ReadonlyMap<string, DataType>): DataType {
@@ -33542,7 +34006,7 @@ function computeNullableType(type: DataType): DataType {
   if (isLowCardinalityDataType(type)) {
     const elementType = lowCardinalityElementDataType(type);
     const nullableElementType = nullableType(elementType);
-    const candidate = lowCardinalityDataType(nullableElementType as Parameters<typeof lowCardinalityDataType>[0]);
+    const candidate = lowCardinalityIfAllowed(nullableElementType);
     return isDataType(candidate) ? candidate : type;
   }
   const nullable = `Nullable(${type})`;
@@ -33564,7 +34028,9 @@ export function formatSqlValueText(
   decimalTrailingZeros = expressionSettings.getStore()?.settings.get('output_format_decimal_trailing_zeros') === true,
   quoteWithQuote = false,
 ): Buffer {
-  return formatClickHouseText(value, type, quoted, decimalTrailingZeros, quoteWithQuote, expressionSettings.getStore()?.settings);
+  const settings = expressionSettings.getStore()?.settings;
+  return (quoted ? undefined : styledText(value, type, settings)) ??
+    formatClickHouseText(value, type, quoted, decimalTrailingZeros, quoteWithQuote, settings);
 }
 
 export { formatTypedValue };
@@ -33709,7 +34175,13 @@ function parseConvertedDateTime(
   if (typeof value !== 'string' && !(value instanceof Uint8Array)) return undefined;
   const fixed = source !== undefined && !isArrayDataType(source) && isFixedStringDataType(baseDataType(source));
   const text = typeof value === 'string' ? value : Buffer.from(value).toString('utf8');
-  return parseDateTimeString(text, precision, castDateTimeInputMode(), timeZone, fixed);
+  const mode = castDateTimeInputMode();
+  const parsed = parseDateTimeString(text, precision, mode, timeZone, fixed);
+  if (precision === undefined && (parsed === 0 || parsed === 0xffff_ffff) && dateTimeOverflow() === 'throw') {
+    const seconds = parseDateTimeString(text, 0, mode, timeZone, fixed);
+    if (seconds !== undefined && BigInt(seconds) !== BigInt(parsed)) throw outOfBounds(seconds, 'DateTime');
+  }
+  return parsed;
 }
 
 function convertExplicitCompositeValue(value: unknown, source: DataType | undefined, target: DataType): unknown {
@@ -33987,15 +34459,18 @@ function validateUnionDataType(type: string): DataType {
   return type;
 }
 
-function validateExplicitVariantTypes(type: DataType): void {
+/** Refuses the types that are probably a mistake where a query or a definition names them, unless its settings allow them. */
+function checkNewType(type: DataType, setting: (name: string) => unknown = expressionSetting): void {
   if (isGeoDataType(type)) return;
+  const check = (inner: DataType) => checkNewType(inner, setting);
   if ((type === 'Time' || time64PrecisionOf(type) !== undefined) &&
-      expressionSettings.getStore()?.settings.get('enable_time_time64_type') === false) {
-    throw new Error(`Cannot create column with type '${type}'; enable_time_time64_type must be enabled`);
+      setting('enable_time_time64_type') === false) {
+    throw new ClickHouseError('ILLEGAL_COLUMN', `Cannot create column with type '${type}' because ${type === 'Time' ? 'Time' : 'Time64'} type is ` +
+      'not allowed. Set setting enable_time_time64_type = 1 in order to allow it');
   }
   if (isVariantDataType(type)) {
     const variants = variantDataTypes(type);
-    if (expressionSettings.getStore()?.settings.get('allow_suspicious_variant_types') !== true) {
+    if (setting('allow_suspicious_variant_types') !== true) {
       for (let index = 0; index < variants.length; index += 1) {
         for (const other of variants.slice(index + 1)) {
           const first = variants[index]!;
@@ -34007,18 +34482,34 @@ function validateExplicitVariantTypes(type: DataType): void {
         }
       }
     }
-    variants.forEach(validateExplicitVariantTypes);
+    variants.forEach(check);
+  } else if (isNullableDataType(type) && isTupleDataType(unionScalarType(type)) &&
+      setting('enable_nullable_tuple_type') === false) {
+    throw new ClickHouseError('ILLEGAL_COLUMN', `Cannot create column with type '${type}' because Nullable Tuple type is not allowed. ` +
+      'Set setting enable_nullable_tuple_type = 1 in order to allow it');
   } else if (isArrayDataType(type)) {
-    validateExplicitVariantTypes(arrayElementDataType(type));
+    check(arrayElementDataType(type));
   } else if (isTupleDataType(type)) {
-    tupleFields(type).forEach((field) => validateExplicitVariantTypes(field.type));
+    tupleFields(type).forEach((field) => check(field.type));
   } else if (isMapDataType(type)) {
-    mapKeyValueDataTypes(type).forEach(validateExplicitVariantTypes);
-  } else if (isLowCardinalityDataType(type) || isNullableDataType(type)) {
-    validateExplicitVariantTypes(unionScalarType(type));
+    mapKeyValueDataTypes(type).forEach(check);
+  } else if (isLowCardinalityDataType(type)) {
+    const base = baseDataType(type);
+    if (base !== 'String' && base !== 'UUID' && !isFixedStringDataType(base) && setting('allow_suspicious_low_cardinality_types') !== true) {
+      throw new ClickHouseError('SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY', `Creating columns of type ${type} is prohibited by default due ` +
+        'to expected negative impact on performance. It can be enabled with the `allow_suspicious_low_cardinality_types` setting');
+    }
+    check(unionScalarType(type));
+  } else if (isNullableDataType(type)) {
+    check(unionScalarType(type));
+  } else if (isFixedStringDataType(type)) {
+    if (fixedStringLength(type) > 256 && setting('allow_suspicious_fixed_string_types') !== true) {
+      throw new ClickHouseError('ILLEGAL_COLUMN', `Cannot create column with type '${type}' because fixed string with size > 256 is ` +
+        'suspicious. Set setting allow_suspicious_fixed_string_types = 1 in order to allow it');
+    }
   } else {
     const simple = simpleAggregateFunctionInfo(type);
-    if (simple !== undefined) validateExplicitVariantTypes(simple.argumentType);
+    if (simple !== undefined) check(simple.argumentType);
   }
 }
 
@@ -34077,7 +34568,7 @@ function commonUnionTypes(types: readonly DataType[], allowVariant = true): Data
     const numericTypes = scalars.map((type) => unionNumericType(type)!);
     const hasSpecialNumber = scalars.some((type) => ['Enum8', 'Enum16', 'IPv4'].includes(baseDataType(type)));
     if (!hasSpecialNumber || !numericTypes.some((type) => decimalTypeInfo(type) !== undefined)) {
-      common = commonNumericUnionTypes(numericTypes);
+      common = commonNumericUnionTypes(numericTypes) ?? lossyNumericType(numericTypes);
     }
   } else if (scalars.includes('Dynamic')) {
     common = 'Dynamic';
@@ -34102,6 +34593,11 @@ function commonUnionTypes(types: readonly DataType[], allowVariant = true): Data
     throw new Error(`UNION columns have incompatible types ${types.join(', ')}`);
   }
   return variantDataType(scalars);
+}
+
+/** With `allow_lossy_numeric_supertype`, numbers that no type holds exactly become Float64 if one of them is a float. */
+function lossyNumericType(types: readonly DataType[]): DataType | undefined {
+  return types.some((type) => /^B?Float\d+$/.test(type)) && expressionSetting('allow_lossy_numeric_supertype') === true ? 'Float64' : undefined;
 }
 
 function commonNumericUnionTypes(types: readonly DataType[]): DataType | undefined {
@@ -34212,7 +34708,7 @@ function commonUnionType(
     const hasSpecialNumber = [leftBase, rightBase].some((type) => ['Enum8', 'Enum16', 'IPv4'].includes(type));
     if (leftNumber !== undefined && rightNumber !== undefined &&
         (!hasSpecialNumber || decimalTypeInfo(leftNumber) === undefined && decimalTypeInfo(rightNumber) === undefined)) {
-      common = commonNumericUnionType(leftNumber, rightNumber);
+      common = commonNumericUnionType(leftNumber, rightNumber) ?? lossyNumericType([leftNumber, rightNumber]);
     }
     if (common === undefined && isDateTimeBaseType(leftBase) && isDateTimeBaseType(rightBase)) {
       common = commonDateTimeUnionType(leftScalar, rightScalar);
@@ -34450,7 +34946,7 @@ function checkRangeBlock(args: readonly Expression[], row: Readonly<Record<strin
     }
   }
   if (elements > limit) {
-    throw new Error(`A call to function range would produce ${elements} array elements, which is greater than the allowed maximum of ${limit}`);
+    throw new ClickHouseError('ARGUMENT_OUT_OF_BOUND', `A call to function range would produce ${elements} array elements, which is greater than the allowed maximum of ${limit}`);
   }
 }
 
@@ -34632,7 +35128,10 @@ function combineSetOperationRows(
 ): Record<string, unknown>[] {
   if (operator === 'UNION') {
     const rows = [...left, ...right];
-    return mode === 'DISTINCT' ? distinctUnionRows(rows, columns, constantColumns) : rows;
+    if (mode !== 'DISTINCT') return rows;
+    const distinctRows = distinctUnionRows(rows, columns, constantColumns);
+    return distinctRows.slice(0, limitPart('distinct', distinctRows.length, () => hashTableBytes(distinctRows.length),
+      expressionSettings.getStore()?.settings));
   }
 
   const rightCounts = new Map<string, number>();
@@ -34746,6 +35245,41 @@ const EXPRESSION_TOOLS: ExpressionTools = {
   mapChildren: mapExpressionChildren, resolveAliases: (expression, items) => resolveSelectAliases(expression, items),
   key: expressionKey, itemName: (item) => itemName(item), isAggregate: isAggregateFunction,
 };
+
+const REWRITE_TOOLS: RewriteTools = {
+  mapChildren: mapExpressionChildren, hasDefault: aggregateDefaultsForOnlyNull,
+  aggregateName: (name) => {
+    const known = normalizeAggregateFunctionAlias(name).toLowerCase();
+    return isAggregateFunction(known) ? known : undefined;
+  },
+};
+
+/** Calls that depend on more than their arguments, or that do something. */
+const UNCHECKED_FUNCTION = new RegExp('^(?:rand|random|generate|fuzz|now|today|yesterday|rownumberin|blocknumber|blocksize|running|' +
+  'neighbor|sleep|throwif|dict|joinget|file|nextval|query|initial|grouping|zookeeper|logtrace|transaction|__|arrayjoin|catboost|ai|' +
+  'trap|currentrequest|getclienthttp|showcertificate|formatrow|printf|ulidstringtodatetime|h3tostring|stringtoh3)');
+
+const CHECK_TOOLS: CheckTools = {
+  mapChildren: mapExpressionChildren, evaluate, typeOf: inferExpressionType, sample: sampleValueForType,
+  convert: castToColumn, isConstant: isConstantTableArgument, isTrue: truthy, canCall: (name) => isAggregateFunction(name) || !UNCHECKED_FUNCTION.test(name),
+};
+
+/** A value that is neither NULL nor empty. */
+function sampleValueForType(type: DataType): ColumnValue | undefined {
+  if (isLowCardinalityDataType(type)) return sampleValueForType(lowCardinalityElementDataType(type));
+  if (isNullableDataType(type)) return sampleValueForType(type.slice('Nullable('.length, -1) as DataType);
+  if (type === 'Nothing') return null;
+  if (/\b(?:Dynamic|Variant|JSON|Object|QBit|Interval\w+)\b/.test(type)) return undefined;
+  if (isAggregateFunctionDataType(type)) return createEmptyAggregateFunctionState(type);
+  if (isArrayDataType(type)) {
+    const element = arrayElementDataType(type);
+    return element === 'Nothing' ? [] : [sampleValueForType(element)!];
+  }
+  if (isMapDataType(type)) return [mapKeyValueDataTypes(type).map((part) => sampleValueForType(part)!)];
+  if (isTupleDataType(type)) return tupleFields(type).map((field) => sampleValueForType(field.type)!);
+  const value = defaultValueForType(type);
+  return value === 0 ? 1 : value === 0n ? 1n : value === '' ? 'a' : value;
+}
 
 function itemName(item: SelectItem): string {
   return item.alias ?? item.outputName ?? item.columnName?.() ?? expressionName(item.expression);
@@ -35008,8 +35542,9 @@ function dynamicSubcolumn(type: DataType, name: string): Pick<DynamicSubcolumnRe
   }
   const separator = name.lastIndexOf('.');
   const element = separator < 0 ? undefined : dynamicSubcolumn(type, name.slice(0, separator));
-  if (element === undefined || !isTupleDataType(element.type)) return undefined;
-  const fields = tupleFields(element.type);
+  const tuple = element === undefined ? undefined : tupleTypeOf(element.type);
+  if (element === undefined || tuple === undefined) return undefined;
+  const fields = tupleFields(tuple);
   const index = fields.findIndex((field, position) => (field.name ?? String(position + 1)) === name.slice(separator + 1));
   if (index < 0) return undefined;
   const field = fields[index]!.type;

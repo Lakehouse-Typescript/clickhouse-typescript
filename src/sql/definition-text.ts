@@ -149,7 +149,7 @@ function multilineType(type: string, indent: number, namedOnly = false): string 
   const match = /^(\w+)\(([\s\S]*)\)$/.exec(type);
   if (match === null) return type;
   const [, family = '', content = ''] = match;
-  if (family === 'Enum8' || family === 'Enum16' || family === 'JSON') return type;
+  if (family === 'Enum8' || family === 'Enum16' || family === 'JSON' || (namedOnly && family === 'Nullable')) return type;
   const elements = splitTupleArguments(content);
   if (elements === undefined) return type;
   const hasLines = family === 'Tuple' && (namedOnly ? elements.some((element) => NAMED_ELEMENT.test(element.trim())) : elements.length > 1);

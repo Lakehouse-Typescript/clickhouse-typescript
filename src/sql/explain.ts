@@ -82,6 +82,7 @@ export interface ExplainContext {
   readonly resolve: (source: ExplainSource, database: string, query: SelectStatement) => Promise<ExplainRelation>;
   readonly values: (table: NonNullable<SelectStatement['valuesTable']>) => readonly ExplainColumn[];
   readonly unionDefaultMode: 'ALL' | 'DISTINCT' | '' | undefined;
+  readonly setDefaultMode: (operator: 'INTERSECT' | 'EXCEPT') => 'ALL' | 'DISTINCT';
   readonly recursiveParts: (
     binding: ScopedCteBinding, name: string, visible: ReadonlyMap<string, ScopedCteBinding>,
   ) =>
@@ -196,7 +197,8 @@ export async function buildExplainPlan(
       const { union, unionHead, ...head } = statement;
       const modes = union.map((branch) => {
         if (branch.mode !== undefined) return branch.mode;
-        if ((branch.operator ?? 'UNION') !== 'UNION') return 'ALL';
+        const operator = branch.operator ?? 'UNION';
+        if (operator !== 'UNION') return context.setDefaultMode(operator);
         if (context.unionDefaultMode === 'ALL' || context.unionDefaultMode === 'DISTINCT') return context.unionDefaultMode;
         throw new Error('Expected ALL or DISTINCT after UNION. Set union_default_mode to choose a default');
       });

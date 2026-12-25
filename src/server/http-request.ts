@@ -122,9 +122,12 @@ export function httpCredentials(request: IncomingMessage, url: URL): HttpCredent
 
 /** The settings of a request. A GET request must not change anything on the server. */
 export function httpQuerySettings(parameters: URLSearchParams, method: string | undefined, files: readonly HttpFile[]): QuerySettingInput[] {
+  const filters = parameters.getAll('filter').filter((filter) => filter.trim() !== '');
   const settings = [...parameters.entries()]
     .filter(([name]) => !PROTOCOL_PARAMETERS.has(name) && !name.startsWith('param_') && !isFileOption(name, files))
     .map(([name, value]) => ({ name, value, important: true }));
+  // Several filters must all match.
+  if (filters.length > 1) settings.push({ name: 'filter', value: filters.map((filter) => `(${filter}\n)`).join(' AND '), important: true });
   if ((method === 'GET' || method === 'HEAD') && !(Number(parameters.get('readonly')) > 0)) {
     settings.push({ name: 'readonly', value: '2', important: true });
   }

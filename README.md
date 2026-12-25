@@ -43,6 +43,7 @@ The HTTP and Native TCP endpoints are described in [Development](#development).
   - [Replicated tables](#replicated-tables)
   - [Background operations](#background-operations)
   - [Standalone MergeTree tables](#standalone-mergetree-tables)
+  - [Repeated inserts](#repeated-inserts)
   - [Address and identity types](#address-and-identity-types)
   - [Fixed-width byte strings](#fixed-width-byte-strings)
   - [Enum types](#enum-types)
@@ -161,6 +162,10 @@ Set `CLICKHOUSE_JAPANESE_DICTIONARY_PATH` to a compiled MeCab dictionary directo
 to enable Japanese tokenization. The directory contains `sys.dic`, `unk.dic`,
 `char.bin`, and `matrix.bin`. Applications can set `japaneseDictionaryPath` in
 `MergeTreeStore` options.
+
+An application that runs `ClickHouseEngine` on a `MergeTreeStore` itself ends with
+`await engine.closeReplication()` and `await store.close()`. The second one waits for
+merges and other work in the background; nothing writes to the directory after it.
 
 ## First SQL surface
 
@@ -387,7 +392,8 @@ blocks and the RowBinary format family, `INSERT ... SELECT` and `INSERT ... RETU
 with `DISTINCT`, expressions including `CASE`, filters, `BETWEEN`, `LIKE`, aggregates,
 grouping with `GROUP BY ALL`, `ROLLUP`, `CUBE`, `GROUPING SETS`, and `GROUPING()`,
 `WITH TOTALS` in JSON envelope, CSV, and TSV output, `HAVING`, ordering with
-`ORDER BY ... WITH FILL`, `STALENESS`, and `INTERPOLATE`,
+`ORDER BY ... WITH FILL`, `STALENESS`, and `INTERPOLATE`, `ORDER BY ... COLLATE` with
+the rules of 145 languages,
 query-scoped `SETTINGS`, and explicit `NULLS FIRST` or `NULLS LAST` ordering,
 set operations (`UNION`, `INTERSECT`, and `EXCEPT` with `ALL` and `DISTINCT`),
 the `numbers`, `numbers_mt`, `zeros`, and `zeros_mt` table functions,
@@ -746,8 +752,8 @@ scalar values.
 ### Query settings
 
 `SELECT ... SETTINGS join_use_nulls = 1` makes unmatched scalar columns in
-outer joins use nullable result types and `NULL` values. `Array`, `Map`, and
-`Tuple` columns keep their native type defaults. Query settings apply to one
+outer joins use nullable result types and `NULL` values. `Array` and `Map`
+columns keep their native type defaults. Query settings apply to one
 query; HTTP query parameters and Native TCP settings can supply the same
 setting. The `truncate_removes_parts_immediately` setting can also be supplied
 through HTTP query parameters or Native TCP settings; when set to `1`, it removes
@@ -790,6 +796,26 @@ query.
 `system.settings` lists supported settings with their current and default
 values, types, descriptions, and change state. An explicitly supplied setting
 is marked as changed even when its value equals the default.
+
+`compatibility = '25.3'` takes the defaults of an older version for every setting
+that has changed since then; `system.settings_changes` lists them. The settings
+`limit`, `offset`, `page`, `filter`, `order`, `sort`, and `select` change the result
+of a query from outside, for example in the URL. Limits such as
+`max_result_rows`, `max_rows_in_join`, or `max_partitions_to_read` stop a query
+with the error code of ClickHouse.
+
+The server knows the names, types, and defaults of all settings of ClickHouse and
+refuses wrong values. These are accepted without an effect:
+
+- Settings that only choose how ClickHouse runs a query, such as `max_threads`,
+  `query_plan_*`, most of `optimize_*`, `join_algorithm`, `use_query_cache`, `min_insert_block_size_*`,
+  and those of filesystems, caches, and bandwidth. The rows are the same.
+- `max_temporary_columns`, `max_expanded_ast_elements`, `max_parser_depth`, and
+  `max_sessions_for_user`, which limit what this server does not count.
+- `wait_for_async_insert = 0`. An asynchronous `INSERT` always waits until its rows
+  are stored.
+- `force_optimize_projection` refuses tables without a projection, but tables are never
+  read through one.
 
 `date_time_input_format` selects the parser for DateTime values in text input
 formats and `INSERT ... VALUES`. `cast_string_to_date_time_mode` selects the
@@ -982,9 +1008,8 @@ endpoint. A newly added replica starts with the parts that are current and goes
 on with the log from there. Entries that every replica has read are removed from
 the log. Active Keeper membership authorizes each part transfer.
 Keeper retains recent insert block fingerprints so retrying an accepted block
-returns success without writing it again. The `insert_deduplication_token`
-setting overrides the content fingerprint when an application supplies a
-stable batch identifier in SQL, HTTP, or Native query settings.
+returns success without writing it again, on any replica. The
+[rules for repeated inserts](#repeated-inserts) are the ones of ClickHouse.
 
 Each node loads a Keeper endpoint and table macros from its ClickHouse XML
 configuration. The `replica` macro has a unique value on each node; the `shard`
@@ -1035,9 +1060,21 @@ the replacement transition before local activation. Replicas stream those
 replacement parts and atomically update their active manifests while replaying
 the log. The query completes after its local transition commits, and other
 replicas apply it as they replay the log. Source part files remain available
-for replica log replay. MergeTree setting changes apply to the local
-replica. Apply the same settings on each replica for consistent background
-processing. TTL rule changes and materialization propagate through Keeper.
+for replica log replay.
+
+`ALTER TABLE` changes columns, indexes, keys, and TTL rules on all replicas. A
+replica that is off or behind makes the changes as soon as it reads the log.
+`DROP`, `DETACH`, `ATTACH`, and `REPLACE PARTITION` act on all replicas too.
+`alter_sync` tells whether the statement waits for this replica (`1`, the
+default), for all of them (`2`), or for none (`0`). As in ClickHouse,
+`MODIFY SETTING`, `RESET SETTING`, `COMMENT COLUMN`, and `MODIFY COMMENT` apply to
+the local replica only; add `ON CLUSTER` to change them everywhere.
+
+With `ON CLUSTER`, one server changes a replicated table and the others take the
+change from its log, while tables without replicas change on each server.
+`OPTIMIZE TABLE` of a replicated table takes `PARTITION`, `FINAL`, and
+`DEDUPLICATE [BY ...]`. It waits up to ten seconds while another replica merges
+or still catches up.
 
 Replica synchronization can wait for the current queue, wait for the queue
 to become empty, pull log entries into the queue, or wait for lightweight
@@ -1203,10 +1240,24 @@ the same forms. The virtual `_sample_factor` reports the inverse sampling
 fraction. Sorting by the sampling key early in the key improves granule
 pruning for sampled reads.
 
-Tables can opt into local insert deduplication with
-`SETTINGS non_replicated_deduplication_window = N`. The default is `0`;
-configured tables retain recent insert fingerprints with their active-part
-manifest, and `insert_deduplication_token` can provide a stable batch identity.
+### Repeated inserts
+
+Replicated tables, and other MergeTree tables with
+`SETTINGS non_replicated_deduplication_window = N`, remember their last inserts
+for each partition. An `INSERT` that comes again is accepted and not stored a
+second time:
+
+- The columns that the `INSERT` names and their rows, in the given order, make it
+  the same. `insert_deduplication_token` replaces them by an identifier of the
+  application, in SQL, HTTP, or Native settings.
+- `INSERT ... SELECT` is always stored, unless its query ends with `ORDER BY ALL` or
+  it has a token. `deduplicate_insert_select` changes that.
+- `deduplicate_insert = 'disable'` stores everything.
+- Materialized views get the rows of a repeated insert too, and their targets know
+  them by the original insert. So a retry completes views that failed before, and
+  different inserts with the same result all count.
+- `TRUNCATE`, `DROP PARTITION`, `DROP PART`, and `DETACH` forget the inserts whose rows
+  they remove, so the same rows can be loaded again. `DELETE` does not.
 
 ### Address and identity types
 

@@ -53,7 +53,8 @@ export function encodingFunctionType(
   const acceptsOnlyStrings = digest !== undefined || unhex || base64Functions.has(name) || normalize;
   const aggregateState = base === 'AggregateFunction' && (name === 'hex' || name === 'to_hex');
   if (normalize && isFixedStringDataType(base)) throw new Error(`${name} cannot process FixedString`);
-  if (!aggregateState && (acceptsOnlyStrings ? !string : !string && !numeric)) {
+  const accepted = string || digest !== undefined && base === 'IPv6' || !acceptsOnlyStrings && numeric;
+  if (!aggregateState && !accepted) {
     throw new Error(`${name} cannot process ${type}`);
   }
   let result = digest === undefined ? 'String' : `FixedString(${digest[1]})`;
@@ -68,7 +69,9 @@ export function evaluateEncodingFunction(name: string, value: unknown, type: Dat
   if (type === undefined) throw new Error(`${name} cannot infer the argument type`);
   const base = baseDataType(type);
   const digest = Object.prototype.hasOwnProperty.call(digests, name) ? digests[name] : undefined;
-  if (digest !== undefined) return createHash(digest[0]).update(stringBytes(value)).digest();
+  if (digest !== undefined) {
+    return createHash(digest[0]).update(base === 'IPv6' ? encodeAddressValue(base, value) : stringBytes(value)).digest();
+  }
   if (base64Functions.has(name)) return base64Value(name, stringBytes(value));
   const form = normalizationForms[name];
   if (form !== undefined || name === 'normalizeutf8nfkccasefold' || foldingFunctions.has(name)) {

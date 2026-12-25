@@ -36,6 +36,7 @@ export async function withFormatServer(run) {
     agent.destroy();
     await new Promise((resolve) => server.close(resolve));
     await engine.closeReplication();
+    await store.close();
     await rm(root, { recursive: true, force: true });
   }
 }

@@ -1,33 +1,36 @@
 import {
-  exactNumericLiteral,
-  isExactNumericLiteral,
   aggregateFunctionDataType,
-  isExactQuantileFunction,
-  isReservoirQuantileFunction,
-  isTDigestQuantileFunction,
-  isTimingQuantileFunction,
-  isDeterministicQuantileFunction,
-  isDDQuantileFunction,
-  isGKQuantileFunction,
-  isBFloat16QuantileFunction,
-  isPrometheusHistogramQuantileFunction,
-  nestedAggregateInfo,
-  conditionalAggregateBase,
-  isWeightedExactQuantileFunction,
-  normalizeAggregateFunctionAlias,
-  isDataType,
-  isVariantDataType,
-  mapDataType,
-  simpleAggregateFunctionDataType,
-  tupleDataType,
-  variantDataType,
-  type CompressionCodec,
   type AggregateFunctionParameter,
+  type ArrayDataType,
+  arrayElementDataType,
   type ColumnDefaultKind,
+  type CompressionCodec,
+  conditionalAggregateBase,
   type DataType,
   type DictionaryDefinition,
   type DictionaryLayout,
+  exactNumericLiteral,
+  isBFloat16QuantileFunction,
+  isDataType,
+  isDDQuantileFunction,
+  isDeterministicQuantileFunction,
+  isExactNumericLiteral,
+  isExactQuantileFunction,
+  isGKQuantileFunction,
+  isPrometheusHistogramQuantileFunction,
+  isReservoirQuantileFunction,
+  isTDigestQuantileFunction,
+  isTimingQuantileFunction,
+  isVariantDataType,
+  isWeightedExactQuantileFunction,
+  mapDataType,
+  nestedAggregateInfo,
+  normalizeAggregateFunctionAlias,
   type PartitionValue,
+  simpleAggregateFunctionDataType,
+  tupleDataType,
+  tupleFields,
+  variantDataType,
 } from '../storage/types.js';
 import { nullsModifierTarget, registeredAggregate } from '../storage/aggregates/registry.js';
 import type { AccessPrivilege } from '../storage/access-control.js';
@@ -38,6 +41,9 @@ import { quoteClickHouseString } from '../storage/text-escaping.js';
 import { parseAggregateParameterList } from '../storage/aggregate-parameters.js';
 import { parseExplainAstHeader } from './explain-ast.js';
 import { parseExplainSyntaxHeader } from './explain-syntax.js';
+import {
+  checkedDataType, checkedDecimalType, checkEnumRange, checkTupleNames, checkTypeArgumentCount, checkVariantTypes, wrongTypeArgument,
+} from './type-errors.js';
 import { ClickHouseError } from '../error-definitions.js';
 import { multiStatementError, syntaxError } from './syntax-error.js';
 import { isInsertTableFunction, isMissingTableFunction } from './table-function-names.js';
@@ -63,6 +69,7 @@ import type {
   SelectTableFunction,
   OrderItem,
   QuerySetting,
+  RemoteSource,
   SelectItem,
   SelectModifier,
   SelectStatement,
@@ -81,7 +88,7 @@ import type {
 import { DEFAULT_INSERT_VALUE } from './ast.js';
 import { tokenize, type Token } from './lexer.js';
 import { parseAlterTable, parseInPartition } from './alter-commands.js';
-import { parseCreateTable, parseIndexDeclaration, type IndexDeclaration } from './create-table.js';
+import { parseCluster, parseCreateTable, parseIndexDeclaration, type IndexDeclaration } from './create-table.js';
 import { parseCreateView } from './create-view.js';
 import { parseViewAction } from './view-actions.js';
 import { parseAlterDatabase, parseCreateDatabase } from './database-statements.js';
@@ -96,6 +103,7 @@ import type { StatementCursor } from './statement-cursor.js';
 import { expressionColumnName, isGrouped, markGrouped, numberSubqueries, stringLiteralName, withColumnName } from './column-names.js';
 import { compoundInterval, datePart, intervalText, windowIntervalUnit, type DatePart } from './syntax-units.js';
 import { typeText } from './type-text.js';
+import { expressionSetting } from './expression-settings.js';
 import { ignoresLength, LONGEST_TYPE_NAME, typeFamily, unsignedFamily } from './type-names.js';
 
 const SELECT_ALIAS_KEYWORDS = new Set([
@@ -234,9 +242,19 @@ export function parseColumnStructure(sql: string): readonly {
   readonly defaultExpression?: string;
 }[] {
   const parser = new Parser(tokenize(sql), sql);
-  const columns = parser.parseColumnListOnly(false);
+  const nested = new Set<string>();
+  const columns = parser.parseColumnListOnly(false, nested);
   parser.finish();
-  return columns;
+  if (nested.size === 0 || expressionSetting('flatten_nested') === false) return columns;
+  // A Nested column is an array column for each of its fields.
+  return columns.flatMap((column) => !nested.has(column.name) ? [column] :
+    tupleFields(arrayElementDataType(column.type as ArrayDataType)).map((field) => ({ name: `${column.name}.${field.name}`, type: `Array(${field.type})` as DataType })));
+}
+
+/** The names that the elements of a tuple can take, if each one is a column or has an alias. */
+function namedElements(elements: readonly Expression[]): { readonly elementNames?: readonly string[] } {
+  const names = elements.map((element) => element.kind === 'identifier' ? element.name.slice(element.name.lastIndexOf('.') + 1) : '');
+  return new Set(names).size === names.length && names.every((name) => /^\w+$/.test(name)) ? { elementNames: names } : {};
 }
 
 class Parser {
@@ -274,9 +292,15 @@ class Parser {
     return this.dataType();
   }
 
-  parseColumnListOnly(pinVersionedAggregates = true): ReturnType<Parser['parseColumnDefinition']>[] {
-    const columns = [this.parseColumnDefinition(pinVersionedAggregates)];
-    while (this.consumeSymbol(',')) columns.push(this.parseColumnDefinition(pinVersionedAggregates));
+  /** `nested` gets the names of the columns of type Nested. */
+  parseColumnListOnly(pinVersionedAggregates = true, nested?: Set<string>): ReturnType<Parser['parseColumnDefinition']>[] {
+    const columns: ReturnType<Parser['parseColumnDefinition']>[] = [];
+    do {
+      const isNested = /^nested$/i.test(this.tokens[this.position + 1]?.text ?? '') && this.tokens[this.position + 2]?.text === '(';
+      const column = this.parseColumnDefinition(pinVersionedAggregates);
+      if (isNested) nested?.add(column.name);
+      columns.push(column);
+    } while (this.consumeSymbol(','));
     if (new Set(columns.map((column) => column.name)).size !== columns.length) {
       throw this.error('Column names must be unique');
     }
@@ -522,6 +546,8 @@ class Parser {
     const ifNotExists = this.consumeIfNotExists();
     if (orReplace && ifNotExists) throw this.error('OR REPLACE and IF NOT EXISTS cannot be combined');
     const target = this.qualifiedName();
+    const onClusterName = parseCluster(this.cursor());
+    const start = this.peek().position;
     this.expectSymbol('(');
     let hierarchical: string | undefined;
     const injective: string[] = [];
@@ -651,6 +677,7 @@ class Parser {
     }
     return {
       kind: 'createDictionary', ...target, ifNotExists, orReplace, columns,
+      ...(onClusterName === undefined ? {} : { onClusterName }), definitionSql: this.sourceSql.slice(start, this.peek().position).trim(),
       definition: { keys, source, layout, lifetime, ...(layoutParameters === undefined ? {} : { layoutParameters }),
         ...(range === undefined ? {} : { range }),
         ...(hierarchical === undefined ? {} : { hierarchical }), ...(injective.length === 0 ? {} : { injective }) },
@@ -713,13 +740,13 @@ class Parser {
         ...(sourceReplicas === undefined ? {} : { sourceReplicas }) };
     }
     if (this.consumeWord('RESTART')) {
-      if (this.consumeWord('REPLICAS')) return { kind: 'replicaAction', action: 'RESTART', target: { kind: 'all' } };
+      if (this.consumeWord('REPLICAS')) return { kind: 'replicaAction', action: 'RESTART', ...this.onCluster(), target: { kind: 'all' } };
       this.expectWord('REPLICA');
-      return { kind: 'replicaAction', action: 'RESTART', target: { kind: 'table', ...this.qualifiedName() } };
+      return { kind: 'replicaAction', action: 'RESTART', ...this.onCluster(), target: { kind: 'table', ...this.qualifiedName() } };
     }
     if (this.consumeWord('RESTORE')) {
       this.expectWord('REPLICA');
-      return { kind: 'replicaAction', action: 'RESTORE', target: { kind: 'table', ...this.qualifiedName() } };
+      return { kind: 'replicaAction', action: 'RESTORE', ...this.onCluster(), target: { kind: 'table', ...this.qualifiedName() } };
     }
     if (this.consumeWord('DROP')) {
       this.expectWord('REPLICA');
@@ -730,6 +757,11 @@ class Parser {
     if (this.consumeWord('DICTIONARIES')) return { kind: 'reloadDictionary' };
     this.expectWord('DICTIONARY');
     return { kind: 'reloadDictionary', ...this.qualifiedName() };
+  }
+
+  private onCluster(): { readonly clusterName?: string } {
+    const clusterName = parseCluster(this.cursor());
+    return clusterName === undefined ? {} : { clusterName };
   }
 
   private replicaTarget(): ReplicaActionStatement['target'] {
@@ -884,8 +916,19 @@ class Parser {
   }
 
   private parseUpdate(): Statement {
-    const target = this.qualifiedName();
-    return this.parseMutationUpdate(target, true);
+    return this.withCluster(this.qualifiedName(), (target) => this.parseMutationUpdate(target, true));
+  }
+
+  /** Reads the rest of a mutation, whose text the other servers of a cluster need. */
+  private withCluster(
+    target: { readonly database?: string; readonly name: string },
+    parse: (target: { readonly database?: string; readonly name: string }) => Extract<Statement, { kind: 'mutateTable' }>,
+  ): Statement {
+    const onClusterName = parseCluster(this.cursor());
+    const start = this.peek().position;
+    const statement = parse(target);
+    return onClusterName === undefined ? statement
+      : { ...statement, onClusterName, changesSql: this.sourceSql.slice(start, this.peek().position).trim() };
   }
 
   private parseMutationUpdate(
@@ -926,7 +969,7 @@ class Parser {
 
   private parseDelete(): Statement {
     this.expectWord('FROM');
-    return this.parseMutationDelete(this.qualifiedName(), true);
+    return this.withCluster(this.qualifiedName(), (target) => this.parseMutationDelete(target, true));
   }
 
   private parseMutationDelete(
@@ -995,13 +1038,16 @@ class Parser {
       if (!isInsertTableFunction(tableFunction)) {
         throw new ClickHouseError('NOT_IMPLEMENTED', `Method write is not supported by table function ${functionName}`);
       }
+      if ('source' in tableFunction && tableFunction.source !== undefined) {
+        throw new ClickHouseError('NOT_IMPLEMENTED', `INSERT into the table function ${tableFunction.table} on another server is not supported`);
+      }
       target = tableFunction.kind === 'file' || tableFunction.kind === 'null' ? { name: tableFunction.kind, tableFunction } : {
         database: tableFunction.database, name: tableFunction.table, tableFunction,
       };
     } else {
       target = this.qualifiedName();
     }
-    const columns = this.consumeSymbol('(') ? parseInsertColumns(this.cursor()) : undefined;
+    const columns = !this.startsInsertQuery() && this.consumeSymbol('(') ? parseInsertColumns(this.cursor()) : undefined;
 
     let returning: SelectStatement | undefined;
     if (this.consumeWord('RETURNING')) {
@@ -1019,9 +1065,9 @@ class Parser {
     }
 
     // clickhouse-client reads the file itself, and sends its rows.
-    const infile = this.consumeWord('FROM');
+    const infile = this.matchWord('FROM') && this.wordAt(1) === 'INFILE';
     if (infile) {
-      this.expectWord('INFILE');
+      this.position += 2;
       this.stringLiteral();
       if (this.consumeWord('COMPRESSION')) this.stringLiteral();
     }
@@ -1042,22 +1088,8 @@ class Parser {
       };
     }
 
-    if (this.consumeWord('SELECT')) {
-      const select = this.parseSelect();
-      return {
-        kind: 'insertSelect',
-        ...(target.database === undefined ? {} : { database: target.database }),
-        name: target.name,
-        ...(target.tableFunction === undefined ? {} : { tableFunction: target.tableFunction }),
-        ...(columns === undefined ? {} : { columns }),
-        ...(settings === undefined ? {} : { settings }),
-        select,
-        ...(returning === undefined ? {} : { returning }),
-      };
-    }
-
-    if (this.consumeWord('WITH')) {
-      const select = this.parseWithSelect();
+    if (this.startsInsertQuery()) {
+      const select = this.parseSelectQuery();
       return {
         kind: 'insertSelect',
         ...(target.database === undefined ? {} : { database: target.database }),
@@ -1100,6 +1132,14 @@ class Parser {
       ...((settings ?? trailingSettings) === undefined ? {} : { settings: settings ?? trailingSettings! }),
       ...(returning === undefined ? {} : { returning }),
     };
+  }
+
+  /** Whether the query of an INSERT comes next. In parentheses it could also be a list of columns with such names. */
+  private startsInsertQuery(): boolean {
+    let offset = 0;
+    while (this.tokens[this.position + offset]?.text === '(') offset += 1;
+    const next = this.tokens[this.position + offset + 1]?.text;
+    return ['SELECT', 'WITH', 'FROM'].includes(this.wordAt(offset) ?? '') && (offset === 0 || next !== ',' && next !== ')');
   }
 
   private parseQuerySettings(): QuerySetting[] {
@@ -1244,8 +1284,12 @@ class Parser {
       if (items.length > 0 && this.matchWord('FROM') && (this.tokens[this.position + 1]?.kind === 'quotedIdentifier' ||
           this.wordAt(1) !== undefined || this.tokens[this.position + 1]?.text === '(' && this.wordAt(2) === 'SELECT')) break;
       let expression = this.expression();
-      const modifiers = expression.kind === 'star' || expression.kind === 'function' && expression.name === 'columns'
-        ? this.columnModifiers() : [];
+      let modifiers: readonly SelectModifier[] = [];
+      if (expression.kind === 'function' && expression.modifiers !== undefined) {
+        const { modifiers: own, ...matcher } = expression;
+        modifiers = own;
+        expression = matcher.arguments.length === 1 && matcher.arguments[0]!.kind === 'star' ? matcher.arguments[0]! : matcher;
+      }
       const next = this.peek();
       const implicitAlias = expression.kind !== 'star' && (next.kind === 'quotedIdentifier' ||
         next.kind === 'word' && !SELECT_ALIAS_KEYWORDS.has(next.text.toUpperCase()));
@@ -1532,7 +1576,7 @@ class Parser {
       } else if (this.consumeWord('ORDER')) {
         this.expectWord('BY');
         const all = this.matchWord('ALL');
-        orderBy = [{ ...this.orderItem(), ...(all ? { all: true } : {}) }];
+        orderBy = [all ? { ...this.orderItem('all'), all: true } : this.orderItem()];
         while (this.consumeSymbol(',')) orderBy.push(this.orderItem());
         advanced = true;
       } else if (this.consumeWord('INTERPOLATE')) {
@@ -1686,7 +1730,6 @@ class Parser {
       let mode: UnionMode | undefined;
       if (this.consumeWord('ALL')) mode = 'ALL';
       else if (this.consumeWord('DISTINCT')) mode = 'DISTINCT';
-      else if (operator !== 'UNION') mode = 'ALL';
       if (this.consumeSymbol('(')) {
         const query = this.parseGroupedQueryBody();
         if (query.format !== undefined) format = query.format;
@@ -1813,28 +1856,26 @@ class Parser {
     return this.parseSelect();
   }
 
-  private orderItem(allowFill = true): OrderItem {
+  private orderItem(place: 'query' | 'window' | 'all' = 'query'): OrderItem {
     const expression = this.expression();
     let direction: 'ASC' | 'DESC' = 'ASC';
-    if (this.consumeWord('ASC')) direction = 'ASC';
-    else if (this.consumeWord('DESC')) direction = 'DESC';
+    if (this.consumeWord('DESC') || this.consumeWord('DESCENDING')) direction = 'DESC';
+    else if (!this.consumeWord('ASC')) this.consumeWord('ASCENDING');
     let nulls: OrderItem['nulls'];
     if (this.consumeWord('NULLS')) {
       if (this.consumeWord('FIRST')) nulls = 'FIRST';
       else if (this.consumeWord('LAST')) nulls = 'LAST';
       else throw this.error('Expected FIRST or LAST after NULLS');
     }
+    const collation = place !== 'all' && this.consumeWord('COLLATE') ? this.stringLiteral() : undefined;
     let fill: OrderItem['fill'];
-    if (this.consumeWord('WITH')) {
-      if (!allowFill) throw this.error('WITH FILL is only supported in the SELECT ORDER BY clause');
+    if (place !== 'all' && this.consumeWord('WITH')) {
+      if (place === 'window') throw this.error('WITH FILL is only supported in the SELECT ORDER BY clause');
       this.expectWord('FILL');
       const from = this.consumeWord('FROM') ? this.expression() : undefined;
       const to = this.consumeWord('TO') ? this.expression() : undefined;
       const step = this.consumeWord('STEP') ? this.expression() : undefined;
       const staleness = this.consumeWord('STALENESS') ? this.expression() : undefined;
-      if (from !== undefined && staleness !== undefined) {
-        throw this.error('WITH FILL cannot combine FROM and STALENESS');
-      }
       fill = {
         ...(from === undefined ? {} : { from }),
         ...(to === undefined ? {} : { to }),
@@ -1842,7 +1883,10 @@ class Parser {
         ...(staleness === undefined ? {} : { staleness }),
       };
     }
-    return { expression, direction, ...(nulls === undefined ? {} : { nulls }), ...(fill === undefined ? {} : { fill }) };
+    return {
+      expression, direction, ...(nulls === undefined ? {} : { nulls }), ...(collation === undefined ? {} : { collation }),
+      ...(fill === undefined ? {} : { fill }),
+    };
   }
 
   private tableSource(): {
@@ -1986,21 +2030,20 @@ class Parser {
     if (normalizedName === 'primes') return { kind: 'primes', arguments: this.tableFunctionArguments() };
     if (normalizedName === 'cluster' || normalizedName === 'clusterallreplicas') {
       const clusterName = this.engineStringOrIdentifier();
-      const { database, table } = this.remoteTableName();
+      const target = this.remoteTableName();
       const shardingKey = this.consumeSymbol(',') ? this.expression() : undefined;
       this.expectSymbol(')');
       return {
         kind: 'cluster',
         clusterName,
         ...(normalizedName === 'cluster' ? {} : { allReplicas: true }),
-        database,
-        table,
+        ...target,
         ...(shardingKey === undefined ? {} : { shardingKey }),
       };
     }
     if (normalizedName === 'remote' || normalizedName === 'remotesecure') {
       const address = this.engineStringOrIdentifier();
-      const { database, table } = this.remoteTableName();
+      const target = this.remoteTableName();
       let user = 'default';
       let password = '';
       let shardingKey: Expression | undefined;
@@ -2020,8 +2063,7 @@ class Parser {
       return {
         kind: 'remote',
         address,
-        database,
-        table,
+        ...target,
         user,
         password,
         secure: normalizedName === 'remotesecure',
@@ -2059,9 +2101,17 @@ class Parser {
     return arguments_;
   }
 
-  /** Reads `, database, table` or `, database.table`, in quotes or not. Without a name it means system.one. */
-  private remoteTableName(): { readonly database: string; readonly table: string } {
+  /** Reads `, database, table`, `, database.table`, in quotes or not, or `, tableFunction(...)`. Without a name it means system.one. */
+  private remoteTableName(): { readonly database: string; readonly table: string; readonly source?: RemoteSource } {
     if (!this.consumeSymbol(',')) return { database: 'system', table: 'one' };
+    const start = this.peek();
+    if (start.kind === 'word' && this.tokens[this.position + 1]?.text === '(') {
+      const name = this.identifier();
+      this.expectSymbol('(');
+      const inner = /^view(?:ifpermitted)?$/i.test(name) ? { query: this.viewTableFunction(name).subquery } : { tableFunction: this.parseTableFunction(name) };
+      const text = this.sourceSql.slice(start.position, this.tokens[this.position - 1]!.end);
+      return { database: '', table: name, source: { text, ...inner } };
+    }
     const quoted = this.peek().kind === 'string';
     const first = this.engineStringOrIdentifier();
     if (this.consumeSymbol('.')) return { database: first, table: this.identifier() };
@@ -2144,12 +2194,20 @@ class Parser {
    */
   private expression(minimumPrecedence = 0): Expression {
     const first = this.peek();
-    let left = this.postfix(this.primary(), first);
+    let left = this.postfix(this.modifiedMatcher(this.primary()), first);
     while (true) {
       const next = this.infixOperator(left, minimumPrecedence, first);
       if (next === undefined) return left;
       left = next;
     }
+  }
+
+  /** Reads what follows `*` or COLUMNS(...). A changed `*` becomes COLUMNS(*). */
+  private modifiedMatcher(matcher: Expression): Expression {
+    if (matcher.kind !== 'star' && !(matcher.kind === 'function' && matcher.name === 'columns')) return matcher;
+    const modifiers = this.columnModifiers();
+    if (modifiers.length === 0) return matcher;
+    return { ...matcher.kind === 'star' ? { kind: 'function', name: 'columns', originalName: 'COLUMNS', arguments: [matcher] } : matcher, modifiers };
   }
 
   /** The words at the current position in capitals, as long as they are plain words. */
@@ -2537,7 +2595,7 @@ class Parser {
         if (!this.consumeSymbol(',')) break;
       }
       this.expectSymbol(')');
-      return { kind: 'tuple', elements };
+      return { kind: 'tuple', elements, ...namedElements(elements) };
     }
     this.expectSymbol(')');
     if (expression !== original) {
@@ -2820,7 +2878,8 @@ class Parser {
     let args = this.argumentList();
     let parameters: Expression[] | undefined;
     if (this.consumeSymbol('(')) {
-      parameters = args;
+      // An empty list says as much as none.
+      if (args.length > 0) parameters = args;
       distinct = quantifier();
       args = this.argumentList();
     }
@@ -2895,6 +2954,7 @@ class Parser {
         registeredAggregate(normalizedName) !== undefined ? { originalName: name } :
         name === normalizedName && !/^(?:groupconcat|retention|groupbitmap|bitmap|subbitmap|simplelinearregression|timeseries|argand(?:min|max)|avgweighted|quantiles?(?:tdigest|timing|deterministic|dd)(?:weighted)?)/.test(normalizedName) ? {} : { originalName: name }),
       ...(/^formatrow/i.test(normalizedName) ? { argumentNames: args.map((argument) => expressionColumnName(argument)) } : {}),
+      ...(normalizedName === 'tuple' ? namedElements(args) : {}),
       ...(parameters === undefined ? {} : { parameters }) };
   }
 
@@ -2936,8 +2996,8 @@ class Parser {
     const orderBy: OrderItem[] = [];
     if (this.consumeWord('ORDER')) {
       this.expectWord('BY');
-      orderBy.push(this.orderItem(false));
-      while (this.consumeSymbol(',')) orderBy.push(this.orderItem(false));
+      orderBy.push(this.orderItem('window'));
+      while (this.consumeSymbol(',')) orderBy.push(this.orderItem('window'));
     }
     const frame = this.parseWindowFrame();
     return {
@@ -3005,8 +3065,10 @@ class Parser {
     }
     if (typeName === 'Decimal') {
       if (!this.consumeSymbol('(')) return 'Decimal(10, 0)';
-      const precision = this.numberLiteral();
-      const scale = this.consumeSymbol(',') ? this.numberLiteral() : 0;
+      checkTypeArgumentCount(typeName, this.typeArgumentCount());
+      if (this.consumeSymbol(')')) return 'Decimal(10, 0)';
+      const precision = this.typeNumber(typeName, 0);
+      const scale = this.consumeSymbol(',') ? this.typeNumber(typeName, 1) : 0;
       this.expectSymbol(')');
       const type = decimalTypeForPrecision(precision, scale);
       if (type === undefined) {
@@ -3015,17 +3077,24 @@ class Parser {
       return type as DataType;
     }
     if (this.consumeSymbol('(')) {
+      const count = this.typeArgumentCount();
+      checkTypeArgumentCount(typeName, count);
+      if (count === 0 && isDataType(typeName) && !/^(?:Enum\d*|Variant|Tuple)$/.test(typeName)) {
+        this.expectSymbol(')');
+        return typeName === 'DateTime64' ? 'DateTime64(3)' : typeName === 'Time64' ? 'Time64(3)' : typeName;
+      }
       if (typeName === 'Enum' || typeName === 'Enum8' || typeName === 'Enum16') {
         const values: EnumValueDefinition[] = [];
-        if (this.consumeSymbol(')')) throw this.error(`${typeName} requires at least one value`);
+        if (count === 0) throw new ClickHouseError('EMPTY_DATA_PASSED', 'Enum data type cannot be empty');
+        const wrongElement = (): ClickHouseError => new ClickHouseError('UNEXPECTED_AST_STRUCTURE', 'Elements of Enum data type must be of form: ' +
+          "'name' = number or 'name', where name is string literal and number is an integer");
         while (true) {
+          if (this.peek().kind !== 'string') throw wrongElement();
           const name = this.stringLiteral();
           if (this.consumeOperator('=')) {
             const sign = this.consumeOperator('-') ? -1 : this.consumeOperator('+') ? 1 : 1;
             const token = this.peek();
-            if (token.kind !== 'number' || !/^\d+$/.test(token.text)) {
-              throw this.error('Enum values must be signed integers');
-            }
+            if (token.kind !== 'number' || !/^\d+$/.test(token.text)) throw wrongElement();
             this.position += 1;
             values.push({ name, value: sign * Number(token.text) });
           } else values.push({ name, value: values.length === 0 ? 1 : values.at(-1)!.value + 1 });
@@ -3034,47 +3103,42 @@ class Parser {
         }
         this.expectSymbol(')');
         const enumType = typeName !== 'Enum' ? typeName : values.some(({ value }) => value < -128 || value > 127) ? 'Enum16' : 'Enum8';
+        checkEnumRange(enumType as EnumTypeName, values);
         try {
           return enumDataType(enumType as EnumTypeName, values);
         } catch (error) {
-          throw this.error(error instanceof Error ? error.message : String(error));
+          throw error instanceof ClickHouseError ? error : this.error(error instanceof Error ? error.message : String(error));
         }
       }
       if (typeName === 'FixedString') {
-        const length = this.numberLiteral();
+        const length = this.typeNumber(typeName, 0);
         this.expectSymbol(')');
-        const type = `${typeName}(${length})`;
-        if (!isDataType(type)) throw this.error(`Unsupported column type ${type}`);
-        return type as DataType;
+        return checkedDataType(typeName, `${typeName}(${length})`);
       }
       if (/^Decimal(32|64|128|256|512)$/.test(typeName)) {
-        const scale = this.numberLiteral();
+        const scale = this.typeNumber(typeName, 0);
         this.expectSymbol(')');
         const precision = ({ Decimal32: 9, Decimal64: 18, Decimal128: 38, Decimal256: 76, Decimal512: 153 } as Record<string, number>)[typeName]!;
-        const type = decimalTypeForPrecision(precision, scale);
-        if (type === undefined) throw this.error(`Unsupported column type ${typeName}(${scale})`);
-        return type as DataType;
+        return checkedDecimalType(decimalTypeForPrecision(precision, scale));
       }
-      if (typeName === 'Nullable') {
+      if (typeName === 'Nullable' || typeName === 'LowCardinality' || typeName === 'Array') {
         const nestedType = this.dataType(pinVersionedAggregates);
         this.expectSymbol(')');
-        const type = `${typeName}(${nestedType})`;
-        if (!isDataType(type)) throw this.error(`Unsupported column type ${type}`);
-        return type;
+        return checkedDataType(typeName, `${typeName}(${nestedType})`, nestedType);
       }
-      if (typeName === 'LowCardinality') {
-        const nestedType = this.dataType(pinVersionedAggregates);
+      if (typeName === 'Dynamic') {
+        // The number of types that get columns of their own is a matter of storage, which works in another way here.
+        const argument = this.identifier();
+        if (!this.consumeOperator('=')) throw this.error('Expected "="');
+        const maximum = this.numberLiteral();
         this.expectSymbol(')');
-        const type = `${typeName}(${nestedType})`;
-        if (!isDataType(type)) throw this.error(`Unsupported column type ${type}`);
-        return type as DataType;
-      }
-      if (typeName === 'Array') {
-        const elementType = this.dataType(pinVersionedAggregates);
-        this.expectSymbol(')');
-        const type = `${typeName}(${elementType})`;
-        if (!isDataType(type)) throw this.error(`Unsupported column type ${type}`);
-        return type;
+        if (argument.toLowerCase() !== 'max_types') {
+          throw new ClickHouseError('UNEXPECTED_AST_STRUCTURE', `Unexpected identifier: ${argument}. Dynamic data type argument should be in a form 'max_types=N'`);
+        }
+        if (!Number.isInteger(maximum) || maximum > 254) {
+          throw new ClickHouseError('UNEXPECTED_AST_STRUCTURE', "'max_types' argument for Dynamic type should be a positive integer between 0 and 254");
+        }
+        return typeName;
       }
       if (typeName === 'Map') {
         const keyType = this.dataType(pinVersionedAggregates);
@@ -3083,23 +3147,22 @@ class Parser {
         this.expectSymbol(')');
         try {
           return mapDataType(keyType, valueType);
-        } catch (error) {
-          throw this.error(error instanceof Error ? error.message : String(error));
+        } catch {
+          throw new ClickHouseError('BAD_ARGUMENTS', `Map cannot have a key of type ${keyType}`);
         }
       }
       if (typeName === 'Variant') {
         const variants: DataType[] = [];
-        if (this.consumeSymbol(')')) throw this.error('Variant requires at least one type');
-        do { variants.push(this.dataType(pinVersionedAggregates)); } while (this.consumeSymbol(','));
+        if (count > 0) do { variants.push(this.dataType(pinVersionedAggregates)); } while (this.consumeSymbol(','));
         this.expectSymbol(')');
+        checkVariantTypes(variants);
         try {
-          if (variants.some(isVariantDataType)) throw new Error('Nested Variant types are not allowed');
           return variantDataType(variants);
         } catch (error) {
-          throw this.error(error instanceof Error ? error.message : String(error));
+          throw error instanceof ClickHouseError ? error : this.error(error instanceof Error ? error.message : String(error));
         }
       }
-      if (typeName === 'Tuple') {
+      if (typeName === 'Tuple' || typeName === 'Nested') {
         const fields: { name?: string; type: DataType }[] = [];
         if (this.consumeSymbol(')')) return 'Tuple()' as DataType;
         do {
@@ -3115,10 +3178,11 @@ class Parser {
           }
         } while (this.consumeSymbol(','));
         this.expectSymbol(')');
+        checkTupleNames(fields.map((field) => field.name));
         try {
-          return tupleDataType(fields);
+          return typeName === 'Nested' ? `Array(${tupleDataType(fields)})` as DataType : tupleDataType(fields);
         } catch (error) {
-          throw this.error(error instanceof Error ? error.message : String(error));
+          throw error instanceof ClickHouseError ? error : this.error(error instanceof Error ? error.message : String(error));
         }
       }
       if (typeName === 'SimpleAggregateFunction') {
@@ -3129,7 +3193,7 @@ class Parser {
         try {
           return simpleAggregateFunctionDataType(functionName, argumentType);
         } catch (error) {
-          throw this.error(error instanceof Error ? error.message : String(error));
+          throw error instanceof ClickHouseError ? error : this.error(error instanceof Error ? error.message : String(error));
         }
       }
       if (typeName === 'AggregateFunction') {
@@ -3186,28 +3250,22 @@ class Parser {
             ? pinVersionedAggregates ? undefined : 0 : base === 'uniq' ? version : undefined;
           return aggregateFunctionDataType(functionName, argumentTypes, parameters, stateVersion);
         } catch (error) {
-          throw this.error(error instanceof Error ? error.message : String(error));
+          throw error instanceof ClickHouseError ? error : this.error(error instanceof Error ? error.message : String(error));
         }
       }
       if (typeName === 'Time64') {
-        const precision = this.numberLiteral();
+        const precision = this.typeNumber(typeName, 0);
         this.expectSymbol(')');
-        const type = `Time64(${precision})`;
-        if (!isDataType(type)) throw this.error(`Unsupported column type ${type}`);
-        return type;
+        return checkedDataType(typeName, `Time64(${precision})`);
       }
       if (typeName === 'DateTime64') {
-        const precision = this.numberLiteral();
+        const precision = this.typeNumber(typeName, 0);
         if (!Number.isSafeInteger(precision) || precision < 0 || precision > 9) {
           throw new ClickHouseError('ARGUMENT_OUT_OF_BOUND', `Scale ${precision} is not supported for DateTime64. It must be from 0 to 9`);
         }
-        const timezone = this.consumeSymbol(',') ? this.stringLiteral() : undefined;
+        const timezone = this.consumeSymbol(',') ? this.stringLiteral() : '';
         this.expectSymbol(')');
-        const type = timezone === undefined
-          ? `DateTime64(${precision})`
-          : `DateTime64(${precision}, '${timezone}')`;
-        if (!isDataType(type)) throw this.error(`Unsupported column type ${type}`);
-        return type;
+        return checkedDataType(typeName, timezone === '' ? `DateTime64(${precision})` : `DateTime64(${precision}, '${timezone}')`);
       }
       if (typeName !== 'DateTime') {
         if (isDataType(typeName)) {
@@ -3217,9 +3275,7 @@ class Parser {
       }
       const timezone = this.stringLiteral();
       this.expectSymbol(')');
-      const type = `${typeName}('${timezone}')`;
-      if (!isDataType(type)) throw this.error(`Unsupported column type ${type}`);
-      return type;
+      return timezone === '' ? typeName : checkedDataType(typeName, `${typeName}('${timezone}')`);
     }
     if (typeName === 'Time64') return 'Time64(3)';
     if (typeName === 'Tuple') return 'Tuple()' as DataType;
@@ -3231,6 +3287,25 @@ class Parser {
     }
     if (typeName === 'DateTime64') return 'DateTime64(3)';
     return typeName;
+  }
+
+  /** Counts the arguments of a type up to its closing parenthesis. */
+  private typeArgumentCount(): number {
+    let depth = 0;
+    let commas = 0;
+    for (let index = this.position; index < this.tokens.length; index += 1) {
+      const { kind, text } = this.tokens[index]!;
+      if (kind !== 'symbol') continue;
+      if (text === '(') depth += 1;
+      else if (text === ')' && depth-- === 0) return index === this.position ? 0 : commas + 1;
+      else if (text === ',' && depth === 0) commas += 1;
+    }
+    throw this.error('Unmatched parentheses');
+  }
+
+  private typeNumber(name: string, index: number): number {
+    if (this.peek().kind !== 'number') throw wrongTypeArgument(name, index);
+    return this.numberLiteral();
   }
 
   private unknownType(name: string): Error {

@@ -10,13 +10,17 @@ export type Inferred =
   | { readonly kind: 'tuple'; readonly items: readonly Inferred[] }
   | { readonly kind: 'object'; readonly fields: ReadonlyMap<string, Inferred> }
   | { readonly kind: 'map'; readonly key: Inferred; readonly value: Inferred }
-  | { readonly kind: 'dynamic' };
+  /** Elements of one JSON array without a common type; later rows can still give them one. */
+  | { readonly kind: 'mixed'; readonly items: readonly Inferred[] }
+  | { readonly kind: 'variant'; readonly types: readonly Inferred[] };
+
+/** Text values, values of one column in two JSON rows, or values within one JSON value: the rules for a common type differ. */
+export type MergeRule = 'text' | 'rows' | 'elements';
 
 export const UNKNOWN: Inferred = { kind: 'null' };
 const STRING: Inferred = { kind: 'scalar', type: 'String' };
 const BOOL: Inferred = { kind: 'scalar', type: 'Bool' };
 const FLOAT: Inferred = { kind: 'scalar', type: 'Float64' };
-const DYNAMIC: Inferred = { kind: 'dynamic' };
 
 const INT64_LIMIT = 1n << 63n;
 
@@ -29,9 +33,16 @@ export interface InferenceOptions {
   readonly numbersFromStrings: boolean;
   readonly namedTuples: boolean;
   readonly nullable: boolean;
+  readonly nullableTuples: boolean;
+  readonly variants: boolean;
+  readonly mixedArrays: boolean;
+  readonly quotedTuplesAsText: boolean;
+  readonly incompleteAsText: boolean;
+  readonly objectsAsText: boolean;
   readonly csvNull: string;
   readonly tsvNull: string;
   readonly csvBestEffort: boolean;
+  readonly csvNumbersFromStrings: boolean;
   readonly tsvBestEffort: boolean;
 }
 
@@ -49,8 +60,15 @@ export function inferenceOptions(settings: FormatSettings): InferenceOptions {
       numbersFromStrings: settings.flag('input_format_json_try_infer_numbers_from_strings'),
       namedTuples: settings.flag('input_format_json_try_infer_named_tuples_from_objects', true),
       nullable: settings.text('schema_inference_make_columns_nullable', '3') !== '0',
+      nullableTuples: settings.flag('enable_nullable_tuple_type', true),
+      variants: settings.flag('input_format_try_infer_variants'),
+      mixedArrays: settings.flag('input_format_json_infer_array_of_dynamic_from_array_of_different_types', true),
+      quotedTuplesAsText: settings.flag('input_format_csv_try_infer_strings_from_quoted_tuples', true),
+      incompleteAsText: settings.flag('input_format_json_infer_incomplete_types_as_strings', true),
+      objectsAsText: settings.flag('input_format_json_read_objects_as_strings', true),
       csvNull: settings.text('format_csv_null_representation', '\\N'),
       tsvNull: settings.text('format_tsv_null_representation', '\\N'),
+      csvNumbersFromStrings: settings.flag('input_format_csv_try_infer_numbers_from_strings'),
       csvBestEffort: settings.flag('input_format_csv_use_best_effort_in_schema_inference', true),
       tsvBestEffort: settings.flag('input_format_tsv_use_best_effort_in_schema_inference', true),
     };
@@ -107,29 +125,63 @@ const isNumber = (value: Inferred): value is Extract<Inferred, { kind: 'scalar' 
 const isDate = (value: Inferred): value is Extract<Inferred, { kind: 'scalar' }> =>
    value.kind === 'scalar' && value.type.startsWith('Date');
 
+function mergeAll(items: readonly Inferred[], rule: MergeRule): Inferred | undefined {
+  let result: Inferred | undefined = UNKNOWN;
+  for (const item of items) {
+    result = mergeInferred(result, item, rule);
+    if (result === undefined) return undefined;
+  }
+  return result;
+}
+
+const itemsOf = (value: Inferred): readonly Inferred[] => value.kind === 'mixed' ? value.items : value.kind === 'null' ? [] : [value];
+
+/** Gives the mixed arrays of a value the type that all of their elements can be read as, if there is one. */
+function settled(value: Inferred): Inferred {
+  switch (value.kind) {
+    case 'array': return { kind: 'array', element: settled(value.element) };
+    case 'mixed': return mergeAll(value.items, 'rows') ?? value;
+    case 'object': return { kind: 'object', fields: new Map([...value.fields].map(([name, field]) => [name, settled(field)])) };
+    default: return value;
+  }
+}
+
+function mergeMixed(left: Inferred, right: Inferred, rule: MergeRule): Inferred {
+  if (inferredTypeName(left, true) === inferredTypeName(right, true)) return left;
+  const names = new Set<string>();
+  const items = [...itemsOf(left), ...itemsOf(right)].filter((item) => {
+    const name = inferredTypeName(item, true);
+    return !names.has(name) && names.add(name) !== undefined;
+  });
+  return (rule === 'rows' ? mergeAll(items, rule) : undefined) ?? { kind: 'mixed', items };
+}
+
 /** The type for both values, or undefined when there is none. */
-export function mergeInferred(left: Inferred, right: Inferred, json: boolean): Inferred | undefined {
-  if (left === right || right.kind === 'null') return left;
-  if (left.kind === 'null') return right;
-  if (left.kind === 'dynamic' || right.kind === 'dynamic') return DYNAMIC;
+export function mergeInferred(left: Inferred, right: Inferred, rule: MergeRule): Inferred | undefined {
+  const json = rule !== 'text';
+  if (left === right) return left;
+  if (left.kind === 'mixed' || right.kind === 'mixed') return mergeMixed(left, right, rule);
+  if (right.kind === 'null') return rule === 'rows' ? settled(left) : left;
+  if (left.kind === 'null') return rule === 'rows' ? settled(right) : right;
   if (left.kind === 'array' && right.kind === 'array') {
-    const element = mergeInferred(left.element, right.element, json);
+    const element = mergeInferred(left.element, right.element, rule);
     return element === undefined ? undefined : { kind: 'array', element };
   }
   if (left.kind === 'tuple' && right.kind === 'tuple') {
     if (left.items.length !== right.items.length) return undefined;
-    const items = left.items.map((item, index) => mergeInferred(item, right.items[index]!, json));
+    const items = left.items.map((item, index) => mergeInferred(item, right.items[index]!, rule));
     return items.includes(undefined) ? undefined : { kind: 'tuple', items: items as Inferred[] };
   }
   if (left.kind === 'map' && right.kind === 'map') {
-    const key = mergeInferred(left.key, right.key, json);
-    const value = mergeInferred(left.value, right.value, json);
+    const key = mergeInferred(left.key, right.key, rule);
+    const value = mergeInferred(left.value, right.value, rule);
     return key === undefined || value === undefined ? undefined : { kind: 'map', key, value };
   }
   if (left.kind === 'object' && right.kind === 'object') {
     const fields = new Map(left.fields);
     for (const [name, value] of right.fields) {
-      const merged = mergeInferred(fields.get(name) ?? UNKNOWN, value, json);
+      const known = fields.get(name);
+      const merged = known === undefined ? value : mergeInferred(known, value, rule);
       if (merged === undefined) return undefined;
       fields.set(name, merged);
     }
@@ -151,6 +203,36 @@ export function mergeInferred(left: Inferred, right: Inferred, json: boolean): I
     return json || isDate(other) ? STRING : undefined;
   }
   return json && (isDate(left) || isDate(right)) ? STRING : undefined;
+}
+
+/** The type for both values; without a common one it is a Variant, if the settings allow that. */
+export function mergeOrVariant(left: Inferred, right: Inferred, rule: MergeRule, options: InferenceOptions): Inferred | undefined {
+  if (left.kind === 'variant' || right.kind === 'variant') {
+    const hasText = (value: Inferred): boolean => value.kind === 'variant' && value.types.some((type) => type.kind === 'scalar' && type.type === 'String');
+    if (hasText(left) && isDate(right)) return left;
+    const names = new Set<string>();
+    const types = [left, right].flatMap((value) => value.kind === 'variant' ? value.types : value.kind === 'null' ? [] : [value]);
+    return { kind: 'variant', types: types.filter((type) => {
+      const name = inferredTypeName(type, true);
+      return !names.has(name) && names.add(name) !== undefined;
+    }) };
+  }
+  return mergeInferred(left, right, rule) ?? (options.variants ? { kind: 'variant', types: [left, right] } : undefined);
+}
+
+/** The type of the elements of one array; elements of different types make it an array of Dynamic. */
+function mergeItems(items: readonly Inferred[], options: InferenceOptions): Inferred {
+  let result: Inferred = UNKNOWN;
+  for (const item of items) {
+    const merged = mergeElements(result, item);
+    if (merged === undefined) {
+      return options.variants ? items.reduce((known, next) => known.kind === 'null' || next.kind === 'null' ? mergeElements(known, next)! :
+        mergeOrVariant({ kind: 'variant', types: itemsOf(known).flatMap((type) => type.kind === 'variant' ? type.types : [type]) }, next, 'elements', options)!, UNKNOWN) :
+        { kind: 'mixed', items: items.filter((other) => other.kind !== 'null') };
+    }
+    result = merged;
+  }
+  return result;
 }
 
 /** Parses the text of a value without a schema: SQL-like literals or JSON. */
@@ -193,15 +275,6 @@ class ValueText {
     return undefined;
   }
 
-  private merged(items: readonly Inferred[], fallback: Inferred | undefined): Inferred | undefined {
-    let result: Inferred | undefined = UNKNOWN;
-    for (const item of items) {
-      result = this.json && fallback !== undefined ? mergeElements(result, item) : mergeInferred(result, item, this.json);
-      if (result === undefined) return fallback;
-    }
-    return result;
-  }
-
   private sequence(close: string, item: () => boolean): boolean {
     this.position += 1;
     for (let count = 0; ; count += 1) {
@@ -227,7 +300,7 @@ class ValueText {
         if (item !== undefined) items.push(item);
         return item !== undefined;
       });
-      const element = complete ? this.merged(items, this.json ? DYNAMIC : undefined) : undefined;
+      const element = !complete ? undefined : this.json ? mergeItems(items, this.options) : mergeAll(items, 'text');
       return element === undefined ? undefined : { kind: 'array', element };
     }
     if (first === '(' && !this.json) {
@@ -270,8 +343,8 @@ class ValueText {
       values.push(value);
       return true;
     });
-    const key = complete ? this.merged(keys, undefined) : undefined;
-    const value = complete ? this.merged(values, undefined) : undefined;
+    const key = complete ? mergeAll(keys, this.json ? 'elements' : 'text') : undefined;
+    const value = complete ? mergeAll(values, this.json ? 'elements' : 'text') : undefined;
     return key === undefined || value === undefined ? undefined : { kind: 'map', key, value };
   }
 
@@ -286,21 +359,22 @@ class ValueText {
       fields.set(name, value);
       return true;
     });
-    return complete ? { kind: 'object', fields } : undefined;
+    if (!complete || this.options.namedTuples || fields.size === 0) return complete ? { kind: 'object', fields } : undefined;
+    if (this.options.objectsAsText) return STRING;
+    const value = mergeAll([...fields.values()], 'elements');
+    return value === undefined ? undefined : { kind: 'map', key: STRING, value };
   }
 }
 
 /** Elements of one JSON array: text next to numbers is not turned into String. */
 function mergeElements(left: Inferred, right: Inferred): Inferred | undefined {
   const text = (value: Inferred): boolean => value.kind === 'scalar' && value.type === 'String';
-  if ((isDate(left) && isNumber(right)) || (isNumber(left) && isDate(right))) return undefined;
-  if (text(left) !== text(right) && left.kind === 'scalar' && right.kind === 'scalar' &&
-     !isDate(left) && !isDate(right)) return undefined;
+  if (((isDate(left) || text(left)) && isNumber(right)) || (isNumber(left) && (isDate(right) || text(right)))) return undefined;
   if (left.kind === 'array' && right.kind === 'array') {
     const element = mergeElements(left.element, right.element);
     return element === undefined ? undefined : { kind: 'array', element };
   }
-  return mergeInferred(left, right, true);
+  return mergeInferred(left, right, 'elements');
 }
 
 export function inferJsonValue(text: string, options: InferenceOptions): Inferred | undefined {
@@ -318,6 +392,8 @@ export function inferLiteral(text: string, options: InferenceOptions): Inferred 
 export function inferEscapedField(text: string, options: InferenceOptions): Inferred {
   if (!options.tsvBestEffort) return STRING;
   if (text === '' || text === options.tsvNull) return UNKNOWN;
+  // Such a text is rather a code than a number.
+  if (options.integers && /^0\d+$/.test(text)) return STRING;
   return dateType(text, options) ?? inferLiteral(text, options) ?? STRING;
 }
 
@@ -335,7 +411,8 @@ export function inferCsvField(text: string, quoted: boolean, options: InferenceO
     return numberType(text, options, options.exponents) ?? (/^-?\d{19,}$/.test(text) ? FLOAT : dateType(text, options)) ?? STRING;
   }
   const inner = dateType(text, options) ?? inferLiteral(text, options);
-  return inner === undefined || isNumber(inner) || inner.kind === 'tuple' || inner.kind === 'null' ? STRING : inner;
+  if (inner !== undefined && isNumber(inner)) return options.csvNumbersFromStrings ? inner : STRING;
+  return inner === undefined || inner === BOOL || inner.kind === 'null' || (inner.kind === 'tuple' && options.quotedTuplesAsText) ? STRING : inner;
 }
 
 function tupleName(name: string): string {
@@ -349,24 +426,56 @@ export function hasUnknown(value: Inferred): boolean {
     case 'tuple': return value.items.some(hasUnknown);
     case 'object': return value.fields.size === 0 || [...value.fields.values()].some(hasUnknown);
     case 'map': return hasUnknown(value.key) || hasUnknown(value.value);
+    case 'mixed': return value.items.some(hasUnknown);
+    case 'variant': return value.types.some(hasUnknown);
     default: return false;
   }
 }
 
 /** The type name; what is unknown becomes String. */
-export function inferredTypeName(value: Inferred, nullable: boolean): string {
+export function inferredTypeName(value: Inferred, nullable: boolean, nullableTuples = true): string {
   const wrap = (type: string): string => nullable ? `Nullable(${type})` : type;
+  const wrapTuple = nullableTuples ? wrap : (type: string): string => type;
+  const nameOf = (item: Inferred): string => inferredTypeName(item, nullable, nullableTuples);
   switch (value.kind) {
     case 'null': return wrap('String');
     case 'scalar': return wrap(value.type);
-    case 'dynamic': return 'Dynamic';
-    case 'array': return `Array(${inferredTypeName(value.element, nullable)})`;
-    case 'tuple': return wrap(`Tuple(${value.items.map((item) => inferredTypeName(item, nullable)).join(', ')})`);
+    case 'mixed': return 'Dynamic';
+    case 'variant': return `Variant(${[...new Set(value.types.map((type) => withoutNullable(nameOf(type))))].sort().join(', ')})`;
+    case 'array': return `Array(${nameOf(value.element)})`;
+    case 'tuple': return wrapTuple(`Tuple(${value.items.map(nameOf).join(', ')})`);
     case 'object':
       return value.fields.size === 0 ? wrap('String') :
-        wrap(`Tuple(${[...value.fields].map(([name, item]) => `${tupleName(name)} ${inferredTypeName(item, nullable)}`).join(', ')})`);
-    case 'map': return `Map(${inferredTypeName(value.key, false)}, ${inferredTypeName(value.value, nullable)})`;
+        wrapTuple(`Tuple(${[...value.fields].map(([name, item]) => `${tupleName(name)} ${nameOf(item)}`).join(', ')})`);
+    case 'map': return `Map(${inferredTypeName(value.key, false, nullableTuples)}, ${nameOf(value.value)})`;
   }
+}
+
+/** The final form of a type: what the settings do not allow to be an array of Dynamic becomes a Tuple. */
+export function finalInferred(value: Inferred, options: InferenceOptions): Inferred {
+  switch (value.kind) {
+    case 'array': {
+      const element = value.element.kind === 'mixed' && !options.mixedArrays ? settled(value.element) : value.element;
+      return element.kind === 'mixed' && !options.mixedArrays ? { kind: 'tuple', items: element.items.map((item) => finalInferred(item, options)) } :
+        { kind: 'array', element: finalInferred(element, options) };
+    }
+    case 'object': return { kind: 'object', fields: new Map([...value.fields].map(([name, field]) => [name, finalInferred(field, options)])) };
+    case 'tuple': return { kind: 'tuple', items: value.items.map((item) => finalInferred(item, options)) };
+    case 'map': return { kind: 'map', key: value.key, value: finalInferred(value.value, options) };
+    default: return value;
+  }
+}
+
+/** The names of the setting `column_names_for_schema_inference`, for data without names. */
+export function givenColumnNames(settings: FormatSettings, count: number): readonly string[] | undefined {
+  const text = settings.text('column_names_for_schema_inference', '');
+  if (text.trim() === '') return undefined;
+  const names = text.split(',').map((name) => name.trim());
+  if (names.length !== count) {
+    fail('CANNOT_EXTRACT_TABLE_STRUCTURE', 'The table structure cannot be extracted: ' +
+      `The number of column names ${names.length} differs with the number of types ${count}`);
+  }
+  return names;
 }
 
 function withoutNullable(type: string): string {
@@ -378,7 +487,7 @@ export function inferJsonType(text: string, settings: FormatSettings): string | 
   const options = inferenceOptions(settings);
   if (/^\{\s*\}$/.test(text)) return undefined;
   const value = inferJsonValue(text, options);
-  return value === undefined || value.kind === 'null' ? undefined : withoutNullable(inferredTypeName(value, options.nullable));
+  return value === undefined || value.kind === 'null' ? undefined : withoutNullable(inferredTypeName(value, options.nullable, options.nullableTuples));
 }
 
 /** The type of a Dynamic value in a text field. */
@@ -388,5 +497,5 @@ export function inferTextType(
   const options = inferenceOptions(settings);
   const value = source === 'quoted' ? inferLiteral(text, options) :
     source === 'field' ? inferEscapedField(text, options) : inferCsvField(text, source === 'csvQuoted', options);
-  return value === undefined || hasUnknown(value) ? undefined : withoutNullable(inferredTypeName(value, options.nullable));
+  return value === undefined || hasUnknown(value) ? undefined : withoutNullable(inferredTypeName(value, options.nullable, options.nullableTuples));
 }

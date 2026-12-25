@@ -1,127 +1,12 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import { ClickHouseEngine, MergeTreeStore, RemoteClusterRegistry, closeHttpServer, createHttpServer } from '../dist/index.js';
-import { KeeperServer } from './helpers/keeper-server.mjs';
-
-const PATH = '/tables/t';
-const CONTENT = 'SELECT count() AS rows, uniqExact(k) AS keys, sum(cityHash64(k, v)) AS hash FROM t';
-
-async function freePort() {
-  const server = createServer().listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const { port } = server.address();
-  await new Promise((resolve) => { server.close(resolve); });
-  return port;
-}
-
-async function waitFor(check, message, milliseconds = 30_000, pause = 20) {
-  const deadline = Date.now() + milliseconds;
-  while (!await check()) {
-    if (Date.now() > deadline) assert.fail(`Timed out: ${message}`);
-    await delay(pause);
-  }
-}
-
-/** A server in this process that can be stopped and started again with the same data. */
-class Replica {
-  constructor(cluster, name) {
-    this.cluster = cluster;
-    this.name = name;
-  }
-
-  async start() {
-    this.port ??= await freePort();
-    this.store = new MergeTreeStore(join(this.cluster.root, this.name), { oldPartsLifetimeSeconds: 0 });
-    await this.store.open();
-    this.engine = new ClickHouseEngine(this.store, {
-      configuration: {
-        clusters: new RemoteClusterRegistry(), keeperNodes: [this.cluster.keeper.endpoint],
-        macros: { replica: this.name }, defaultReplicaPath: '/tables/{table}', defaultReplicaName: '{replica}',
-      },
-      replicationHost: '127.0.0.1', replicationPort: this.port,
-    });
-    this.server = createHttpServer(this.engine);
-    this.server.listen(this.port, '127.0.0.1');
-    await once(this.server, 'listening');
-    await this.engine.startReplication();
-    return this;
-  }
-
-  async stop() {
-    if (this.server === undefined) return;
-    const { server } = this;
-    this.server = undefined;
-    await Promise.all([closeHttpServer(server), this.engine.closeReplication()]);
-  }
-
-  async rows(sql) { return (await this.engine.execute(sql)).rows; }
-  run(sql) { return this.engine.execute(sql); }
-  create() { return this.run(`CREATE TABLE t (k UInt64, v UInt64) ENGINE = ReplicatedMergeTree('${PATH}', '${this.name}') ORDER BY k`); }
-  async count() { return Number((await this.rows('SELECT count() AS n FROM t'))[0].n); }
-  async insert(key, rows = 1) { await this.run(`INSERT INTO t SELECT ${key} * 1000 + number, 0 FROM numbers(${rows})`); }
-}
-
-/** A server in a process of its own, which can be killed. */
-function server(cluster, name, { http, tcp, configuration }) {
-  const query = async (sql) => {
-    const response = await fetch(`http://127.0.0.1:${http}/`, { method: 'POST', body: sql });
-    const answer = await response.text();
-    if (!response.ok) throw new Error(answer);
-    return answer.trim();
-  };
-  const start = async () => {
-    const child = spawn(process.execPath, [new URL('../dist/main.js', import.meta.url).pathname], { stdio: 'ignore', env: {
-      ...process.env, CLICKHOUSE_HTTP_PORT: String(http), CLICKHOUSE_TCP_PORT: String(tcp), CLICKHOUSE_CONFIG: configuration,
-      CLICKHOUSE_DATA_DIR: join(cluster.root, name), CLICKHOUSE_REPLICATION_HOST: '127.0.0.1',
-    } });
-    await waitFor(() => query('SELECT 1').then(() => true, () => false), 'the server answers');
-    return child;
-  };
-  return { query, start };
-}
-
-async function withCluster(run, keeperOptions) {
-  const root = await mkdtemp(join(tmpdir(), 'clickhouse-recovery-'));
-  const keeper = await new KeeperServer(keeperOptions).start();
-  const replicas = [];
-  const warnings = [];
-  const onWarning = (warning) => { warnings.push(warning); };
-  process.on('warning', onWarning);
-  const cluster = {
-    root, keeper, warnings,
-    async add(name) {
-      const replica = new Replica(cluster, name);
-      replicas.push(replica);
-      return replica.start();
-    },
-    async waitForEqual(first, second, timeout = 60_000) {
-      const contents = async (member) => JSON.stringify(await member.rows(CONTENT),
-        (_, value) => typeof value === 'bigint' ? String(value) : value);
-      await waitFor(async () => {
-        // Avoid scanning and hashing a thousand parts on each poll while a replica is catching up.
-        const [a, b] = await Promise.all([first.count(), second.count()]);
-        if (a !== b) return false;
-        const [left, right] = await Promise.all([contents(first), contents(second)]);
-        return left === right;
-      }, 'replicas have the same rows', timeout, 200);
-    },
-  };
-  try {
-    await run(cluster);
-  } finally {
-    await Promise.all(replicas.map((replica) => replica.stop()));
-    await keeper.stop();
-    process.off('warning', onWarning);
-    await rm(root, { recursive: true, force: true });
-  }
-}
+import { ClickHouseEngine, MergeTreeStore } from '../dist/index.js';
+import { CONTENT, PATH, freePort, server, waitFor, withCluster } from './helpers/replicas.mjs';
 
 test('a replica that joins late gets rows whose first parts are gone', () => withCluster(async (cluster) => {
   const a = await cluster.add('a');
@@ -158,6 +43,22 @@ test('a replica that was off catches up, also when the log was cut in the meanti
   await late.create();
   await cluster.waitForEqual(a, late, 180_000);
   assert.equal(await late.count(), 1_052);
+}));
+
+test('a part that cannot be fetched does not hold up the others', () => withCluster(async (cluster) => {
+  const [a, b, c] = [await cluster.add('a'), await cluster.add('b'), await cluster.add('c')];
+  for (const replica of [a, b, c]) await replica.create();
+  await b.run('SYSTEM STOP FETCHES t');
+  await c.run('SYSTEM STOP FETCHES t');
+  await a.insert(1);
+  await a.stop();
+  await b.run('SYSTEM START FETCHES t');
+  const failed = async () => Number((await b.run("SELECT max(num_tries) AS n FROM system.replication_queue")).rows[0].n);
+  await waitFor(async () => await failed() >= 4, 'the fetch has failed several times');
+  await c.insert(2);
+  const start = Date.now();
+  await waitFor(async () => await b.count() === 1, 'the row of the other replica');
+  assert.ok(Date.now() - start < 2_000, `the row took ${Date.now() - start} ms`);
 }));
 
 test('inserts go on when Keeper restarts or ends the session, and no row is lost or doubled', () => withCluster(async (cluster) => {
@@ -204,6 +105,22 @@ test('inserts go on when Keeper restarts or ends the session, and no row is lost
   await cluster.waitForEqual(a, b);
   const [{ keys }] = await a.rows('SELECT arraySort(groupArray(k)) AS keys FROM t');
   assert.deepEqual(keys.map(Number), acknowledged.toSorted((left, right) => left - right));
+}));
+
+test('a server does not wait for its own lock from a session that Keeper did not continue', () => withCluster(async (cluster) => {
+  const [a, b] = [await cluster.add('a'), await cluster.add('b')];
+  await a.create();
+  await b.create();
+  const locks = `${PATH}/operation_locks`;
+  cluster.keeper.continuesSessions = false;
+  cluster.keeper.loseRequest('delete', (path) => path.startsWith(locks));
+  await a.insert(1);
+  assert.equal(cluster.keeper.children(locks).length, 1);
+  const start = Date.now();
+  await a.insert(2);
+  await b.insert(3);
+  assert.ok(Date.now() - start < 10_000, `the inserts took ${Date.now() - start} ms`);
+  await cluster.waitForEqual(a, b);
 }));
 
 test('DROP TABLE takes the replica out of Keeper, and the last one takes the table', () => withCluster(async (cluster) => {

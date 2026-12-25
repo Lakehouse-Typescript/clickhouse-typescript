@@ -27,6 +27,7 @@ const nulls = [];
 const nullsBeforeCount = {};
 const lambdasBeforeCount = [];
 const lowCardinality = [];
+const unknown = [];
 const dynamic = {};
 let next = 0;
 await Promise.all(Array.from({ length: 8 }, async () => {
@@ -56,10 +57,30 @@ await Promise.all(Array.from({ length: 8 }, async () => {
       if (before.length > 0) (nullsBeforeCount[before.join(' ')] ??= []).push(name);
     }
     if (codes[2] !== 0 && await typeOf(`${name}(x -> x, [1, 2])`) === 43) lambdasBeforeCount.push(name);
-    const others = accepted.flatMap((count) => ['1', "'a'", '[1]'].flatMap((other) => ["'a'", '1'].map((first) =>
-      // The value of a constant can be an error, but some functions only take constants.
-      ['', 'materialize'].map((wrap) => typeOf(`${name}(${[`${wrap}(toLowCardinality(${first}))`, ...Array(count - 1).fill(other)].join(', ')})`)))).flat());
-    if ((await Promise.all(others)).some((answer) => String(answer).startsWith('LowCardinality('))) lowCardinality.push(name);
+    const typesOf = async (calls) => (await Promise.all(calls.map((args) => typeOf(`${name}(${args.join(', ')})`))))
+      .filter((answer) => typeof answer === 'string');
+    const isLowCardinality = (type) => type.startsWith('LowCardinality(');
+    // The value of a constant can be an error, but some functions only take constants.
+    const withFirst = (first, others) => accepted.flatMap((count) => (count === 1 ? [''] : others).flatMap((other) =>
+      [first, `materialize(${first})`].map((argument) => [argument, ...Array(count - 1).fill(other)])));
+    const calls = ["'a'", '1'].flatMap((first) => withFirst(`toLowCardinality(${first})`, ['1', "'a'", '[1]']));
+    // Many functions only take times, some of them after the name of a unit.
+    const times = ["toDate('2026-01-02')", "toDateTime('2026-01-02 03:04:05')", "toDateTime64('2026-01-02 03:04:05', 3)"];
+    const timeCalls = times.flatMap((time) => [
+      ...withFirst(`toLowCardinality(${time})`, ['1', "'UTC'", "'%Y'", 'toIntervalDay(1)', time]),
+      ...accepted.filter((count) => count > 1).flatMap((count) => ["'day'", '1'].map((unit) => [unit, ...Array(count - 1).fill(`toLowCardinality(${time})`)])),
+    ]);
+    let types = await typesOf(calls);
+    if (!types.some(isLowCardinality)) types = [...types, ...await typesOf(timeCalls)];
+    if (types.length === 0) {
+      const values = ["'a'", '1', '1.5', 'toUInt64(1)', "toFixedString('a', 16)", '(1, 2)', '[1]', "['a']", 'map(1, 1)', "toUUID('61f0c404-5cb3-11e7-907b-a6006ad3dba0')"];
+      types = await typesOf(accepted.filter((count) => count <= 3).flatMap((count) => values.flatMap((value) => ["'a'", '1', 'toUInt64(1)'].flatMap((item) =>
+        Array.from({ length: count }, (_, position) => Array.from({ length: count }, (_item, index) => index === position ? `toLowCardinality(${item})` : value))))));
+    }
+    // This is what ClickHouse does unless a function says otherwise. Those of arrays and maps only have LowCardinality inside.
+    const isUnknown = types.length === 0 && !/^(array|map|kqlParameterCast)/i.test(name);
+    if (isUnknown) unknown.push(name);
+    if (isUnknown || types.some(isLowCardinality)) lowCardinality.push(name);
   }
 }));
 
@@ -68,3 +89,4 @@ await writeFile(new URL('../src/sql/function-traits.json', import.meta.url),
   JSON.stringify({ counts: sortedGroups(counts), nulls: nulls.sort(), nullsBeforeCount: sortedGroups(nullsBeforeCount),
     lambdasBeforeCount: lambdasBeforeCount.sort(), lowCardinality: lowCardinality.sort(), dynamic: sortedGroups(dynamic) }, null, 1) + '\n');
 console.log(`${names.length} functions, ${Object.keys(counts).length} argument counts, ${nulls.length} NULL, ${Object.values(nullsBeforeCount).flat().length} NULL before the count, ${lambdasBeforeCount.length} lambda before the count, ${lowCardinality.length} LowCardinality, ${Object.values(dynamic).flat().length} Dynamic`);
+if (unknown.length > 0) console.log(`No call with LowCardinality is valid, so the usual rule is assumed: ${unknown.sort().join(', ')}`);

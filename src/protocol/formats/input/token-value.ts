@@ -2,7 +2,7 @@ import { isUtf8 } from 'node:buffer';
 import { DEFAULT_INSERT_VALUE } from '../../../sql/ast.js';
 import { decimalTypeInfo } from '../../../storage/decimal.js';
 import { enumTypeInfo } from '../../../storage/enums.js';
-import { defaultValueForType } from '../../../storage/merge-tree.js';
+import { blankValueForType } from '../../../storage/merge-tree.js';
 import { type DataType, dateTime64PrecisionOf, DynamicValue, exactNumericLiteral } from '../../../storage/types.js';
 import { decodeRowBinaryValue } from '../../row-binary.js';
 import { typeShape } from '../format-types.js';
@@ -56,7 +56,7 @@ export class TokenConverter {
 
   private element(type: string, token: Token): unknown {
     const holdsNull = /^(?:LowCardinality\()?Nullable\(|^(?:Variant\(|Dynamic)/.test(type);
-    if (token.kind === 'null' && !holdsNull && this.table.input.nullAsDefault) return defaultValueForType(type as DataType);
+    if (token.kind === 'null' && !holdsNull && this.table.input.nullAsDefault) return blankValueForType(type as DataType);
     return this.value(type, token);
   }
 
@@ -91,7 +91,7 @@ export class TokenConverter {
       [key.kind === 'text' || key.kind === 'bytes' ? key.value.toString('utf8') : '', item] as const));
     return fields.map((field, index) => {
       const item = values.get(field.name ?? String(index + 1));
-      return item === undefined ? defaultValueForType(field.type as DataType) : this.element(field.type, item);
+      return item === undefined ? blankValueForType(field.type as DataType) : this.element(field.type, item);
     });
   }
 

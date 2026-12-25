@@ -1,4 +1,5 @@
 import { ClickHouseError } from '../../error-definitions.js';
+import { enumCodeForValue, isEnumDataType } from '../../storage/enums.js';
 import {
   convertInterval, INTERVAL_KINDS, intervalKindNamed, intervalKindOf, type IntervalDataType, type IntervalKind,
 } from '../../storage/interval.js';
@@ -42,6 +43,7 @@ function intervalReader(source: DataType, target: IntervalDataType): ((value: un
       return Math.abs(number) < 2 ** 63 ? BigInt(Math.trunc(number)) : -(1n << 63n);
     };
   }
+  if (isEnumDataType(source)) return (value) => BigInt(enumCodeForValue(source, value));
   const date = dateKindOf(source);
   if (integerType(source) !== undefined || date !== undefined && date !== 'DateTime64') {
     return (value) => BigInt.asIntN(64, BigInt(value as number | bigint | boolean));
@@ -86,7 +88,16 @@ function toIntervalFunction(kind: IntervalKind): ScalarFunction {
     },
     prepare: ([argument]) => {
       const read = toIntervalConverter(argument!.type, `Interval${kind}`);
-      return ([value]) => read(value);
+      if (!argument!.declaredType.includes('Nullable(') || !isStringLike(argument!.type)) return ([value]) => read(value);
+      // Text that can be NULL gives NULL where it is not a number.
+      return ([value]) => {
+        try {
+          return read(value);
+        } catch (error) {
+          if (error instanceof ClickHouseError) return null;
+          throw error;
+        }
+      };
     },
   };
 }

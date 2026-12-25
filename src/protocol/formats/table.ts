@@ -10,6 +10,7 @@ export interface FormatTable {
   readonly totals?: readonly unknown[];
   readonly extremes?: { readonly min: readonly unknown[]; readonly max: readonly unknown[] };
   readonly rowsBeforeLimit?: number | undefined;
+  readonly rowsBeforeAggregation?: number | undefined;
   readonly rowsRead: number;
   readonly bytesRead: number;
   readonly elapsedSeconds: number;
@@ -64,6 +65,7 @@ export function formatTable(result: QueryResult, elapsedSeconds: number): Format
       min: record(result.extremes.min, result.extremeValues?.min), max: record(result.extremes.max, result.extremeValues?.max),
     } }),
     ...(result.rowsBeforeLimit === undefined ? {} : { rowsBeforeLimit: result.rowsBeforeLimit }),
+    ...(result.rowsBeforeAggregation === undefined ? {} : { rowsBeforeAggregation: result.rowsBeforeAggregation }),
     rowsRead: statistics.rowsRead, bytesRead: statistics.bytesRead, elapsedSeconds,
   };
 }

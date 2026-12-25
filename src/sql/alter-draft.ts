@@ -17,9 +17,7 @@ const illegalColumn = (message: string) => new ClickHouseError('ILLEGAL_COLUMN',
 const missingColumn = (message: string) => new ClickHouseError('NOT_FOUND_COLUMN_IN_BLOCK', message);
 const illegalStatistics = (message: string) => new ClickHouseError('ILLEGAL_STATISTICS', message);
 
-export interface DraftTools extends TableBuilderTools {
-  checkType(type: DataType): void;
-}
+export type DraftTools = TableBuilderTools;
 
 /** The definition of a table while the commands of ALTER TABLE change it. */
 export interface Draft {
@@ -208,8 +206,13 @@ function insertedColumns(
 const isPartOf = (column: ColumnDefinition, nested: string) => column.name.startsWith(nested + '.');
 const nestedName = (name: string): string | undefined => name.includes('.') ? name.slice(0, name.indexOf('.')) : undefined;
 
+function collationError(command: string): ClickHouseError {
+  return new ClickHouseError('NOT_IMPLEMENTED', `Cannot support collation in ALTER TABLE ... ${command}.`);
+}
+
 function addColumn(draft: Draft, command: Extract<DefinitionCommand, { kind: 'ADD_COLUMN' }>): void {
-  const { column } = command;
+  const { autoIncrement: _ignored, ...column } = command.column;
+  if (column.collated === true) throw collationError('ADD COLUMN');
   if (draft.columns.some((other) => other.name === column.name || isPartOf(other, column.name))) {
     if (command.ifNotExists) return;
     throw new ClickHouseError('DUPLICATE_COLUMN', `Cannot add column ${quoteName(column.name)}: column with this name already exists.`);
@@ -218,7 +221,6 @@ function addColumn(draft: Draft, command: Extract<DefinitionCommand, { kind: 'AD
     throw bad(`Data type have to be specified for column ${quoteName(column.name)} to add.`);
   }
   const added = compileColumns([column], draft.tools);
-  for (const { type } of added) draft.tools.checkType(type);
   draft.columns = insertedColumns(draft.columns, added, command.position);
 }
 
@@ -312,6 +314,7 @@ function modifiedColumn(draft: Draft, old: ColumnDefinition, command: Extract<De
     return settings.length === 0 ? withoutProperties(old, 'settings') : { ...old, settings };
   }
   if (command.enumValues !== undefined) return { ...old, type: extendedEnum(old, command.enumValues) };
+  if (given.collated === true) throw collationError('MODIFY COLUMN');
   const types = new Map(draft.columns.map((column) => [column.name, column.type]));
   const next = compileColumn({ ...given, type: given.type ?? old.type }, types, draft.tools);
   if (given.type !== undefined) draft.tools.checkType(next.type);

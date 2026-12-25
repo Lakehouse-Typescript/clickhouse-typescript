@@ -1,5 +1,5 @@
 import { ClickHouseError } from '../error-definitions.js';
-import { defaultValueForType } from '../storage/merge-tree.js';
+import { blankValueForType } from '../storage/merge-tree.js';
 import {
   arrayElementDataType, isArrayDataType, isLowCardinalityDataType, isMapDataType, isNullableDataType, isTupleDataType,
   lowCardinalityElementDataType, mapKeyValueDataTypes, simpleAggregateFunctionInfo, tupleFields, type ArrayDataType,
@@ -110,7 +110,7 @@ function tupleCast(source: DataType, target: DataType, scalar: ScalarCastFactory
       return index < 0 ? undefined : { index, convert: compositeCast(from[index]!.type, field.type, scalar) };
     });
     return (value) => items.map((item, position) => item === undefined
-      ? defaultValueForType(to[position]!.type) : item.convert((value as readonly unknown[])[item.index]));
+      ? blankValueForType(to[position]!.type) : item.convert((value as readonly unknown[])[item.index]));
   }
   if (from.length !== to.length) {
     throw new ClickHouseError('TYPE_MISMATCH', 'CAST AS Tuple can only be performed between tuple types with the same number of ' +

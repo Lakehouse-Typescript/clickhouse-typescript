@@ -14,6 +14,8 @@ export interface TableAlteration {
   readonly added?: ReadonlySet<string>;
   /** Whether the TTL clause is a new one. Without this it can differ in the names of renamed columns. */
   readonly changesTtl?: boolean;
+  /** Replicas do not share such a change, as in ClickHouse. */
+  readonly onlyComments?: true;
   /** Converts a stored value to the new type of its column. */
   readonly convert: (column: ColumnDefinition, value: ColumnValue, row: Row) => ColumnValue;
 }

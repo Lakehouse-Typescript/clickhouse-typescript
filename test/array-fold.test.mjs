@@ -29,8 +29,8 @@ test('arrayFold handles multiple arrays, empty arrays and captured values', asyn
 
 test('arrayFold checks lambda types and array lengths', async () => {
   await withEngine(async (engine) => {
-    await assert.rejects(engine.execute('SELECT arrayFold((a,x)->a+x,[1,2],0)'), /arrayFold/);
-    await assert.rejects(engine.execute('SELECT arrayFold((a,x,y)->a+x+y,[1],[2,3],toUInt64(0))'), /equal sizes/);
+    await assert.rejects(engine.execute('SELECT arrayFold((a,x)->a+x,[1,2],0)'), /must be the same as the accumulator type/);
+    await assert.rejects(engine.execute('SELECT arrayFold((a,x,y)->a+x+y,[1],[2,3],toUInt64(0))'), /must have equal size/);
     await assert.rejects(engine.execute('SELECT arrayFold((a,x)->a+x,1,toUInt64(0))'), /Array/);
     await assert.rejects(engine.execute('SELECT arrayFold(x->[x],[1],toUInt64(0))'), /lambda/);
   });

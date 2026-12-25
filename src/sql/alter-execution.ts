@@ -10,7 +10,7 @@ import { alterDefinition, columnConverter, type AlterTools } from './alter-table
 import { engineColumns } from './column-rename.js';
 import { definedColumns } from './create-table-text.js';
 import type { ViewSecurity } from './create-view.js';
-import { quoteName } from './definition-text.js';
+import { forceQuoteName, quoteName } from './definition-text.js';
 import { resolvedRefresh, type RefreshClause } from './refresh-schedule.js';
 import { isMergeTreeEngine } from './table-settings.js';
 
@@ -29,7 +29,10 @@ export interface AlterHost {
   flushBuffer(database: string, table: string): Promise<boolean>;
   /** Runs ALTER TABLE ... UPDATE or DELETE. */
   mutate(table: TableName, command: string): Promise<void>;
-  mutationSettings(): { readonly afterModify: boolean; readonly wait: bigint };
+  /** Refuses commands that change stored data if `allow_non_metadata_alters` is off. */
+  checkRewrites(kind: 'alter' | 'mutation', commands: readonly string[]): void;
+  /** How long to wait for the replicas after a mutation, and after other changes. */
+  mutationSettings(): { readonly afterModify: boolean; readonly wait: bigint; readonly alterWait: bigint };
   /** Returns the names of the materialized views that read a column of a table. */
   viewsReading(table: TableName): Promise<(column: string) => readonly string[]>;
   viewColumns(view: View): Promise<NonNullable<StoredView['columns']>>;
@@ -47,6 +50,8 @@ export interface AlterHost {
 export async function alterTable(host: AlterHost, statement: AlterTableStatement, database: string): Promise<readonly PartitionResult[]> {
   const target = { database, name: statement.name };
   const { commands } = statement;
+  const { store } = host;
+  const { wait, alterWait } = host.mutationSettings();
   const results: PartitionResult[] = [];
   for (const { group, command } of commands) {
     if (group === 'partition') await checkPartitionCommand(host.partitions, (await partitionedTable(host, target)).table, command);
@@ -60,14 +65,19 @@ export async function alterTable(host: AlterHost, statement: AlterTableStatement
         if (command.group !== 'definition') break;
         changes.push(command.command);
       }
-      await changeDefinition(host, target, changes);
+      await store.waitingForReplicas(alterWait, () => changeDefinition(host, target, changes));
       continue;
     }
-    if (next.group === 'rows') await changeRows(host, target, next.command);
+    if (next.group === 'rows') {
+      const { command } = next;
+      await store.waitingForReplicas(command.kind.startsWith('CLEAR_') ? alterWait : wait, () => changeRows(host, target, command));
+    }
     else {
       const { table, metadata } = await partitionedTable(host, target);
       const convert = columnConverter(metadata.columns, host.tools());
-      results.push(await runPartitionCommand(host.partitions, table, metadata, next.command, convert) ?? { type: '', changes: [] });
+      const { command } = next;
+      results.push(await store.waitingForReplicas(alterWait, () => runPartitionCommand(host.partitions, table, metadata, command, convert)) ??
+        { type: '', changes: [] });
     }
     index += 1;
   }
@@ -104,19 +114,37 @@ async function changeDefinition(host: AlterHost, target: TableName, commands: re
   const { metadata } = object;
   const { store } = host;
   const { database, name } = target;
-  const [first] = commands;
-  if (metadata.engine === 'ReplicatedMergeTree' && commands.length === 1 && (first!.kind === 'MODIFY_TTL' || first!.kind === 'REMOVE_TTL')) {
-    const altered = alterDefinition({ ...metadata, engine: 'MergeTree' }, commands, { ...host.tools(), views: () => [] }).metadata;
-    const { afterModify, wait } = host.mutationSettings();
-    return store.modifyReplicatedTtl(database, name, altered.ttlRules, altered.description?.ttl, afterModify, wait);
-  }
   if (metadata.engine === 'Buffer') await host.flushBuffer(database, name);
   const views = commands.some((command) => command.kind === 'DROP_COLUMN') ? await host.viewsReading(target) : () => [];
   const tools = { ...host.tools(), views };
-  await store.alterTable(database, name, (current) => alterDefinition(current, commands, tools));
-  const changesTtl = commands.some((command) => command.kind === 'MODIFY_TTL' || command.kind === 'MODIFY_COLUMN' && command.column.ttl !== undefined);
   const { afterModify, wait } = host.mutationSettings();
+  await store.alterTable(database, name, (current) => {
+    const alteration = alterDefinition(current, commands, tools);
+    if (isMergeTreeEngine(current.engine)) host.checkRewrites('alter', rewritingCommands(current, alteration.metadata, commands, afterModify));
+    return alteration;
+  });
+  const changesTtl = commands.some((command) => command.kind === 'MODIFY_TTL' || command.kind === 'MODIFY_COLUMN' && command.column.ttl !== undefined);
   if (changesTtl && afterModify && hasTtl(await store.describeTable(database, name))) await store.materializeTableTtl(database, name, '(MATERIALIZE TTL)', undefined, false, wait);
+}
+
+/** The commands that change stored parts, or remove something from them. */
+function rewritingCommands(old: TableMetadata, next: TableMetadata, commands: readonly DefinitionCommand[], materializesTtl: boolean): string[] {
+  const type = (metadata: TableMetadata, name: string) => metadata.columns.find((column) => column.name === name)?.type;
+  return commands.flatMap((command) => {
+    switch (command.kind) {
+      case 'DROP_COLUMN': return [`(DROP COLUMN ${quoteName(command.column)})`];
+      case 'DROP_INDEX': case 'DROP_PROJECTION': return [`(${command.kind.replace('_', ' ')} ${quoteName(command.name)})`];
+      case 'DROP_STATISTICS': return [`(DROP STATISTICS ${command.columns.map((name) => quoteName(name)).join(', ')})`];
+      case 'RENAME_COLUMN': return [`(RENAME COLUMN ${quoteName(command.column)} TO ${quoteName(command.newName)})`];
+      case 'MODIFY_COLUMN': {
+        const { name } = command.column;
+        const [from, to] = [type(old, name), type(next, name)];
+        return from === undefined || to === undefined || from === to ? [] : [`(MODIFY COLUMN ${forceQuoteName(name)} ${to})`];
+      }
+      case 'MODIFY_TTL': return materializesTtl && hasTtl(next) ? ['(MATERIALIZE TTL)'] : [];
+      default: return [];
+    }
+  });
 }
 
 async function changeView(host: AlterHost, view: View, commands: readonly DefinitionCommand[]): Promise<void> {
@@ -186,6 +214,11 @@ async function changeRows(host: AlterHost, target: TableName, command: RowsComma
     mutatedTable(host, target, command.kind, partition));
   const { database, name } = table;
   const { engine } = metadata;
+  if (isMergeTreeEngine(engine)) {
+    const names = 'name' in command ? [command.name] : 'columns' in command ? command.columns : [];
+    host.checkRewrites(command.kind.startsWith('CLEAR_') ? 'alter' : 'mutation',
+      [`(${[command.kind.replaceAll('_', ' '), names.map((column) => quoteName(column)).join(', ')].filter(Boolean).join(' ')}${inPartition(partition)})`]);
+  }
   switch (command.kind) {
     case 'CLEAR_COLUMN': {
       const columns = existingColumns(metadata, command.name, command.ifExists);

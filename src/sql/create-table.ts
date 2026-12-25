@@ -30,6 +30,9 @@ export interface ColumnDeclaration {
   readonly statistics?: readonly string[];
   readonly settings?: readonly TableSetting[];
   readonly primaryKey?: true;
+  /** Words of MySQL that mean nothing here. Settings decide whether they are errors. */
+  readonly collated?: true;
+  readonly autoIncrement?: true;
 }
 
 export interface IndexDeclaration {
@@ -271,6 +274,9 @@ export function parseColumnProperties(cursor: StatementCursor): Omit<ColumnDecla
       result.nested = nested;
     } else result.type = cursor.dataType();
   }
+  // The collation can stand after the type or after the other properties.
+  const hasCollation = () => result.collated !== true && parseCollation(cursor) && (result.collated = true);
+  if (result.type !== undefined) hasCollation();
   const isNull = cursor.word('NULL');
   if (isNull || cursor.words('NOT', 'NULL')) {
     if (result.type === undefined) throw cursor.error('NULL requires a data type');
@@ -279,6 +285,7 @@ export function parseColumnProperties(cursor: StatementCursor): Omit<ColumnDecla
     }
     if (isNull) result.type = `Nullable(${result.type})` as DataType;
   }
+  if (result.type !== undefined) hasCollation();
   for (const [word, kind] of Object.entries(DEFAULT_KINDS)) {
     if (!cursor.word(word)) continue;
     result.defaultKind = kind;
@@ -289,10 +296,7 @@ export function parseColumnProperties(cursor: StatementCursor): Omit<ColumnDecla
     if (!omitted) result.defaultExpression = parseSql(cursor);
     break;
   }
-  if (matchesWord(cursor, 'AUTO_INCREMENT')) {
-    throw new ClickHouseError('SYNTAX_ERROR', 'AUTO_INCREMENT is not supported. To ignore the keyword in column declaration, set ' +
-      '`compatibility_ignore_auto_increment_in_create_table` to true.');
-  }
+  if (result.defaultKind === undefined && cursor.word('AUTO_INCREMENT')) result.autoIncrement = true;
   // The comment can stand before or after the codec.
   for (let clause = 0; clause < 2; clause += 1) {
     if (result.comment === undefined && cursor.word('COMMENT')) result.comment = cursor.string();
@@ -306,10 +310,7 @@ export function parseColumnProperties(cursor: StatementCursor): Omit<ColumnDecla
     result.statistics = statistics;
   }
   if (cursor.word('TTL')) result.ttl = parseSql(cursor);
-  if (cursor.word('COLLATE')) {
-    cursor.identifier();
-    throw new ClickHouseError('NOT_IMPLEMENTED', 'Cannot support collation, please set compatibility_ignore_collation_in_create_table=true');
-  }
+  hasCollation();
   if (cursor.words('PRIMARY', 'KEY')) result.primaryKey = true;
   if (matchesWord(cursor, 'SETTINGS') && cursor.peek(1).text === '(') {
     cursor.word('SETTINGS');
@@ -320,6 +321,14 @@ export function parseColumnProperties(cursor: StatementCursor): Omit<ColumnDecla
     result.settings = settings;
   }
   return result;
+}
+
+/** Reads a collation as MySQL names it. */
+function parseCollation(cursor: StatementCursor): boolean {
+  if (!cursor.word('COLLATE')) return false;
+  const name = cursor.peek().text;
+  if (!/^(?:binary|\w+_(?:ci|bin))$/.test(cursor.identifier())) throw cursor.error(`Expected a collation instead of ${name}`);
+  return true;
 }
 
 export function checkColumnSettings(settings: readonly { readonly name: string }[]): void {

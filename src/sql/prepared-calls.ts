@@ -42,6 +42,8 @@ export interface CallSite {
   constant(argument: Expression): unknown;
   isEnabled(setting: string): boolean;
   text(value: unknown, type: DataType): Buffer;
+  /** The text that toString gives, which some settings change. */
+  convertedText(value: unknown, type: DataType): Buffer;
   /** The type that is hashed, and the bytes of the intervals in a value. */
   hashedType(argument: Expression, type: DataType | undefined): DataType | undefined;
   intervalBytes(value: unknown, type: DataType | undefined): unknown;
@@ -163,7 +165,9 @@ const FAMILIES: readonly CallFamily[] = [
       if (stringConcatMode(call.name, call.types) !== 'text' && !call.types.includes('Nullable(Nothing)')) return undefined;
       const types = knownTypes(call);
       const constants = call.args.map((argument) => call.isConstant(argument));
-      return (values) => evaluateStringConcat(call.name, values, types, constants, call.text);
+      // One argument is only converted.
+      const text = types.length === 1 ? call.convertedText : call.text;
+      return (values) => evaluateStringConcat(call.name, values, types, constants, text);
     },
   },
   {

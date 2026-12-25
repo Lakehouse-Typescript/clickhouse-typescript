@@ -8,8 +8,10 @@ import {
   isArrayDataType, isDataType, isLowCardinalityDataType, isMapDataType, isNullableDataType, isTupleDataType, lowCardinalityElementDataType,
   type DataType,
 } from '../storage/types.js';
+import { lowCardinalityIfAllowed } from '../storage/low-cardinality.js';
 import { textConversionOnly, wrongCount, wrongDefaultType } from './call-errors.js';
 import { compositeRefusal } from './composite-casts.js';
+import { expressionSetting } from './expression-settings.js';
 import { scalarCast } from './scalar-casts.js';
 
 function requireText(name: string, type: DataType): void {
@@ -99,9 +101,8 @@ export function ipFunctionType(
   if (cidr && second !== 'UInt8' && second !== 'Bool') throw new Error(name + ' expects a UInt8 prefix');
   if (cut && (second !== 'UInt8' || unwrap(types[2]!) !== 'UInt8')) throw new Error(name + ' expects UInt8 tail lengths');
   if (name.endsWith('ornull') || types.some((type) => type !== undefined && nullable(type))) result = 'Nullable(' + result + ')';
-  if (isLowCardinalityDataType(types[0]!)) result = 'LowCardinality(' + result + ')';
   if (!isDataType(result)) throw new Error(name + ' cannot return ' + result);
-  return result;
+  return isLowCardinalityDataType(types[0]!) ? lowCardinalityIfAllowed(result) : result;
 }
 
 function text(value: unknown): string {
@@ -228,7 +229,9 @@ export function evaluateIpFunction(name: string, values: readonly unknown[], typ
     else if (type === 'IPv6') address = parseIPv6Address(input);
     if (address === undefined) {
       if (name.endsWith('ornull')) return null;
-      if (name.endsWith('ordefault')) return type === 'IPv4' ? 0 : Buffer.alloc(16);
+      if (name.endsWith('ordefault') || expressionSetting('cast_ipv4_ipv6_default_on_conversion_error') === true) {
+        return type === 'IPv4' ? 0 : Buffer.alloc(16);
+      }
       throw new Error('Invalid ' + type + ' value');
     }
     return type === 'IPv4' ? Number(address & 0xffffffffn) : encodeAddressValue('IPv6', address);

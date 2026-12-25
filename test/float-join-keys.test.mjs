@@ -80,7 +80,7 @@ test('floating bit patterns survive storage and binary formats', async () => {
     await engine.execute('CREATE TABLE floats (id UInt8, a Float32, b Float64, items Array(Float32), ' +
       'kv Map(UInt8,Float64), tup Tuple(Float32,Float64), ' +
       'lc32 LowCardinality(Float32), lc64 LowCardinality(Float64)) ENGINE=MergeTree ORDER BY id ' +
-      'SETTINGS index_granularity=2');
+      'SETTINGS index_granularity=2, allow_suspicious_low_cardinality_types=1');
     await engine.execute(`INSERT INTO floats SELECT toUInt8(number),${bitExpression(32)},${bitExpression(64)},` +
       `[${bitExpression(32)}],map(toUInt8(1),${bitExpression(64)}),` +
       `tuple(${bitExpression(32)},${bitExpression(64)}),${bitExpression(32)},${bitExpression(64)} FROM numbers(8)`);

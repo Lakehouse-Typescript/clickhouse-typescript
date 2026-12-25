@@ -42,7 +42,7 @@ test('partial array sorting validates integer limits and aligned lambda arrays',
     await assert.rejects(engine.execute('SELECT arrayPartialSort(1.5,[1,2])'), /integer limit/);
     await assert.rejects(
       engine.execute('SELECT arrayPartialReverseSort((x,y)->y,1,[1,2],[3])'),
-      /same size/,
+      /must have equal size/,
     );
   });
 });

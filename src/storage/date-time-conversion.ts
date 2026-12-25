@@ -1,3 +1,4 @@
+import { ClickHouseError } from '../error-definitions.js';
 import type { DateTime64Precision } from './types.js';
 import { parseBestEffortDateTime, type DateTimeParsingOperations } from './best-effort-date-time.js';
 
@@ -12,6 +13,10 @@ export function parseDateTimeStringWithOperations(
   }
   const value = fixedString ? input.replace(/\0+$/, '') : input;
   const fail = (): never => { throw new Error('Cannot parse DateTime ' + JSON.stringify(value)); };
+  const failAfter = (parsed: string): never => {
+    throw new ClickHouseError('CANNOT_PARSE_TEXT', `Cannot parse string '${value}' as ${precision === undefined ? 'DateTime' : `DateTime64(${precision})`}: ` +
+      `syntax error at position ${parsed.length} (parsed just '${parsed}')`);
+  };
   const scale = precision === undefined ? 1n : 10n ** BigInt(precision);
   if (value === '' && precision !== undefined) return 0n;
 
@@ -42,12 +47,15 @@ export function parseDateTimeStringWithOperations(
     seconds = BigInt(whole);
     const tail = value.slice(position);
     if (tail !== '') {
-      if (precision === undefined || !/^\.\d*$/.test(tail)) return fail();
+      const digits = precision === undefined ? '' : /^\.\d*/.exec(tail)?.[0] ?? '';
+      if (precision === undefined || digits !== tail) return failAfter(value.slice(0, position) + digits);
       fraction = BigInt((tail.slice(1) + '0'.repeat(precision)).slice(0, precision) || '0');
     }
     if (precision === undefined) return Number(seconds < 0n ? 0n : seconds > 4_294_967_295n ? 4_294_967_295n : seconds);
   } else {
     const number = /^(-?)(\d{1,19})(?:\.(\d*))?$/.exec(value);
+    const prefix = number === null ? /^\d{5,19}/.exec(value)?.[0] : undefined;
+    if (prefix !== undefined) return failAfter(prefix);
     if (number === null || number[1] === '-' && precision === undefined ||
         number[1] === '' && number[2]!.length < 5 ||
         number[3] !== undefined && precision === undefined) return fail();

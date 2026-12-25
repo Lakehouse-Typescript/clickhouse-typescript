@@ -4,7 +4,8 @@ import { fail } from './byte-reader.js';
 export class BinaryCursor {
   position = 0;
 
-  constructor(readonly data: Buffer) {}
+  /** The limits keep a wrong length from asking for an absurd amount of memory; 0 means that there is none. */
+  constructor(readonly data: Buffer, private readonly maxStringSize = 0, private readonly maxArraySize = 0) {}
 
   get eof(): boolean {
     return this.position >= this.data.length;
@@ -40,5 +41,25 @@ export class BinaryCursor {
 
   string(): string {
     return this.take(this.varUInt()).toString('utf8');
+  }
+
+  /** The length of a String value. */
+  stringSize(): number {
+    const size = this.varUInt();
+    if (this.maxStringSize > 0 && size > this.maxStringSize) {
+      fail('TOO_LARGE_STRING_SIZE', `Too large string size: ${size}. The maximum is: ${this.maxStringSize}. ` +
+        'To increase the maximum, use setting format_binary_max_string_size');
+    }
+    return size;
+  }
+
+  /** The number of the elements of an Array or a Map. */
+  arraySize(): number {
+    const size = this.varUInt();
+    if (this.maxArraySize > 0 && size > this.maxArraySize) {
+      fail('TOO_LARGE_ARRAY_SIZE', `Too large array size: ${size}. The maximum is: ${this.maxArraySize}. ` +
+        'To increase the maximum, use setting format_binary_max_array_size');
+    }
+    return size;
   }
 }

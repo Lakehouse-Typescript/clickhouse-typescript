@@ -447,6 +447,8 @@ export interface TableMetadata extends TableDefinition {
   readonly nonReplicatedDeduplicationWindow: number;
   readonly ttlUnmaterializedParts?: readonly string[];
   readonly nonReplicatedDeduplicationWindowExplicit?: true;
+  /** How often ALTER TABLE has changed what the replicas of the table share. */
+  readonly definitionVersion?: number;
 }
 
 export function isDataType(value: string): value is DataType {
@@ -770,6 +772,9 @@ export function simpleAggregateFunctionDataType(
 ): SimpleAggregateFunctionDataType {
   functionName = normalizeAggregateFunctionAlias(functionName);
   if (!isSimpleAggregateFunctionName(functionName)) {
+    if (registeredAggregate(functionName) === undefined && !isAggregateFunctionName(functionName)) {
+      throw new ClickHouseError('UNKNOWN_AGGREGATE_FUNCTION', `Unknown aggregate function ${functionName}`);
+    }
     const name = registeredAggregate(functionName)?.definition?.name ?? aggregateFunctionDisplayName(functionName.toLowerCase());
     throw new ClickHouseError('BAD_ARGUMENTS', `Unsupported aggregate function ${name}, supported functions are ` +
       'any,any_respect_nulls,anyLast,anyLast_respect_nulls,min,max,sum,sumWithOverflow,groupBitAnd,groupBitOr,groupBitXor,sumMap,' +
@@ -896,6 +901,7 @@ export function aggregateFunctionDataType(
       }
       throw new ClickHouseError('NUMBER_OF_ARGUMENTS_DOESNT_MATCH', `Aggregate function ${name} does not take ${argumentTypes.length} arguments`);
     }
+    if (!isAggregateFunctionName(functionName)) throw new ClickHouseError('UNKNOWN_AGGREGATE_FUNCTION', `Unknown aggregate function ${functionName}`);
     throw new Error(`Unsupported AggregateFunction signature ${functionName}(${argumentTypes.join(', ')})`);
   }
   const nested = nestedAggregateInfo({ functionName, argumentTypes });

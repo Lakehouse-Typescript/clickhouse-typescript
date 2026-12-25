@@ -149,15 +149,19 @@ function decimalSize(bytes: number): string {
   return `${bytes.toFixed(2)} ${units[unit]!}`;
 }
 
-/** Applies the setting `max_table_size_to_drop` of a query. */
-async function checkSize(host: ObjectHost, table: TableName, { metadata }: FoundObject): Promise<void> {
-  const limit = Number(host.setting('max_table_size_to_drop') ?? 0);
-  if (limit <= 0 || metadata === undefined || !metadata.engine.endsWith('MergeTree')) return;
-  const size = Number((await host.store.getTableStatistics(table.database, table.name)).bytes);
-  if (size <= limit) return;
+/** Protects large tables and partitions from an accidental DROP. `limit` is the value of the setting for it. */
+export function checkDropSize(table: TableName, size: number, limit: unknown): void {
+  const maximum = Number(limit ?? 50_000_000_000);
+  if (maximum <= 0 || size <= maximum) return;
   throw new ClickHouseError('TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT', `Table or Partition in ${fullName(table)} was not dropped.\nReason:\n` +
-    `1. Size (${decimalSize(size)}) is greater than max_[table/partition]_size_to_drop (${decimalSize(limit)})\nHow to fix this:\n` +
+    `1. Size (${decimalSize(size)}) is greater than max_[table/partition]_size_to_drop (${decimalSize(maximum)})\nHow to fix this:\n` +
     '1. Pass a bigger (or set to zero) max_[table/partition]_size_to_drop through query settings');
+}
+
+async function checkSize(host: ObjectHost, table: TableName, { metadata }: FoundObject): Promise<void> {
+  if (metadata === undefined || !metadata.engine.endsWith('MergeTree')) return;
+  const { bytes } = await host.store.getTableStatistics(table.database, table.name);
+  checkDropSize(table, Number(bytes), host.setting('max_table_size_to_drop'));
 }
 
 function refuseReplicated(metadata: TableMetadata | undefined, action: string): void {

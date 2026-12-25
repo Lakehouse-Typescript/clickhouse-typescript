@@ -33,13 +33,14 @@ export async function handleReplicationPartRequest(
       return;
     }
     const file = url.searchParams.get('file');
+    const detached = url.searchParams.get('detached') === '1';
     if (file === null) {
-      const files = await engine.getReplicatedPartManifest(database, table, part);
+      const manifest = await engine.getReplicatedPartManifest(database, table, part, detached);
       response.writeHead(200, { 'Content-Type': 'application/json; charset=UTF-8' });
-      response.end(JSON.stringify({ files }));
+      response.end(JSON.stringify(manifest));
       return;
     }
-    const stream = await engine.openReplicatedPartFile(database, table, part, file);
+    const stream = await engine.openReplicatedPartFile(database, table, part, file, detached);
     response.writeHead(200, { 'Content-Type': 'application/octet-stream' });
     stream.on('error', (error: Error) => response.destroy(error));
     stream.pipe(response);

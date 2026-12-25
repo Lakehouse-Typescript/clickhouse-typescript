@@ -60,6 +60,24 @@ export function chooseContentEncoding(acceptEncoding: string | undefined): strin
   return Object.keys(METHODS).find((name) => accepted.has(name) || accepted.has('*'));
 }
 
+/** The names of the setting `compression` for the methods whose files are called differently. */
+const FILE_METHODS: Readonly<Record<string, string>> = { gz: 'gzip', zst: 'zstd', brotli: 'br' };
+const FILE_ENDINGS: Readonly<Record<string, string>> = { gzip: 'gz', zstd: 'zst' };
+
+/** Reads the setting `compression`, which makes the answer a compressed file. */
+export function fileCompression(setting: unknown): { readonly method: string; readonly ending: string } | undefined {
+  const name = String(setting ?? '').toLowerCase();
+  if (name === '' || name === 'none' || name === 'auto') return undefined;
+  const method = FILE_METHODS[name] ?? name;
+  if (METHODS[method] === undefined) throw unknownMethod(String(setting), 'Answers');
+  return { method, ending: FILE_ENDINGS[method] ?? name };
+}
+
+function unknownMethod(name: string, what: string): ClickHouseError {
+  return new ClickHouseError('NOT_IMPLEMENTED', KNOWN_METHODS.includes(name) ? `${what} compressed with ${name} are not supported`
+    : `Unknown compression method '${name}'. Only ${KNOWN_METHODS.map((known) => `'${known}'`).join(', ')} are supported as compression methods`);
+}
+
 export function compressContent(data: Buffer, encoding: string, level: number): Buffer {
   return METHODS[encoding]!.compress(data, Math.max(1, level));
 }
@@ -72,10 +90,7 @@ export function decompressContent(data: Buffer, encoding: string | undefined, ma
   const name = encoding?.trim().toLowerCase() ?? '';
   if (name === '' || name === 'none' || name === 'identity' || name === 'auto' || data.byteLength === 0) return data;
   const method = METHODS[name];
-  if (method === undefined) {
-    throw new ClickHouseError('NOT_IMPLEMENTED', KNOWN_METHODS.includes(name) ? `Request bodies compressed with ${name} are not supported`
-      : `Unknown compression method '${encoding}'. Only ${KNOWN_METHODS.map((known) => `'${known}'`).join(', ')} are supported as compression methods`);
-  }
+  if (method === undefined) throw unknownMethod(name, 'Request bodies');
   try {
     return method.decompress(data, maxBytes);
   } catch (error) {

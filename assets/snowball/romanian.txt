@@ -1,0 +1,56 @@
+# romanian
+group v aeiouâîă
+among 0 1: ş
+among 0 2: ţ
+strings 0 ș|ț
+among 1 3: ""
+among 1 1: I
+among 1 2: U
+among 2 3: ea ele elor
+among 2 7: ația ație
+among 2 2: aua
+among 2 4: iua iile iei ii ilor iilor
+among 2 5: ile
+among 2 6: atei
+among 2 1: ului ul
+among 3 4: icala iciva icale icitate icive icali icatori icitati icivi icităi icități ical icator iciv icală icivă
+among 3 5: ativa ațiune atoare ătoare ative atori ători ativi ator ător ativ ativă
+among 3 6: itiva ițiune itoare itive itori itivi itor itiv itivă
+among 3 1: abilitate abilitati abilităi abilități
+among 3 2: ibilitate
+among 3 3: ivitate ivitati ivităi ivități
+strings 3 abil|ibil|iv|ic|at|it
+among 4 1: ica abila ibila oasa ata ita anta uta iva ic ice abile ibile oase ate itate ite ante ute ive ici abili ibili atori
+among 4 1: osi ati itati iti anti uti ivi ităi oși ități abil ibil ator os at it ant ut iv ică abilă ibilă oasă ată ită antă ută
+among 4 1: ivă
+among 4 3: ista isme iste isti iști ism ist istă
+among 4 2: iune iuni
+among 5 1: ea ia esc ăsc ind ând are ere ire âre ase ise use âse ește ăște eze ai eai iai ești ăști ui ezi âi ași aseși iseși
+among 5 1: useși âseși iși uși âși eați iați arăți aserăți iserăți userăți âserăți irăți urăți ârăți am eam iam asem isem usem
+among 5 1: âsem arăm aserăm iserăm userăm âserăm irăm urăm ârăm au eau iau indu ându ez ească ară aseră iseră useră âseră iră
+among 5 1: ură âră ează
+among 5 2: se sese sei seși seseși ați eți iți âți serăți seserăți em sesem im âm ăm serăm seserăm seră seseră
+among 6 1: a e ie i ă
+norm: v1=c @0{loop{v2=c @1{loop{v3=c @2{bra=c x=find(0) if x==0 @2 ket=c pick(0) c=v3 break} c=v3 if c>=end @1 c=c+1} next} c=v2
+  break}} c=v1 done
+prelude: loop{v1=c @0{loop{v2=c @1{if !in(v) @1 bra=c loop{v3=c @2{if !eq("u") @2 ket=c if !in(v) @2 set("U") break} c=v3 if
+  !eq("i") @1 ket=c if !in(v) @1 set("I") break} c=v2 break} c=v2 if c>=end @0 c=c+1} next} c=v1 break} done
+mark_regions: I_pV=end I_p1=end I_p2=end v1=c @0{loop{v2=c @1{if !in(v) @1 loop{v3=c @2{if !out(v) @2 if !goout(v) @2 c=c+1
+  break} c=v3 if !in(v) @1 if !goin(v) @1 c=c+1 break} break} c=v2 if !out(v) @0 loop{v4=c @1{if !out(v) @1 if !goout(v) @1
+  c=c+1 break} c=v4 if !in(v) @0 if c>=end @0 c=c+1 break} break} I_pV=c} c=v1 v5=c @0{if !goout(v) @0 c=c+1 if !goin(v) @0
+  c=c+1 I_p1=c if !goout(v) @0 c=c+1 if !goin(v) @0 c=c+1 I_p2=c} c=v5 done
+postlude: loop{v1=c @0{bra=c x=find(1) ket=c if x==1 set("i") else if x==2 set("u") else {if c>=end @0 c=c+1} next} c=v1 break}
+  done
+R1: is I_p1<=c
+step_0: ket=c x=findb(2) if x==0 fail bra=c if !R1() fail if x==1 del() else if x==2 set("a") else if x==3 set("e") else if x==4
+  set("i") else if x==5 {@0{if !eqb("ab") @0 fail} set("i")} else if x==6 set("at") else set("ați") done
+combo_suffix: v1=end-c ket=c x=findb(3) if x==0 fail bra=c if !R1() fail pick(3) B_standard_suffix_removed=1 c=end-v1 done
+standard_suffix: B_standard_suffix_removed=0 loop{v1=end-c @0{if !combo_suffix() @0 next} c=end-v1 break} ket=c x=findb(4) if
+  x==0 fail bra=c if I_p2>c fail if x==1 del() else if x==2 {if !eqb("ț") fail bra=c set("t")} else set("ist")
+  B_standard_suffix_removed=1 done
+verb_suffix: if c<I_pV fail v2=begin begin=I_pV ket=c x=findb(5) if x==0 {begin=v2 fail} bra=c if x==1 {loop{@0{if !outb(v) @0
+  break} if !eqb("u") {begin=v2 fail} break} del()} else del() begin=v2 done
+vowel_suffix: ket=c if findb(6)==0 fail bra=c if I_pV>c fail del() done
+stem: norm() v1=c prelude() c=v1 mark_regions() begin=c c=end v2=end-c step_0() c=end-v2 v3=end-c standard_suffix() c=end-v3
+  v4=end-c @0{loop{@1{if !B_standard_suffix_removed @1 break} if !verb_suffix() @0 break}} c=end-v4 v5=end-c vowel_suffix()
+  c=end-v5 c=begin v6=c postlude() c=v6 done

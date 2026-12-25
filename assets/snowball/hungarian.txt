@@ -1,0 +1,52 @@
+# hungarian
+group v aeiouáéíóöúüőű
+among 0 1: á
+among 0 2: é
+strings 0 a|e
+among 1 -1: bb cc dd ff gg jj kk ll mm nn pp rr ccs ss zzs tt vv ggy lly nny tty ssz zz
+among 2 1: al el
+among 3 -1: ba ra be re ig nak nek val vel ul nál nél ból ról tól ül ből ről től n an ban en ben képpen on ön képp kor t at et
+among 3 -1: ként anként enként onként ot ért öt hez hoz höz vá vé
+among 4 2: án ánként
+among 4 1: én
+strings 4 e|a
+among 5 1: stul astul stül estül
+among 5 2: ástul
+among 5 3: éstül
+strings 5 |a|e
+among 6 1: á é
+among 7 3: k ak ek ok ök
+among 7 1: ák
+among 7 2: ék
+strings 7 a|e|
+among 8 1: éi é ké aké eké oké öké
+among 8 3: áéi áké
+among 8 2: ééi éké éé
+strings 8 |e|a
+among 9 1: a ja d ad ed od öd e je nk unk ünk uk juk ük jük m am em om o
+among 9 2: ád ánk ájuk ám á
+among 9 3: éd énk éjük ém é
+strings 9 |a|e
+among 10 1: id aid jaid eid jeid i ai jai ei jei itek eitek jeitek ik aik jaik eik jeik ink aink jaink eink jeink aitok jaitok
+among 10 1: im aim jaim eim jeim
+among 10 2: áid ái áik áink áitok áim
+among 10 3: éid éi éitek éik éink éim
+strings 10 |a|e
+mark_regions: I_p1=end loop{v1=c @0{if !in(v) @0 v2=c @1{if !goin(v) @1 c=c+1 I_p1=c} c=v2 break} c=v1 if !goout(v) fail c=c+1
+  I_p1=c break} done
+R1: is I_p1<=c
+v_ending: ket=c x=findb(0) if x==0 fail bra=c if !R1() fail pick(0) done
+double: v1=end-c if findb(1)==0 fail c=end-v1 done
+undouble: if c<=begin fail c=c-1 ket=c if c<=begin fail c=c-1 bra=c del() done
+instrum: ket=c if findb(2)==0 fail bra=c if !R1() fail if !double() fail del() is undouble()
+case: ket=c if findb(3)==0 fail bra=c if !R1() fail del() is v_ending()
+case_special: ket=c x=findb(4) if x==0 fail bra=c if !R1() fail pick(4) done
+case_other: ket=c x=findb(5) if x==0 fail bra=c if !R1() fail pick(5) done
+factive: ket=c if findb(6)==0 fail bra=c if !R1() fail if !double() fail del() is undouble()
+plural: ket=c x=findb(7) if x==0 fail bra=c if !R1() fail pick(7) done
+owned: ket=c x=findb(8) if x==0 fail bra=c if !R1() fail pick(8) done
+sing_owner: ket=c x=findb(9) if x==0 fail bra=c if !R1() fail pick(9) done
+plur_owner: ket=c x=findb(10) if x==0 fail bra=c if !R1() fail pick(10) done
+stem: v1=c mark_regions() c=v1 begin=c c=end v2=end-c instrum() c=end-v2 v3=end-c case() c=end-v3 v4=end-c case_special()
+  c=end-v4 v5=end-c case_other() c=end-v5 v6=end-c factive() c=end-v6 v7=end-c owned() c=end-v7 v8=end-c sing_owner() c=end-v8
+  v9=end-c plur_owner() c=end-v9 v10=end-c plural() c=end-v10 c=begin done

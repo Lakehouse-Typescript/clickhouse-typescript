@@ -214,7 +214,7 @@ test('failed materializations remain visible and retry after merges resume', asy
     await assert.rejects(engine.execute('ALTER TABLE t MATERIALIZE TTL SETTINGS mutations_sync=1'), /TTL evaluation failed/);
     const [failed] = await mutations(engine);
     assert.equal(failed.is_done, 0);
-    assert.equal(failed.latest_fail_reason, 'TTL evaluation failed');
+    assert.equal(failed.latest_fail_reason, 'Code: 36. DB::Exception: TTL evaluation failed. (BAD_ARGUMENTS)');
     store.setTableTtlRuleEvaluator({ isExpired: () => false, expiresAt: () => undefined });
     await engine.execute('SYSTEM STOP MERGES t');
     await engine.execute('SYSTEM START MERGES t');
@@ -229,7 +229,7 @@ test('materializing a table without TTL and invalid settings fail without queuin
     await assert.rejects(engine.execute('ALTER TABLE t MATERIALIZE TTL'), /no TTL set/);
     await assert.rejects(engine.execute('ALTER TABLE t MODIFY TTL d SETTINGS mutations_sync=-1'), /mutations_sync/);
     assert.equal((await mutations(engine)).length, 0);
-    await assert.rejects(engine.execute('ALTER TABLE t MATERIALIZE TTL IN PARTITION ID 1'), /must be a string/);
+    await assert.rejects(engine.execute('ALTER TABLE t MATERIALIZE TTL IN PARTITION ID 1'), /Expected a string literal/);
   });
 });
 

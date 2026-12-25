@@ -1,3 +1,9 @@
+import { editDistance } from '../edit-distance.js';
+import { ClickHouseError } from '../error-definitions.js';
+import { memoizeByText } from './memoize.js';
+
+// Results of functions that queries call for every row with the same few types and names.
+const enumTypeInfoCache = memoizeByText((type: string) => computeEnumTypeInfo(type));
 export type EnumTypeName = 'Enum8' | 'Enum16';
 export type EnumDataType = `${EnumTypeName}(${string})`;
 
@@ -30,6 +36,10 @@ export function enumDataType(
 }
 
 export function enumTypeInfo(type: string): EnumTypeInfo | undefined {
+  return enumTypeInfoCache(type);
+}
+
+function computeEnumTypeInfo(type: string): EnumTypeInfo | undefined {
   const opening = /^(Enum8|Enum16)\(/.exec(type);
   if (opening === null || !type.endsWith(')')) return undefined;
 
@@ -88,17 +98,47 @@ export function enumTypeInfo(type: string): EnumTypeInfo | undefined {
 export function enumCodeForValue(type: string, value: unknown): number {
   const info = enumTypeInfo(enumTypeDefinition(type));
   if (info === undefined) throw new Error(`Invalid Enum type ${type}`);
-  const code = typeof value === 'string'
-    ? info.byName.get(value)
-    : typeof value === 'bigint' && value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER)
-      ? Number(value)
-      : typeof value === 'number' && Number.isSafeInteger(value)
-        ? value
-        : undefined;
-  if (code === undefined || !info.byValue.has(code)) {
-    throw new Error(`Value ${String(value)} is not defined by ${type}`);
+  if (typeof value === 'string') {
+    // Text that is not a name can also be a number that the type has.
+    const named = info.byName.get(value) ?? (/^[+-]?\d+$/.test(value) ? Number(value) : undefined);
+    if (named !== undefined && info.byValue.has(named)) return named;
+    throw unknownEnumElement(value, info);
   }
-  return code;
+  const code = typeof value === 'bigint' || typeof value === 'number' ? Math.trunc(Number(value)) : undefined;
+  if (code !== undefined && info.byValue.has(code)) return code;
+  if (code === undefined || BigInt.asIntN(info.width, BigInt(Number.isFinite(code) ? code : 0)) !== BigInt(Number.isFinite(code) ? code : 1)) {
+    throw new ClickHouseError('CANNOT_CONVERT_TYPE', `Value ${String(value)} cannot be converted to enum type`);
+  }
+  throw new ClickHouseError('UNKNOWN_ELEMENT_OF_ENUM', `Unexpected value ${code} in enum`);
+}
+
+const changedEnumElements = memoizeByText((types: string): string | undefined => {
+  const [source, target] = types.split('\0') as [string, string];
+  const from = enumTypeInfo(source)!;
+  const to = enumTypeInfo(target)!;
+  for (const [name, code] of from.byName) {
+    const changed = to.byName.get(name);
+    if (changed !== undefined && changed !== code) return `Enum conversion changes value for element '${name}' from ${code} to ${changed}`;
+  }
+  return undefined;
+});
+
+/** An Enum can only become another Enum when the names that both have keep their numbers. */
+export function assertCompatibleEnums(source: string, target: string): void {
+  if (source === target) return;
+  const problem = changedEnumElements(`${source}\0${target}`);
+  if (problem !== undefined) throw new ClickHouseError('CANNOT_CONVERT_TYPE', problem);
+}
+
+function unknownEnumElement(value: string, info: EnumTypeInfo): ClickHouseError {
+  const wanted = value.toLowerCase();
+  const [hint] = [...info.byName.keys()]
+    .map((name) => ({ name, distance: editDistance(wanted, name.toLowerCase()) }))
+    .filter(({ name, distance }) => distance <= Math.floor((value.length + 2) / 3) &&
+      Math.abs(name.length - value.length) <= Math.floor(value.length / 3))
+    .sort((left, right) => left.distance - right.distance);
+  return new ClickHouseError('UNKNOWN_ELEMENT_OF_ENUM',
+    `Unknown element '${value}' for enum${hint === undefined ? '' : `, maybe you meant: ['${hint.name}']`}`);
 }
 
 export function enumLabelForValue(type: string, value: unknown): string {

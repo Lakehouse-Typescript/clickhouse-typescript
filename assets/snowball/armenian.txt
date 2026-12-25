@@ -1,0 +1,19 @@
+# armenian
+group v աեէըիուօ
+among 0 1: րորդ երորդ ալի ակի որակ եղ ական արան են եկեն երեն որէն ին գին ովին լայն վուն պես իվ ատ ավետ կոտ բար
+among 1 1: ա ացա եցա վե ացրի ացի եցի վեցի ալ ըալ անալ ենալ ացնալ ել ըել նել ցնել եցնել չել վել ացվել եցվել տել ատել ոտել կոտել
+among 1 1: ված ում վում ան ցան ացան ացրին ացին եցին վեցին ալիս ելիս ավ ացավ եցավ ալով ելով ար ացար եցար ացրիր ացիր եցիր վեցիր աց
+among 1 1: եց ացրեց ալուց ելուց ալու ելու աք ցաք ացաք ացրիք ացիք եցիք վեցիք անք ցանք ացանք ացրինք ացինք եցինք վեցինք
+among 2 1: որդ ույթ ուհի ցի իլ ակ յակ անակ իկ ուկ ան պան ստան արան եղէն յուն ություն ածո իչ ուս ուստ գար վոր ավոր ոց անօց ու ք
+among 2 1: չեք իք ալիք անիք վածք ույք ենք ոնք ունք մունք իչք արք
+among 3 1: սա վա ամբ դ անդ ությանդ վանդ ոջդ երդ ներդ ուդ ը անը ությանը վանը ոջը երը ները ի վի երի ների անում երում ներում ն ան
+among 3 1: ության վան ին երին ներին ությանն երն ներն ուն ոջ ությանս վանս ոջս ով անով վով երով ներով եր ներ ց ից վանից ոջից վից
+among 3 1: երից ներից ցից ոց ուց
+mark_regions: I_pV=end I_p2=end v1=c @0{if !goout(v) @0 c=c+1 I_pV=c if !goin(v) @0 c=c+1 if !goout(v) @0 c=c+1 if !goin(v) @0
+  c=c+1 I_p2=c} c=v1 done
+adjective: ket=c if findb(0)==0 fail bra=c del() done
+verb: ket=c if findb(1)==0 fail bra=c del() done
+noun: ket=c if findb(2)==0 fail bra=c del() done
+ending: ket=c if findb(3)==0 fail bra=c if I_p2>c fail del() done
+stem: mark_regions() begin=c c=end if c<I_pV fail v2=begin begin=I_pV v3=end-c ending() c=end-v3 v4=end-c verb() c=end-v4
+  v5=end-c adjective() c=end-v5 v6=end-c noun() c=end-v6 begin=v2 c=begin done

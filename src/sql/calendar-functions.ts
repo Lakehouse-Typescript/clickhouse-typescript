@@ -1,3 +1,4 @@
+import { ClickHouseError } from '../error-definitions.js';
 import {
   baseDataType,
   clickHouseTimeZoneOffsetAt,
@@ -25,6 +26,7 @@ import { parseCalendar, validateCalendarParseFormat } from './calendar-parsing.j
 import { isFixedStringDataType } from '../storage/fixed-string.js';
 import { isBestEffortDateTime, parseBestEffortDateTime } from './best-effort-date-time.js';
 import { parseDateTimeString, type DateTimeInputMode } from './date-time-conversion.js';
+import { requireTimeZone } from './functions/typed-arguments.js';
 
 const calendarNames = new Set([
   'todayofweek', 'dayofweek', 'day_of_week', 'todayofyear', 'dayofyear', 'day_of_year',
@@ -33,7 +35,7 @@ const calendarNames = new Set([
   'tostartofday', 'tostartofhour', 'tostartofminute', 'tostartoffiveminutes',
   'tostartoftenminutes', 'tostartoffifteenminutes', 'tostartofsecond',
   'tomillisecond', 'tomicrosecond', 'tonanosecond', 'tostartofmillisecond',
-  'tostartofmicrosecond', 'tostartofnanosecond', 'tounixtimestamp',
+  'tostartofmicrosecond', 'tostartofnanosecond',
   'tounixtimestamp64second', 'tounixtimestamp64milli', 'tounixtimestamp64micro', 'tounixtimestamp64nano',
   'fromunixtimestamp64second', 'fromunixtimestamp64milli', 'fromunixtimestamp64micro', 'fromunixtimestamp64nano',
   'toweek', 'week', 'toyearweek', 'yearweek', 'toisoweek', 'week_of_year',
@@ -65,7 +67,6 @@ function numericKind(type: DataType | undefined, integersOnly = false): boolean 
 
 const weekNumberNames = new Set(['toweek', 'week', 'toyearweek', 'yearweek']);
 const weekNames = new Set(['todayofweek', 'dayofweek', 'day_of_week', 'tostartofweek', 'tolastdayofweek', ...weekNumberNames]);
-const isoWeekNames = new Set(['toisoweek', 'week_of_year']);
 const isoYearNames = new Set(['toisoyear', 'year_of_week']);
 const relativeUnits = new Set(['year', 'quarter', 'month', 'week', 'day', 'hour', 'minute', 'second']);
 
@@ -140,6 +141,16 @@ function dateKind(type: DataType | undefined): 'Date' | 'Date32' | 'DateTime' | 
   if (type === undefined || isArrayDataType(type) || isAggregateFunctionDataType(type)) return undefined;
   const base = baseDataType(type);
   return base === 'Date' || base === 'Date32' || base === 'DateTime' || base === 'DateTime64' ? base : undefined;
+}
+
+/** Throws for a time zone argument that is not constant, and for one that is no time zone. False: it has the wrong type. */
+function isKnownZoneArgument(value: unknown, type: DataType | undefined = 'String'): value is string {
+  if (value === undefined && type !== undefined && !isArrayDataType(type) && baseDataType(type) === 'String') {
+    throw new ClickHouseError('ILLEGAL_COLUMN', 'Illegal column of time zone argument of function, must be a constant string');
+  }
+  if (typeof value !== 'string') return false;
+  requireTimeZone(value);
+  return true;
 }
 
 function validTimeZone(value: unknown): value is string {
@@ -271,7 +282,9 @@ export function calendarFunctionType(
   if (types.includes('Nullable(Nothing)' as DataType)) return 'Nullable(Nothing)' as DataType;
   if (isBestEffortDateTime(name) || isDateTimeOrConversion(name)) {
     const input = types[0];
-    const precise = name.startsWith('parsedatetime64') || name.startsWith('todatetime64');
+    // With a number of digits the other functions give DateTime64 too.
+    const digits = types[1] !== undefined && /^UInt(?:8|16|32|64)$/.test(types[1]);
+    const precise = name.startsWith('parsedatetime64') || name.startsWith('todatetime64') || digits && !/^parsedatetime32|besteffortus/.test(name);
     const zoneIndex = precise ? 2 : 1;
     if (types.length < 1 || types.length > zoneIndex + 1 || input === undefined ||
         isArrayDataType(input) || isAggregateFunctionDataType(input) ||
@@ -284,7 +297,7 @@ export function calendarFunctionType(
     const scale = Number(precision);
     if (!Number.isInteger(scale) || scale < 0 || scale > 9) return undefined;
     if (types.length > zoneIndex && constants[zoneIndex] !== null && constants[zoneIndex] !== '' &&
-        !validTimeZone(constants[zoneIndex])) return undefined;
+        !isKnownZoneArgument(constants[zoneIndex], types[zoneIndex])) return undefined;
     const zone = constants[zoneIndex] as string | null | undefined ?? undefined;
     const result = precise ? dateTime64Type(scale as 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9, zone) : dateTimeType(zone);
     return name.endsWith('ornull') ? ('Nullable(' + result + ')') as DataType : nullableResult(result, types);
@@ -296,7 +309,7 @@ export function calendarFunctionType(
         isArrayDataType(input) || isAggregateFunctionDataType(input) || baseDataType(input) !== 'String' ||
         types.length > 1 && (format === undefined || isArrayDataType(format) ||
           isAggregateFunctionDataType(format) || baseDataType(format) !== 'String' || typeof constants[1] !== 'string') ||
-        types.length === 3 && constants[2] !== '' && !validTimeZone(constants[2])) return undefined;
+        types.length === 3 && constants[2] !== '' && !isKnownZoneArgument(constants[2], types[2])) return undefined;
     const zone = constants[2] as string | undefined || defaultCalendarZone();
     const result = name.startsWith('parsedatetime64') ? dateTime64Type(6, zone) : dateTimeType(zone);
     if (name.endsWith('ornull') || name === 'str_to_date') return ('Nullable(' + result + ')') as DataType;
@@ -307,28 +320,26 @@ export function calendarFunctionType(
     if (types.length < 2 || types.length > 3 || dateKind(types[0]) === undefined ||
         format === undefined || isArrayDataType(format) || isAggregateFunctionDataType(format) ||
         baseDataType(format) !== 'String' || typeof constants[1] !== 'string' ||
-        types.length === 3 && !validTimeZone(constants[2])) return undefined;
+        types.length === 3 && !isKnownZoneArgument(constants[2], types[2])) return undefined;
     return nullableResult('String', types);
   }
   const fromUnix = unixPrecision(name, 'fromunixtimestamp64');
   const toUnix = unixPrecision(name, 'tounixtimestamp64');
   if (fromUnix !== undefined) {
-    if (types.length < 1 || types.length > 2 || !numericKind(types[0], true) ||
-        types.length === 2 && constants[1] !== '' && !validTimeZone(constants[1])) return undefined;
+    if (/^(?:Nullable\()?U?Int(?:128|256)/.test(types[0] ?? '')) {
+      throw new ClickHouseError('ILLEGAL_COLUMN', `Illegal column ${types[0]} of first argument of function ${name}`);
+    }
+    if (types.length === 2 && typeof constants[1] !== 'string' && (numericKind(types[0], true) || types[0] === 'Bool')) {
+      throw new ClickHouseError('ILLEGAL_COLUMN',
+        `Illegal column ${String(constants[1] ?? '')} of time zone argument of function, must be a constant string`);
+    }
+    if (types.length < 1 || types.length > 2 || !numericKind(types[0], true) && types[0]?.replace(/^Nullable\((.*)\)$/, '$1') !== 'Bool' ||
+        types.length === 2 && constants[1] !== '' && !isKnownZoneArgument(constants[1], types[1])) return undefined;
     return nullableResult(dateTime64Type(fromUnix, constants[1] as string | undefined), types);
   }
   if (toUnix !== undefined) {
     if (types.length !== 1 || dateKind(types[0]) !== 'DateTime64') return undefined;
     return nullableResult('Int64', types);
-  }
-  if (name === 'tounixtimestamp') {
-    const input = types[0];
-    const string = input !== undefined && !isArrayDataType(input) && !isAggregateFunctionDataType(input) &&
-      baseDataType(input) === 'String';
-    if (types.length < 1 || types.length > 2 || !string && dateKind(input) === undefined && !numericKind(input) ||
-        types.length === 2 && (types[1] === undefined || isArrayDataType(types[1]) ||
-          baseDataType(types[1]) !== 'String' || string && !validTimeZone(constants[1]))) return undefined;
-    return nullableResult('UInt32', types);
   }
   const arithmetic = calendarArithmetic(name);
   if (arithmetic !== undefined) {
@@ -387,7 +398,7 @@ export function calendarFunctionType(
   if ((name === 'tolastdayofmonth' || name === 'tolastdayofweek') &&
       kind !== 'DateTime' && kind !== 'DateTime64' && types.length > zoneIndex) return undefined;
   const zone = types.length > zoneIndex ? constants[zoneIndex] : undefined;
-  if (types.length > zoneIndex && !validTimeZone(zone)) return undefined;
+  if (types.length > zoneIndex && !isKnownZoneArgument(zone, types[zoneIndex])) return undefined;
   const fraction = fractionNames.get(name.slice(2));
   const fractionStart = name.startsWith('tostartof') ? fractionNames.get(name.slice('tostartof'.length)) : undefined;
   if ((name === 'tohour' || name === 'tominute' || name === 'tosecond' || fraction !== undefined ||
@@ -932,7 +943,7 @@ function dateDiff(
   const startType = types[1]!;
   const endType = types[2]!;
   const explicitZone = values.length === 4 ? values[3] : undefined;
-  if (explicitZone !== undefined && !validTimeZone(explicitZone)) throw new Error('Invalid dateDiff time zone');
+  if (explicitZone !== undefined && !isKnownZoneArgument(explicitZone)) throw new Error('Invalid dateDiff time zone');
   const startZone = explicitZone as string | undefined ?? timeZoneOf(startType);
   const endZone = explicitZone as string | undefined ?? timeZoneOf(endType);
   const start = calendarParts(values[1], startType, startZone);
@@ -1014,7 +1025,9 @@ export function evaluateCalendarFunction(
 ): unknown {
   if (values.some((value) => value === null)) return null;
   if (isBestEffortDateTime(name) || isDateTimeOrConversion(name)) {
-    const precise = name.startsWith('parsedatetime64') || name.startsWith('todatetime64');
+    // With a number of digits the other functions give DateTime64 too.
+    const digits = types[1] !== undefined && /^UInt(?:8|16|32|64)$/.test(types[1]);
+    const precise = name.startsWith('parsedatetime64') || name.startsWith('todatetime64') || digits && !/^parsedatetime32|besteffortus/.test(name);
     const precision = precise ? Number(values[1] ?? 3) as 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 : undefined;
     const zone = values[precise ? 2 : 1] as string | undefined || defaultCalendarZone();
     const value = values[0];
@@ -1059,7 +1072,7 @@ export function evaluateCalendarFunction(
   const toUnix = unixPrecision(name, 'tounixtimestamp64');
   if (fromUnix !== undefined) {
     const value = values[0];
-    if (typeof value !== 'number' && typeof value !== 'bigint') throw new Error(name + ' expects an integer');
+    if (typeof value !== 'number' && typeof value !== 'bigint' && typeof value !== 'boolean') throw new Error(name + ' expects an integer');
     return rescaleDateTime64(BigInt.asIntN(64, BigInt(value)), fromUnix, fromUnix);
   }
   if (toUnix !== undefined) {
@@ -1067,29 +1080,6 @@ export function evaluateCalendarFunction(
     const type = types[0];
     if (typeof value !== 'bigint' || type === undefined) throw new Error(name + ' expects DateTime64');
     return rescaleDateTime64(value, dateTime64PrecisionOf(type) ?? 3, toUnix);
-  }
-  if (name === 'tounixtimestamp') {
-    const value = values[0];
-    const type = types[0];
-    const kind = dateKind(type);
-    if (kind === 'Date' || kind === 'Date32') {
-      if (typeof value !== 'number') throw new Error('Invalid date');
-      return Number(BigInt.asUintN(32, BigInt(value) * 86400n));
-    }
-    if (kind === 'DateTime64') {
-      if (typeof value !== 'bigint') throw new Error('Invalid DateTime64');
-      const seconds = value / 10n ** BigInt(dateTime64PrecisionOf(type!) ?? 3);
-      if (seconds < 0n || seconds > 4294967295n) throw new Error('DateTime64 to UInt32 conversion overflow');
-      return Number(seconds);
-    }
-    if (kind === 'DateTime' && typeof value === 'number') return value;
-    if (typeof value === 'string') {
-      return parseDateTimeString(value, undefined, dateTimeMode, values[1] as string | undefined);
-    }
-    if (typeof value === 'number' || typeof value === 'bigint') {
-      return Number(BigInt.asUintN(32, typeof value === 'bigint' ? value : BigInt(Math.trunc(value))));
-    }
-    throw new Error('Invalid toUnixTimestamp value');
   }
   if (calendarArithmetic(name) !== undefined) return shiftCalendar(values[0], types[0]!, values[1], name);
   if (dateDiffNames.has(name)) return dateDiff(values, types, name === 'age');
@@ -1103,7 +1093,7 @@ export function evaluateCalendarFunction(
   const mode = weekNames.has(name) && values.length > 1 ? weekMode(values[1]) : 0;
   const zoneIndex = weekNames.has(name) ? 2 : 1;
   const explicitZone = values.length > zoneIndex ? values[zoneIndex] : undefined;
-  if (explicitZone !== undefined && !validTimeZone(explicitZone)) throw new Error('Invalid time zone for ' + name);
+  if (explicitZone !== undefined && !isKnownZoneArgument(explicitZone)) throw new Error('Invalid time zone for ' + name);
   const zone = explicitZone as string | undefined ?? timeZoneOf(type);
   const fraction = fractionNames.get(name.slice(2));
   const fractionStart = name.startsWith('tostartof') ? fractionNames.get(name.slice('tostartof'.length)) : undefined;

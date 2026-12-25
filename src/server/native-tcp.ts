@@ -1,8 +1,14 @@
-import { constants, zstdDecompressSync } from 'node:zlib';
 import { createServer, type Server, type Socket } from 'node:net';
-import { cityHash128 } from '../storage/cityhash.js';
+import { hostname } from 'node:os';
+import { describeError, SERVER_VERSION, type ErrorDescription } from '../error-classification.js';
+import { ClickHouseError } from '../error-definitions.js';
+import {
+  BLOCK_PREFIX_BYTES, compressedPayloadLength, decodeCompressedBlock, encodeCompressedBlocks,
+} from '../protocol/compressed-block.js';
+import type { QueryControl, QueryOrigin } from '../sql/query-control.js';
 import type { InsertRow } from '../storage/merge-tree.js';
 import { systemTimeZone, type DataType } from '../storage/types.js';
+import { RESULT_BLOCK_BYTES, RESULT_BLOCK_ROWS } from '../sql/result-stream.js';
 import type {
   ExternalTableInput,
   NativeTableReference,
@@ -28,6 +34,8 @@ const MIN_PROTOCOL_VERSION_WITH_PARAMETERS = 54_459;
 const SERVER_TIME_ZONE = systemTimeZone() ?? 'UTC';
 const MAX_STRING_BYTES = 64 * 1024 * 1024;
 const MAX_QUERY_SETTINGS = 65_536;
+/** A client that accepts no data for this long is given up, like with the default of the setting send_timeout. */
+const SEND_TIMEOUT_MILLISECONDS = 300_000;
 const MAX_NATIVE_TABLE_STATUS_COUNT = 100_000;
 const MAX_NATIVE_TABLE_STATUS_NAME_BYTES = 64 * 1024;
 const MIN_REVISION_WITH_CLIENT_INFO = 54_032;
@@ -43,6 +51,7 @@ const MIN_PROTOCOL_VERSION_WITH_DISTRIBUTED_DEPTH = 54_448;
 const MIN_PROTOCOL_VERSION_WITH_INITIAL_QUERY_START_TIME = 54_449;
 const MIN_PROTOCOL_VERSION_WITH_OPENTELEMETRY = 54_442;
 const MIN_REVISION_WITH_NATIVE_BLOCK_INFO = 51_903;
+const [VERSION_MAJOR = 0, VERSION_MINOR = 0, VERSION_PATCH = 0] = SERVER_VERSION.split('.').map(Number);
 const socketsByServer = new WeakMap<Server, Set<Socket>>();
 
 export interface NativeTcpServerOptions {
@@ -115,7 +124,7 @@ async function handleConnection(
   const packet = await readVarUInt(reader);
   if (packet !== 0n) throw new Error(`Expected Native Hello packet, got ${packet}`);
 
-  await readBoundedString(reader);
+  const clientName = await readBoundedString(reader);
   await readVarUInt(reader);
   await readVarUInt(reader);
   const requestedProtocolRevision = await readVarUInt(reader);
@@ -124,19 +133,31 @@ async function handleConnection(
       ? BigInt(SERVER_PROTOCOL_REVISION)
       : requestedProtocolRevision,
   );
-  const defaultDatabase = await readBoundedString(reader);
+  const connectionDatabase = await readBoundedString(reader) || 'default';
   const username = await readBoundedString(reader);
   const password = await readBoundedString(reader);
   const currentUser = username === '' ? 'default' : username;
   if (!await engine.authenticateUser(currentUser, password)) {
-    await writeSocket(socket, encodeException(516, 'AUTHENTICATION_FAILED', 'Authentication failed'));
+    await writeSocket(socket, encodeException(new ClickHouseError('AUTHENTICATION_FAILED',
+      `${currentUser}: Authentication failed: password is incorrect, or there is no user with such name`)));
     socket.end();
     return;
   }
+  if (!await engine.databaseExists(connectionDatabase)) {
+    await writeSocket(socket, encodeException(new ClickHouseError('UNKNOWN_DATABASE', `Database ${connectionDatabase} does not exist`)));
+    socket.end();
+    return;
+  }
+  const origin: QueryOrigin = {
+    interface: 'TCP', clientName,
+    ...(socket.remoteAddress === undefined ? {} : { address: socket.remoteAddress }),
+    ...(socket.remotePort === undefined ? {} : { port: socket.remotePort }),
+  };
   await writeSocket(socket, encodeHello(clientProtocolRevision));
   if (clientProtocolRevision >= MIN_PROTOCOL_VERSION_WITH_ADDENDUM) await readBoundedString(reader);
 
   while (!socket.destroyed) {
+    const defaultDatabase = engine.sessionDatabase(sessionSettings) ?? connectionDatabase;
     const packetType = await readVarUInt(reader);
     if (packetType === 4n) {
       await writeSocket(socket, encodeVarUInt(4));
@@ -149,14 +170,14 @@ async function handleConnection(
       try {
         await handleNativeTableStatus(engine, socket, reader, defaultDatabase, clientProtocolRevision);
       } catch (error) {
-        await writeSocket(socket, encodeException(62, 'PROTOCOL_ERROR', errorMessage(error)));
+        await writeSocket(socket, encodeException(error, 'UNEXPECTED_PACKET_FROM_CLIENT'));
         socket.end();
         return;
       }
       continue;
     }
     if (packetType !== 1n) {
-      await writeSocket(socket, encodeException(1002, 'UNKNOWN_PACKET', `Unsupported client packet ${packetType}`));
+      await writeSocket(socket, encodeException(new ClickHouseError('UNKNOWN_PACKET_FROM_CLIENT', `Unknown packet ${packetType} from client`)));
       socket.end();
       return;
     }
@@ -165,7 +186,7 @@ async function handleConnection(
     try {
       query = await readQuery(reader, clientProtocolRevision);
     } catch (error) {
-      await writeSocket(socket, encodeException(62, 'PROTOCOL_ERROR', errorMessage(error)));
+      await writeSocket(socket, encodeException(error, 'UNEXPECTED_PACKET_FROM_CLIENT'));
       socket.end();
       return;
     }
@@ -173,10 +194,10 @@ async function handleConnection(
     let inputSchema: { readonly columns: readonly string[]; readonly columnTypes: readonly DataType[] } | undefined;
     if (/^\s*INSERT\b/i.test(query.sql) && /\bSELECT\b/i.test(query.sql) && /\binput\s*\(/i.test(query.sql)) {
       try {
-        inputSchema = await engine.prepareNativeInput(query.sql, defaultDatabase || 'default', currentUser,
+        inputSchema = await engine.prepareNativeInput(query.sql, defaultDatabase, currentUser,
           query.parameters, sessionSettings);
       } catch (error) {
-        await writeSocket(socket, encodeException(62, 'DB::Exception', errorMessage(error)));
+        await writeSocket(socket, encodeException(error));
         socket.end();
         return;
       }
@@ -188,6 +209,7 @@ async function handleConnection(
           socket,
           reader,
           query,
+          origin,
           defaultDatabase,
           currentUser,
           sessionSettings,
@@ -195,7 +217,7 @@ async function handleConnection(
           inputSchema,
         );
       } catch (error) {
-        await writeSocket(socket, encodeException(62, 'DB::Exception', errorMessage(error)));
+        await writeSocket(socket, encodeException(error));
         socket.end();
         return;
       }
@@ -206,32 +228,70 @@ async function handleConnection(
     try {
       externalTables = await readExternalTables(reader, query.compression, clientProtocolRevision);
     } catch (error) {
-      await writeSocket(socket, encodeException(62, 'PROTOCOL_ERROR', errorMessage(error)));
+      await writeSocket(socket, encodeException(error, 'UNEXPECTED_PACKET_FROM_CLIENT'));
       socket.end();
       return;
     }
 
     try {
-      const result = await engine.execute(query.sql, {
-        defaultDatabase: defaultDatabase || 'default',
+      const result = await runCancellable(reader, (onStart) => engine.execute(query.sql, {
+        queryId: query.queryId, origin, onStart, defaultDatabase,
         nativeOutput: true,
         currentUser,
         externalTables,
         querySettings: query.settings,
         queryParameters: query.parameters,
         sessionSettings,
-      });
-      if (result.kind === 'rows') {
+        resultStream: {
+          rows: RESULT_BLOCK_ROWS, bytes: RESULT_BLOCK_BYTES, allowsEndless: true, accepts: () => true,
+          write: (part) => writeNativeData(socket, part, query.compression, clientProtocolRevision, true),
+        },
+      }));
+      if (result?.kind === 'rows') {
         await writeNativeProgress(socket, result, clientProtocolRevision);
         await writeNativeData(socket, result, query.compression, clientProtocolRevision, true);
+        await writeSocket(socket, encodeProfileInfo(result));
       }
       await writeSocket(socket, encodeVarUInt(5));
     } catch (error) {
-      await writeSocket(socket, encodeException(62, 'DB::Exception', errorMessage(error)));
+      await writeSocket(socket, encodeException(error));
     }
   }
 
   reader.close();
+}
+
+/** Runs a query while it watches the connection. Returns nothing when the client has cancelled the query. */
+async function runCancellable(
+  reader: SocketByteReader, execute: (onStart: (query: QueryControl) => void) => Promise<QueryResult>,
+): Promise<QueryResult | undefined> {
+  let running = true;
+  let cancelled = false;
+  let control: QueryControl | undefined;
+  const cancel = (): void => {
+    if (!running) return;
+    cancelled = true;
+    control?.cancel();
+  };
+  // The next packet is only looked at. Whoever reads after this query will get it.
+  void reader.peekByte().then((packet) => {
+    if (running && packet === 3) {
+      reader.skipByte();
+      cancel();
+    }
+  }, cancel);
+  try {
+    const result = await execute((query) => {
+      control = query;
+      if (cancelled) query.cancel();
+    });
+    return cancelled ? undefined : result;
+  } catch (error) {
+    if (cancelled) return undefined;
+    throw error;
+  } finally {
+    running = false;
+  }
 }
 
 async function readQuery(reader: SocketByteReader, clientProtocolRevision: number): Promise<NativeQuery> {
@@ -327,7 +387,7 @@ async function handleNativeTableStatus(
   if (count > BigInt(MAX_NATIVE_TABLE_STATUS_COUNT)) {
     throw new Error(`Native table status request exceeds ${MAX_NATIVE_TABLE_STATUS_COUNT} tables`);
   }
-  const defaultDatabaseName = defaultDatabase || 'default';
+  const defaultDatabaseName = defaultDatabase;
   const requestedTables: NativeTableReference[] = [];
   for (let index = 0; index < Number(count); index += 1) {
     const requestedDatabase = await readBoundedString(reader, MAX_NATIVE_TABLE_STATUS_NAME_BYTES);
@@ -393,7 +453,7 @@ async function readExternalTables(
     } catch (error) {
       throw new Error(`External table ${tableName}: ${errorMessage(error)}`);
     }
-    existing.rows.push(...block.rows);
+    for (const row of block.rows) existing.rows.push(row);
   }
 }
 
@@ -402,6 +462,7 @@ async function handleNativeInsert(
   socket: Socket,
   reader: SocketByteReader,
   query: NativeQuery,
+  origin: QueryOrigin,
   defaultDatabase: string,
   currentUser: string,
   sessionSettings: Map<string, string>,
@@ -414,7 +475,7 @@ async function handleNativeInsert(
   }
   const schema = inputSchema ?? await engine.prepareNativeInsert(
     query.sql,
-    defaultDatabase || 'default',
+    defaultDatabase,
     currentUser,
     query.parameters,
     sessionSettings,
@@ -440,16 +501,13 @@ async function handleNativeInsert(
     const block = await decodeNativeBlock(blockReader, clientProtocolRevision);
     if (block.columns.length === 0 && block.rows.length === 0) break;
     validateNativeInsertBlock(block, schema.columns, schema.columnTypes);
-    rows.push(...normalizeNativeInsertRows(block, schema.columns, schema.columnTypes));
+    for (const row of normalizeNativeInsertRows(block, schema.columns, schema.columnTypes)) rows.push(row);
   }
 
-  const result = inputSchema === undefined
-    ? await engine.executeNativeInsert(query.sql, rows, defaultDatabase || 'default', currentUser,
-      query.settings, query.parameters, sessionSettings)
-    : await engine.execute(query.sql, {
-      inputRows: rows, defaultDatabase: defaultDatabase || 'default', currentUser, nativeOutput: true,
-      querySettings: query.settings, queryParameters: query.parameters, sessionSettings,
-    });
+  const result = await engine.execute(query.sql, {
+    inputRows: rows, defaultDatabase, currentUser, nativeOutput: true, queryId: query.queryId, origin,
+    querySettings: query.settings, queryParameters: query.parameters, sessionSettings,
+  });
   if (result.kind === 'rows') {
     await writeNativeProgress(socket, result, clientProtocolRevision);
     await writeNativeData(socket, result, query.compression, clientProtocolRevision, true);
@@ -501,7 +559,7 @@ async function writeNativeBlock(
     protocolRevision: clientProtocolRevision,
     preserveDateTimeTimeZone,
   });
-  const payload = compressed ? encodeCompressedFrame(block) : block;
+  const payload = compressed ? encodeCompressedBlocks(block, 'lz4') : block;
   await writeSocket(socket, Buffer.concat([encodeVarUInt(packetType), encodeNativeString(''), payload]));
 }
 
@@ -509,20 +567,29 @@ function encodeHello(clientProtocolRevision: number): Buffer {
   const chunks = [
     encodeVarUInt(0),
     encodeNativeString('ClickHouse'),
-    encodeVarUInt(25),
-    encodeVarUInt(1),
+    encodeVarUInt(VERSION_MAJOR),
+    encodeVarUInt(VERSION_MINOR),
     encodeVarUInt(SERVER_PROTOCOL_REVISION),
   ];
   if (clientProtocolRevision >= MIN_REVISION_WITH_SERVER_TIME_ZONE) {
     chunks.push(encodeNativeString(SERVER_TIME_ZONE));
   }
   if (clientProtocolRevision >= MIN_REVISION_WITH_SERVER_DISPLAY_NAME) {
-    chunks.push(encodeNativeString('ClickHouse'));
+    chunks.push(encodeNativeString(hostname()));
   }
   if (clientProtocolRevision >= MIN_REVISION_WITH_VERSION_PATCH) {
-    chunks.push(encodeVarUInt(0));
+    chunks.push(encodeVarUInt(VERSION_PATCH));
   }
   return Buffer.concat(chunks);
+}
+
+/** Reports the size of a result, and how many rows it would have without LIMIT. */
+function encodeProfileInfo(result: QueryResult): Buffer {
+  const rows = result.rows.length + (result.rowsStreamed ?? 0);
+  return Buffer.concat([
+    encodeVarUInt(6), encodeVarUInt(rows), encodeVarUInt(rows === 0 ? 0 : 1), encodeVarUInt(result.statistics?.bytesRead ?? 0),
+    Buffer.from([0]), encodeVarUInt(rows), Buffer.from([1]),
+  ]);
 }
 
 async function writeNativeProgress(
@@ -545,94 +612,19 @@ async function writeNativeProgress(
   await writeSocket(socket, Buffer.concat(chunks));
 }
 
-function encodeException(code: number, name: string, message: string): Buffer {
-  const fixedCode = Buffer.allocUnsafe(4);
-  fixedCode.writeInt32LE(code);
+function encodeException(error: unknown, fallback?: ErrorDescription['name']): Buffer {
+  const description = describeError(fallback === undefined || error instanceof ClickHouseError ? error
+    : new ClickHouseError(fallback, errorMessage(error)));
+  const code = Buffer.allocUnsafe(4);
+  code.writeInt32LE(description.code);
   return Buffer.concat([
     encodeVarUInt(2),
-    fixedCode,
-    encodeNativeString(name),
-    encodeNativeString(message),
+    code,
+    encodeNativeString('DB::Exception'),
+    encodeNativeString(`DB::Exception: ${description.message}`),
     encodeNativeString(''),
     Buffer.from([0]),
   ]);
-}
-
-function encodeCompressedFrame(data: Buffer): Buffer {
-  const compressedData = encodeLz4Block(data);
-  const compressedSize = compressedData.byteLength + 9;
-  if (compressedSize > 0xffff_ffff || data.byteLength > 0xffff_ffff) {
-    throw new Error('Native compressed block exceeds the ClickHouse size limit');
-  }
-  const header = Buffer.allocUnsafe(9);
-  header.writeUInt8(0x82, 0);
-  header.writeUInt32LE(compressedSize, 1);
-  header.writeUInt32LE(data.byteLength, 5);
-  const frame = Buffer.concat([header, compressedData]);
-  return Buffer.concat([cityHash128(frame), frame]);
-}
-
-function encodeLz4Block(data: Buffer): Buffer {
-  const chunks: Buffer[] = [];
-  const firstLength = Math.min(data.byteLength, 15);
-  const token = Buffer.from([firstLength << 4]);
-  chunks.push(token);
-  if (data.byteLength >= 15) {
-    let remaining = data.byteLength - 15;
-    while (remaining >= 255) {
-      chunks.push(Buffer.from([255]));
-      remaining -= 255;
-    }
-    chunks.push(Buffer.from([remaining]));
-  }
-  chunks.push(data);
-  return Buffer.concat(chunks);
-}
-
-function decodeLz4Block(data: Buffer, expectedSize: number): Buffer {
-  const output = Buffer.allocUnsafe(expectedSize);
-  let inputOffset = 0;
-  let outputOffset = 0;
-  while (inputOffset < data.byteLength) {
-    const token = data.readUInt8(inputOffset++);
-    let literalLength = token >> 4;
-    if (literalLength === 15) {
-      let extension: number;
-      do {
-        if (inputOffset >= data.byteLength) throw new Error('Invalid Native LZ4 literal length');
-        extension = data.readUInt8(inputOffset++);
-        literalLength += extension;
-      } while (extension === 255);
-    }
-    if (inputOffset + literalLength > data.byteLength || outputOffset + literalLength > expectedSize) {
-      throw new Error('Invalid Native LZ4 literal block');
-    }
-    data.copy(output, outputOffset, inputOffset, inputOffset + literalLength);
-    inputOffset += literalLength;
-    outputOffset += literalLength;
-    if (inputOffset === data.byteLength) break;
-    if (inputOffset + 2 > data.byteLength) throw new Error('Invalid Native LZ4 match offset');
-    const matchOffset = data.readUInt16LE(inputOffset);
-    inputOffset += 2;
-    if (matchOffset === 0 || matchOffset > outputOffset) throw new Error('Invalid Native LZ4 match offset');
-    let matchLength = token & 0x0f;
-    if (matchLength === 15) {
-      let extension: number;
-      do {
-        if (inputOffset >= data.byteLength) throw new Error('Invalid Native LZ4 match length');
-        extension = data.readUInt8(inputOffset++);
-        matchLength += extension;
-      } while (extension === 255);
-    }
-    matchLength += 4;
-    if (outputOffset + matchLength > expectedSize) throw new Error('Native LZ4 output exceeds its declared size');
-    for (let index = 0; index < matchLength; index += 1) {
-      output[outputOffset + index] = output[outputOffset - matchOffset + index]!;
-    }
-    outputOffset += matchLength;
-  }
-  if (outputOffset !== expectedSize) throw new Error(`Native LZ4 block decoded ${outputOffset} bytes; expected ${expectedSize}`);
-  return output;
 }
 
 function errorMessage(error: unknown): string {
@@ -648,39 +640,80 @@ async function readBoundedString(reader: NativeBlockReader, maxBytes = MAX_STRIN
 async function writeSocket(socket: Socket, data: Buffer): Promise<void> {
   if (socket.destroyed) throw new Error('Native client disconnected');
   await new Promise<void>((resolve, reject) => {
-    socket.write(data, (error) => error == null ? resolve() : reject(error));
+    const timer = setTimeout(() => { socket.destroy(); }, SEND_TIMEOUT_MILLISECONDS);
+    socket.write(data, (error) => {
+      clearTimeout(timer);
+      if (error == null) resolve();
+      else reject(error);
+    });
   });
 }
 
 class SocketByteReader implements NativeBlockReader {
   private readonly iterator: AsyncIterator<Buffer | string>;
-  private buffered: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+  private readonly chunks: Buffer[] = [];
+  private available = 0;
+  private pending: Promise<void> | undefined;
   private closed = false;
 
   constructor(socket: Socket) {
     this.iterator = socket[Symbol.asyncIterator]();
   }
 
+  peekBytes(): Buffer { return this.chunks.length === 1 ? this.chunks[0]! : Buffer.concat(this.chunks); }
+
   async readBytes(length: number): Promise<Buffer> {
     if (this.closed) throw new Error('Native connection reader is closed');
     if (!Number.isSafeInteger(length) || length < 0 || length > MAX_STRING_BYTES) {
       throw new Error(`Invalid Native read length ${length}`);
     }
-    while (this.buffered.byteLength < length) {
-      const next = await this.iterator.next();
-      if (next.done) throw new Error('Native client disconnected');
-      const chunk = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value);
-      this.buffered = this.buffered.byteLength === 0
-        ? chunk
-        : Buffer.concat([this.buffered, chunk], this.buffered.byteLength + chunk.byteLength);
+    while (this.available < length) await this.receive();
+    this.available -= length;
+    const first = this.chunks[0];
+    if (length === 0 || first === undefined) return Buffer.alloc(0);
+    if (first.byteLength > length) {
+      this.chunks[0] = first.subarray(length);
+      return first.subarray(0, length);
     }
-    const value = this.buffered.subarray(0, length);
-    this.buffered = this.buffered.subarray(length);
-    return value;
+    const parts: Buffer[] = [];
+    for (let missing = length; missing > 0;) {
+      const chunk = this.chunks[0]!;
+      if (chunk.byteLength <= missing) this.chunks.shift();
+      else this.chunks[0] = chunk.subarray(missing);
+      parts.push(chunk.subarray(0, missing));
+      missing -= Math.min(chunk.byteLength, missing);
+    }
+    return parts.length === 1 ? parts[0]! : Buffer.concat(parts, length);
+  }
+
+  /** Waits for the next byte and leaves it where it is. */
+  async peekByte(): Promise<number> {
+    while (this.available === 0) await this.receive();
+    return this.chunks[0]![0]!;
+  }
+
+  skipByte(): void {
+    const first = this.chunks[0]!;
+    this.available -= 1;
+    if (first.byteLength === 1) this.chunks.shift();
+    else this.chunks[0] = first.subarray(1);
   }
 
   close(): void {
     this.closed = true;
+  }
+
+  /** Waits for more data. Several callers can wait for the same data. */
+  private receive(): Promise<void> {
+    this.pending ??= this.iterator.next().then((next) => {
+      this.pending = undefined;
+      if (next.done === true) throw new Error('Native client disconnected');
+      const chunk = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value);
+      if (chunk.byteLength === 0) return;
+      this.chunks.push(chunk);
+      this.available += chunk.byteLength;
+    });
+    return this.pending;
   }
 }
 
@@ -688,6 +721,8 @@ class CompressedDataReader implements NativeBlockReader {
   private buffered: Buffer<ArrayBufferLike> = Buffer.alloc(0);
 
   constructor(private readonly source: SocketByteReader) {}
+
+  peekBytes(): Buffer { return this.buffered; }
 
   async readBytes(length: number): Promise<Buffer> {
     if (!Number.isSafeInteger(length) || length < 0 || length > MAX_STRING_BYTES) {
@@ -700,30 +735,9 @@ class CompressedDataReader implements NativeBlockReader {
   }
 
   private async readFrame(): Promise<void> {
-    const prefix = await this.source.readBytes(25);
-    const header = prefix.subarray(16);
-    const compressedSize = header.readUInt32LE(1);
-    const uncompressedSize = header.readUInt32LE(5);
-    if (compressedSize < 9 || compressedSize > MAX_STRING_BYTES || uncompressedSize > MAX_STRING_BYTES) {
-      throw new Error('Invalid Native compressed block sizes');
-    }
-    const payload = await this.source.readBytes(compressedSize - 9);
-    const frame = Buffer.concat([header, payload]);
-    if (!prefix.subarray(0, 16).equals(cityHash128(frame))) {
-      throw new Error('Native compressed block checksum does not match');
-    }
-    const method = header.readUInt8(0);
-    let decoded: Buffer;
-    if (method === 0x02) decoded = payload;
-    else if (method === 0x82) decoded = decodeLz4Block(payload, uncompressedSize);
-    else if (method === 0x90) decoded = zstdDecompressSync(payload, {
-      maxOutputLength: Math.max(1, uncompressedSize),
-      params: { [constants.ZSTD_d_windowLogMax]: 26 },
-    });
-    else throw new Error(`Unsupported Native compression method 0x${method.toString(16)}`);
-    if (decoded.byteLength !== uncompressedSize) {
-      throw new Error(`Native compressed block decoded ${decoded.byteLength} bytes; expected ${uncompressedSize}`);
-    }
+    const prefix = await this.source.readBytes(BLOCK_PREFIX_BYTES);
+    const payload = await this.source.readBytes(compressedPayloadLength(prefix, MAX_STRING_BYTES));
+    const decoded = decodeCompressedBlock(prefix, payload);
     this.buffered = this.buffered.byteLength === 0
       ? decoded
       : Buffer.concat([this.buffered, decoded], this.buffered.byteLength + decoded.byteLength);

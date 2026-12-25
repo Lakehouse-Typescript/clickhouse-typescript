@@ -1,11 +1,15 @@
 import { resolve } from 'node:path';
 import { hostname } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import { loadClickHouseConfiguration } from './distributed/clusters.js';
 import { ClickHouseEngine } from './sql/engine.js';
+import { lockDataDirectory } from './server/data-directory-lock.js';
 import { closeHttpServer, createHttpServer, listenHttpServer } from './server/http.js';
 import { closeNativeTcpServer, createNativeTcpServer, listenNativeTcpServer } from './server/native-tcp.js';
 import { MergeTreeStore } from './storage/merge-tree.js';
 
+/** The time that running queries get after a signal to stop, as `shutdown_wait_unfinished` of ClickHouse. */
+const SHUTDOWN_WAIT_MS = 5_000;
 const root = resolve(process.env.CLICKHOUSE_DATA_DIR ?? './data');
 const httpHost = process.env.CLICKHOUSE_HTTP_HOST ?? '127.0.0.1';
 const httpPort = parsePort(process.env.CLICKHOUSE_HTTP_PORT ?? '8123', 'HTTP');
@@ -20,6 +24,7 @@ const japaneseDictionaryPath = process.env.CLICKHOUSE_JAPANESE_DICTIONARY_PATH;
 const store = new MergeTreeStore(root, { oldPartsLifetimeSeconds,
   ...(japaneseDictionaryPath === undefined ? {} : { japaneseDictionaryPath }),
 });
+process.once('exit', lockDataDirectory(root));
 await store.open();
 const configuration = await loadClickHouseConfiguration(process.env.CLICKHOUSE_CONFIG);
 const userFilesPath = process.env.CLICKHOUSE_USER_FILES_PATH;
@@ -45,7 +50,10 @@ process.stdout.write(`ClickHouse HTTP server listening on http://${httpHost}:${h
 process.stdout.write(`ClickHouse Native TCP server listening on ${tcpHost}:${tcpPort}\n`);
 
 const shutdown = async () => {
-  await Promise.all([closeHttpServer(httpServer), closeNativeTcpServer(tcpServer), engine.closeReplication()]);
+  const servers = Promise.all([closeHttpServer(httpServer), closeNativeTcpServer(tcpServer)]);
+  // Running queries can still need the other replicas.
+  await Promise.race([servers, delay(SHUTDOWN_WAIT_MS, undefined, { ref: false })]);
+  await Promise.all([servers, engine.closeReplication()]);
 };
 process.once('SIGINT', () => void shutdown());
 process.once('SIGTERM', () => void shutdown());

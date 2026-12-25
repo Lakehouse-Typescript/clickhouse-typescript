@@ -55,7 +55,7 @@ test('merge combines schemas, defaults, virtual columns and database patterns', 
     })).rows, [{ a: 'other', b: 'other', c: 'other', d: 'other' }]);
     assert.deepEqual((await engine.execute("SELECT id FROM merge(other, '^events_')")).rows, [{ id: 4 }]);
     await assert.rejects(() => engine.execute("SELECT * FROM merge('missing', '^events_')"), /does not exist/);
-    await assert.rejects(() => engine.execute("SELECT * FROM merge('^missing$')"), /No tables match/);
+    await assert.rejects(() => engine.execute("SELECT * FROM merge('^missing$')"), /There are no tables satisfied provided regexp/);
     await assert.rejects(() => engine.execute("SELECT * FROM merge('(?=events)')"), /regular expression/);
     await assert.rejects(() => engine.execute("INSERT INTO FUNCTION merge('^events_') VALUES (1)"));
   });
@@ -149,9 +149,9 @@ test('persisted Merge tables keep their schema and read matching tables dynamica
     await engine.execute('CREATE TABLE not_yet (id UInt8) ENGINE=Memory');
     await engine.execute('INSERT INTO not_yet VALUES (7)');
     assert.deepEqual((await engine.execute('SELECT id FROM empty_merge')).rows, [{ id: 7 }]);
-    await assert.rejects(() => engine.execute("CREATE TABLE missing_merge ENGINE=Merge('default', '^no_match$')"), /explicit structure/);
+    await assert.rejects(() => engine.execute("CREATE TABLE missing_merge ENGINE=Merge('default', '^no_match$')"), /must specify table structure manually/);
     await assert.rejects(() => engine.execute('INSERT INTO combined (id) VALUES (1)'), /write is not supported/);
-    await assert.rejects(() => engine.execute('TRUNCATE TABLE combined'), /TRUNCATE/);
+    await assert.rejects(() => engine.execute('TRUNCATE TABLE combined'), /Truncate is not supported by storage Merge/);
     await assert.rejects(() => engine.execute('OPTIMIZE TABLE combined FINAL'), /not supported/);
   });
 });

@@ -277,7 +277,7 @@ test('replica queues, log pulls, fetches, and sends can be controlled independen
     await assert.rejects(b.engine.execute('SYSTEM SYNC REPLICA altered_ttl', timeout(0)), /timed out/);
     await b.engine.execute('SYSTEM START REPLICATION QUEUES altered_ttl');
     await b.engine.execute('SYSTEM SYNC REPLICA altered_ttl', timeout(10));
-    assert.match((await b.engine.execute('SHOW CREATE TABLE altered_ttl')).rows[0].statement, /TTL d \+ INTERVAL 1 YEAR/);
+    assert.match((await b.engine.execute('SHOW CREATE TABLE altered_ttl')).rows[0].statement, /TTL d \+ toIntervalYear\(1\)/);
     const alteredMutations = async (replica) => (await replica.engine.execute(
       "SELECT is_done FROM system.mutations WHERE table='altered_ttl'",
     )).rows;
@@ -288,7 +288,7 @@ test('replica queues, log pulls, fetches, and sends can be controlled independen
     assert.deepEqual(await alteredMutations(b), []);
     await b.engine.execute('SYSTEM START REPLICATION QUEUES altered_ttl');
     await b.engine.execute('SYSTEM SYNC REPLICA altered_ttl', timeout(10));
-    assert.match((await b.engine.execute('SHOW CREATE TABLE altered_ttl')).rows[0].statement, /TTL d DELETE/);
+    assert.match((await b.engine.execute('SHOW CREATE TABLE altered_ttl')).rows[0].statement, /TTL d\n/);
     await waitFor(async () => (await alteredMutations(b))[0]?.is_done === 0);
 
     for (const [name, replica] of [['a', a], ['b', b]]) {
@@ -388,6 +388,8 @@ test('replica queues, log pulls, fetches, and sends can be controlled independen
     for (const id of [1, 2, 3]) await a.engine.execute(`INSERT INTO partial_rows VALUES (${id},10)`);
     for (const replica of [a, b]) await replica.engine.execute('SYSTEM SYNC REPLICA partial_rows', timeout(10));
     const writeActiveParts = a.store.writeActiveParts.bind(a.store);
+    // As if the parts were large: small ones are rewritten in one step.
+    a.store.mutationBatch = async (_metadata, names) => names.slice(0, 1);
     let paused = false;
     a.store.writeActiveParts = async (...args) => {
       await writeActiveParts(...args);
@@ -422,7 +424,31 @@ test('replica queues, log pulls, fetches, and sends can be controlled independen
       }
     } finally {
       a.store.writeActiveParts = writeActiveParts;
+      delete a.store.mutationBatch;
     }
+
+    for (const [name, replica] of [['a', a], ['b', b]]) {
+      await replica.engine.execute('CREATE TABLE batched_rows (id UInt64, v UInt64) ' +
+        `ENGINE=ReplicatedMergeTree('/controls-test/batched_rows','${name}') ORDER BY id`);
+      await replica.engine.execute('SYSTEM STOP MERGES batched_rows');
+    }
+    await b.engine.execute('SYSTEM STOP REPLICATION QUEUES batched_rows');
+    for (const id of [1, 2, 3, 4, 5]) await a.engine.execute(`INSERT INTO batched_rows VALUES (${id},10)`);
+    // An insert does not wait for the parts of other replicas.
+    await b.engine.execute('INSERT INTO batched_rows VALUES (6,10)');
+    assert.equal((await b.engine.execute('SELECT count() AS n FROM batched_rows')).rows[0].n, 1n);
+    await b.engine.execute('SYSTEM START REPLICATION QUEUES batched_rows');
+    await a.engine.execute('ALTER TABLE batched_rows UPDATE v=v+id WHERE 1');
+    for (const replica of [a, b]) await replica.engine.execute('SYSTEM START MERGES batched_rows');
+    await b.engine.execute('ALTER TABLE batched_rows UPDATE v=v WHERE 0 SETTINGS mutations_sync=2');
+    for (const replica of [a, b]) {
+      assert.deepEqual((await replica.engine.execute('SELECT id,v FROM batched_rows ORDER BY id')).rows.map((row) => row.v),
+        [11n, 12n, 13n, 14n, 15n, 16n]);
+    }
+    const batchedLog = await Promise.all((await observer.getChildren('/controls-test/batched_rows/log')).map(async (name) =>
+      JSON.parse((await observer.getData(`/controls-test/batched_rows/log/${name}`)).data.toString('utf8'))));
+    const rewritten = batchedLog.filter((entry) => entry.kind === 'mutation').map((entry) => entry.replacedParts.length);
+    assert.ok(rewritten.length <= 4 && rewritten[0] >= 5, `parts per step: ${rewritten.join()}`);
 
     for (const [name, replica] of [['a', a], ['b', b]]) {
       await replica.engine.execute('CREATE TABLE shutdown_fetch (id UInt64) ' +
@@ -486,7 +512,7 @@ test('replica queues, log pulls, fetches, and sends can be controlled independen
     assert.deepEqual(await alteredIds(reopened), [2n]);
     await reopened.engine.execute('ALTER TABLE altered_ttl MODIFY TTL d + INTERVAL 1 YEAR SETTINGS mutations_sync=1');
     await b.engine.execute('SYSTEM SYNC REPLICA altered_ttl', timeout(10));
-    assert.match((await b.engine.execute('SHOW CREATE TABLE altered_ttl')).rows[0].statement, /TTL d \+ INTERVAL 1 YEAR/);
+    assert.match((await b.engine.execute('SHOW CREATE TABLE altered_ttl')).rows[0].statement, /TTL d \+ toIntervalYear\(1\)/);
     assert.equal((await observer.getChildren('/controls-test/table/replicas/a/queue')).length, 0);
     await closeHttpServer(b.server);
     await b.engine.closeReplication();

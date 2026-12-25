@@ -1,0 +1,55 @@
+# esperanto
+group vowel aeiou
+group aou aou
+group digit 0123456789
+among 0 14: ""
+among 0 13: -
+among 0 1: cx
+among 0 2: gx
+among 0 3: hx
+among 0 4: jx
+among 0 12: q w x y
+among 0 5: sx
+among 0 6: ux
+among 0 7: á
+among 0 8: é
+among 0 9: í
+among 0 10: ó
+among 0 11: ú
+among 1 -1: as i is os u us
+among 2 -1: ci gi hi li ili ŝli mi ni oni ri si vi ivi ĝi ŝi iŝi malŝi
+among 3 -1: amb bald malbald morg postmorg adi hodi ank ĉirk tutĉirk presk almen apen hier antaŭhier malgr ankor kontr anstat
+among 3 -1: kvaz
+among 4 -1: aliu unu
+among 5 -1: aha haha haleluja hola hosana maltra hura ĥaĥa ekde elde disde ehe maltre dirlididi malpli malĉi malkaj amen tamen
+among 5 -1: oho maltro minus uhu muu
+among 6 -1: tri du unu
+among 7 -1: dek cent
+among 8 -1: k kelk nen t mult samt ĉ
+among 9 -1: a e i aj oj an en ajn ojn on o as is os us u
+among 9 1: j n jn
+canonical_form: foreign=0 loop{v1=c @0{bra=c x=find(0) ket=c if x==1 set("ĉ") else if x==2 set("ĝ") else if x==3 set("ĥ") else
+  if x==4 set("ĵ") else if x==5 set("ŝ") else if x==6 set("ŭ") else if x==7 {set("a") foreign=1} else if x==8 {set("e")
+  foreign=1} else if x==9 {set("i") foreign=1} else if x==10 {set("o") foreign=1} else if x==11 {set("u") foreign=1} else if
+  x==12 foreign=1 else if x==13 foreign=0 else {if c>=end @0 c=c+1} next} c=v1 break} is !foreign
+initial_apostrophe: bra=c if !eq("'") fail ket=c if !eq("st") fail if find(1)==0 fail if c<end fail set("e") done
+pronoun: ket=c v1=end-c @0{if !eqb("n") {c=end-v1 @0}} bra=c if findb(2)==0 fail loop{@0{if c>begin @0 break} if !eqb("-") fail
+  break} del() done
+final_apostrophe: ket=c if !eqb("'") fail bra=c loop{v1=end-c @0{if !eqb("l") @0 if c>begin @0 set("a") break} c=end-v1 @0{if
+  !eqb("un") @0 if c>begin @0 set("u") break} c=end-v1 @0{if findb(3)==0 @0 loop{@1{if c>begin @1 break} if !eqb("-") @0 break}
+  set("aŭ") break} c=end-v1 set("o") break} done
+ujn_suffix: ket=c v1=end-c @0{if !eqb("n") {c=end-v1 @0}} v2=end-c @0{if !eqb("j") {c=end-v2 @0}} bra=c if findb(4)==0 fail
+  loop{@0{if c>begin @0 break} if !eqb("-") fail break} del() done
+uninflected: if findb(5)==0 fail loop{@0{if c>begin @0 break} if !eqb("-") fail break} done
+merged_numeral: if findb(6)==0 fail is findb(7)!=0
+correlative: ket=c bra=c v1=end-c loop{v2=end-c @0{v3=end-c @1{if !eqb("n") {c=end-v3 @1}} bra=c if !eqb("e") @0 break} c=end-v2
+  v4=end-c @0{if !eqb("n") {c=end-v4 @0}} v5=end-c @0{if !eqb("j") {c=end-v5 @0}} bra=c if !inb(aou) fail break} if !eqb("i")
+  fail v6=end-c @0{if findb(8)==0 {c=end-v6 @0}} loop{@0{if c>begin @0 break} if !eqb("-") fail break} c=end-v1 del() done
+long_word: loop{v1=end-c @0{repeat 2 {if !gooutb(vowel) @0 c=c-1} break} c=end-v1 @0{loop{@1{if !eqb("-") @1 break} if c<=begin
+  @0 c=c-1} if c<=begin @0 c=c-1 break} c=end-v1 if !gooutb(digit) fail c=c-1 break} done
+standard_suffix: ket=c x=findb(9) if x==0 fail if x==1 {v1=end-c loop{@0{if !eqb("-") @0 break} if !inb(digit) fail break}
+  c=end-v1} v2=end-c @0{if !eqb("-") {c=end-v2 @0}} bra=c del() done
+stem: v1=c if !canonical_form() fail c=v1 v2=c initial_apostrophe() c=v2 begin=c c=end v3=end-c @0{if !pronoun() @0 fail}
+  c=end-v3 v4=end-c final_apostrophe() c=end-v4 v5=end-c @0{if !correlative() @0 fail} c=end-v5 v6=end-c @0{if !uninflected() @0
+  fail} c=end-v6 v7=end-c @0{if !merged_numeral() @0 fail} c=end-v7 v8=end-c @0{if !ujn_suffix() @0 fail} c=end-v8 v9=end-c if
+  !long_word() fail c=end-v9 if !standard_suffix() fail c=begin done

@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { bfloat16Bits, bfloat16Value } from './bfloat16.js';
 import { cityHash128 } from './cityhash.js';
@@ -67,6 +68,8 @@ export interface EncodedColumn {
   readonly data: Buffer;
   readonly marks: readonly ColumnMark[];
   readonly nullMap?: Buffer;
+  /** The column before compression, only when the caller asked for it. */
+  readonly uncompressedData?: Buffer;
 }
 
 const FIXED_WIDTH: Partial<Record<BaseDataType, number>> = {
@@ -112,6 +115,7 @@ export function encodeColumn(
   indexGranularity: number,
   compression: CompressionCodec = { method: 'NONE' },
   storageFormat: ColumnStorageFormat = 'clickhouse',
+  keepUncompressed = false,
 ): EncodedColumn {
   const storedType = simpleAggregateFunctionInfo(type)?.argumentType ?? type;
   const chunks: Buffer[] = [];
@@ -120,58 +124,161 @@ export function encodeColumn(
   const lowCardinality = isLowCardinalityDataType(storedType);
   const nullMap = nullable ? Buffer.alloc(values.length) : undefined;
   const valueType = nullable ? storedType.slice('Nullable('.length, -1) as DataType : storedType;
+  const storedDefault = nullable ? defaultValue(valueType) : undefined;
+  const native = storageFormat === 'native';
+  const uncompressed: Buffer[] = [];
   let byteOffset = 0;
-  let granuleChunks: Buffer[] = [];
-  const granuleValues = createFloatBitArray<ColumnValue>();
-  let granuleSize = 0;
 
-  for (let row = 0; row < values.length; row += 1) {
-    if (row % indexGranularity === 0) {
-      marks.push({ row, offset: byteOffset });
-    }
-
-    const value = values[row];
-    if (value === undefined) {
-      throw new Error(`Missing value at row ${row} while encoding ${type}`);
-    }
-    if (value === null) {
-      if (nullMap === undefined && valueType !== 'Nothing' && !isVariantDataType(valueType) &&
-          !(lowCardinality && isNullableValueType(type))) {
-        throw new Error(`NULL value in non-nullable ${type} column at row ${row}`);
+  for (let start = 0; start < values.length; start += indexGranularity) {
+    const end = Math.min(start + indexGranularity, values.length);
+    marks.push({ row: start, offset: byteOffset });
+    const granule: ColumnValue[] = createFloatBitArray<ColumnValue>();
+    for (let row = start; row < end; row += 1) {
+      const value = values[row];
+      if (value === undefined) {
+        throw new Error(`Missing value at row ${row} while encoding ${type}`);
       }
-      if (nullMap !== undefined) nullMap[row] = 1;
+      if (value === null) {
+        if (nullMap === undefined && valueType !== 'Nothing' && !isVariantDataType(valueType) &&
+            !(lowCardinality && isNullableValueType(type))) {
+          throw new Error(`NULL value in non-nullable ${type} column at row ${row}`);
+        }
+        if (nullMap !== undefined) nullMap[row] = 1;
+        granule.push(storedDefault ?? null);
+      } else {
+        granule.push(value);
+      }
     }
-
-    if (lowCardinality) {
-      granuleValues.push(value);
-    } else {
-      const chunk = encodeValue(valueType, value ?? defaultValue(valueType), storageFormat === 'native');
-      granuleChunks.push(chunk);
-      granuleSize += chunk.byteLength;
-    }
-
-    if ((row + 1) % indexGranularity === 0 || row === values.length - 1) {
-      const granuleData = lowCardinality
-        ? encodeLowCardinalityGranule(lowCardinalityElementDataType(storedType), granuleValues)
-        : Buffer.concat(granuleChunks, granuleSize);
-      const encodedGranule = compressGranule(
-        granuleData,
-        compression,
-        storageFormat,
-      );
-      chunks.push(encodedGranule);
-      byteOffset += encodedGranule.byteLength;
-      granuleChunks = [];
-      granuleValues.length = 0;
-      granuleSize = 0;
-    }
+    const granuleData = lowCardinality
+      ? encodeLowCardinalityGranule(lowCardinalityElementDataType(storedType), granule)
+      : encodeValues(valueType, granule, native);
+    if (keepUncompressed) uncompressed.push(granuleData);
+    const encodedGranule = compressGranule(granuleData, compression, storageFormat);
+    chunks.push(encodedGranule);
+    byteOffset += encodedGranule.byteLength;
   }
 
   return {
     data: Buffer.concat(chunks, byteOffset),
     marks,
     ...(nullMap === undefined ? {} : { nullMap }),
+    ...(keepUncompressed ? { uncompressedData: Buffer.concat(uncompressed) } : {}),
   };
+}
+
+/** Encodes the values of one granule. Common types are written into one buffer instead of one buffer per value. */
+function encodeValues(type: DataType, values: readonly ColumnValue[], native: boolean): Buffer {
+  const base = isScalarDataType(type) ? baseDataType(type) : undefined;
+  if (base === 'String') return encodeStrings(values, native);
+  const width = base === undefined ? undefined : FIXED_WIDTH[base];
+  const write = base === undefined ? undefined : NUMBER_WRITERS[base];
+  if (base !== undefined && width !== undefined && write !== undefined) {
+    const data = Buffer.allocUnsafe(values.length * width);
+    for (let index = 0; index < values.length; index += 1) {
+      const value = values[index]!;
+      if (typeof value !== 'number') throw new Error(`Invalid value for ${base}: ${String(value)}`);
+      write(data, value, index * width);
+    }
+    return data;
+  }
+  const writeBig = base === undefined ? undefined : BIGINT_WRITERS[base];
+  if (base !== undefined && width !== undefined && writeBig !== undefined) {
+    const data = Buffer.allocUnsafe(values.length * width);
+    for (let index = 0; index < values.length; index += 1) {
+      const value = values[index]!;
+      if (typeof value !== 'bigint') throw new Error(`Invalid value for ${base}: ${String(value)}`);
+      writeBig(data, value, index * width);
+    }
+    return data;
+  }
+  return Buffer.concat(values.map((value) => encodeValue(type, value, native)));
+}
+
+function isScalarDataType(type: DataType): boolean {
+  return !isVariantDataType(type) && !isAggregateFunctionDataType(type) && !isLowCardinalityDataType(type) &&
+    !isNullableDataType(type) && !isArrayDataType(type) && !isTupleDataType(type) && !isMapDataType(type);
+}
+
+const NUMBER_WRITERS: Partial<Record<BaseDataType, (data: Buffer, value: number, offset: number) => void>> = {
+  UInt8: (data, value, offset) => { data.writeUInt8(value, offset); },
+  UInt16: (data, value, offset) => { data.writeUInt16LE(value, offset); },
+  UInt32: (data, value, offset) => { data.writeUInt32LE(value, offset); },
+  Int8: (data, value, offset) => { data.writeInt8(value, offset); },
+  Int16: (data, value, offset) => { data.writeInt16LE(value, offset); },
+  Int32: (data, value, offset) => { data.writeInt32LE(value, offset); },
+  Date: (data, value, offset) => { data.writeUInt16LE(value, offset); },
+  Date32: (data, value, offset) => { data.writeInt32LE(value, offset); },
+  DateTime: (data, value, offset) => { data.writeUInt32LE(value, offset); },
+  Time: (data, value, offset) => { data.writeInt32LE(value, offset); },
+  Float64: (data, value, offset) => { data.writeDoubleLE(value, offset); },
+};
+
+const BIGINT_WRITERS: Partial<Record<BaseDataType, (data: Buffer, value: bigint, offset: number) => void>> = {
+  UInt64: (data, value, offset) => { data.writeBigUInt64LE(value, offset); },
+  Int64: (data, value, offset) => { data.writeBigInt64LE(value, offset); },
+  DateTime64: (data, value, offset) => { data.writeBigInt64LE(value, offset); },
+  Time64: (data, value, offset) => { data.writeBigInt64LE(value, offset); },
+};
+
+const NUMBER_READERS: Partial<Record<BaseDataType, (data: Buffer, offset: number) => number>> = {
+  UInt8: (data, offset) => data.readUInt8(offset),
+  UInt16: (data, offset) => data.readUInt16LE(offset),
+  UInt32: (data, offset) => data.readUInt32LE(offset),
+  Int8: (data, offset) => data.readInt8(offset),
+  Int16: (data, offset) => data.readInt16LE(offset),
+  Int32: (data, offset) => data.readInt32LE(offset),
+  Date: (data, offset) => data.readUInt16LE(offset),
+  Date32: (data, offset) => data.readInt32LE(offset),
+  DateTime: (data, offset) => data.readUInt32LE(offset),
+  Time: (data, offset) => data.readInt32LE(offset),
+  Float64: (data, offset) => data.readDoubleLE(offset),
+};
+
+const BIGINT_READERS: Partial<Record<BaseDataType, (data: Buffer, offset: number) => bigint>> = {
+  UInt64: (data, offset) => data.readBigUInt64LE(offset),
+  Int64: (data, offset) => data.readBigInt64LE(offset),
+  DateTime64: (data, offset) => data.readBigInt64LE(offset),
+  Time64: (data, offset) => data.readBigInt64LE(offset),
+};
+
+function encodeStrings(values: readonly ColumnValue[], native: boolean): Buffer {
+  const lengths = new Array<number>(values.length);
+  let size = 0;
+  for (let index = 0; index < values.length; index += 1) {
+    const value = values[index]!;
+    const length = typeof value === 'string' ? Buffer.byteLength(value, 'utf8') :
+      value instanceof Uint8Array ? value.byteLength : -1;
+    if (length < 0) throw new Error(`Invalid value for String: ${String(value)}`);
+    if (length > 0xffff_ffff) throw new Error('String value exceeds the current part format limit');
+    lengths[index] = length;
+    size += (native ? varUIntLength(length) : 4) + length;
+  }
+  const data = Buffer.allocUnsafe(size);
+  let offset = 0;
+  for (let index = 0; index < values.length; index += 1) {
+    const value = values[index]!;
+    const length = lengths[index]!;
+    if (native) {
+      let remaining = length;
+      while (remaining >= 0x80) {
+        data[offset++] = remaining % 0x80 + 0x80;
+        remaining = Math.floor(remaining / 0x80);
+      }
+      data[offset++] = remaining;
+    } else {
+      offset = data.writeUInt32LE(length, offset);
+    }
+    if (typeof value === 'string') data.write(value, offset, length, 'utf8');
+    else data.set(value as Uint8Array, offset);
+    offset += length;
+  }
+  return data;
+}
+
+function varUIntLength(value: number): number {
+  let length = 1;
+  for (let remaining = value; remaining >= 0x80; remaining = Math.floor(remaining / 0x80)) length += 1;
+  return length;
 }
 
 export function decodeColumn(
@@ -199,6 +306,21 @@ export function decodeColumn(
     return decodeLowCardinalityGranule(lowCardinalityElementDataType(storedType), decodedData, rows);
   }
   const valueType = nullable ? storedType.slice('Nullable('.length, -1) as DataType : storedType;
+  const base = isScalarDataType(valueType) ? baseDataType(valueType) : undefined;
+  const width = base === undefined ? undefined : FIXED_WIDTH[base];
+  const read = base === undefined ? undefined : NUMBER_READERS[base] ?? BIGINT_READERS[base];
+  if (width !== undefined && read !== undefined) {
+    if (decodedData.byteLength < rows * width) throw new Error('Column data ended before the value was complete');
+    if (decodedData.byteLength > rows * width) {
+      throw new Error(`Column data has ${decodedData.byteLength - rows * width} trailing bytes`);
+    }
+    // Arrays of doubles lose the payload bits of NaN, so the array starts out with generic elements.
+    const result = new Array<ColumnValue>(rows).fill(null);
+    for (let row = 0; row < rows; row += 1) {
+      if (nullMap === undefined || nullMap[row] === 0) result[row] = read(decodedData, row * width);
+    }
+    return result;
+  }
   const values: ColumnValue[] = [null];
   let offset = 0;
 
@@ -298,12 +420,11 @@ function decompressGranule(
   if (compressedSize < 9 || compressedSize !== block.byteLength) {
     throw new Error('ClickHouse compressed block has an invalid compressed size');
   }
-  if (method !== (compression.method === 'NONE' ? 0x02 : 0x90)) {
-    throw new Error(`ClickHouse compressed block method ${method} does not match ${compression.method}`);
-  }
+  // ALTER TABLE can change the codec of a column, so older blocks can have another one than the column has now.
+  if (method !== 0x02 && method !== 0x90) throw new Error(`Unknown ClickHouse compressed block method ${method}`);
 
   const payload = block.subarray(9);
-  const decoded = compression.method === 'NONE' ? payload : zstdDecompressSync(payload, {
+  const decoded = method === 0x02 ? payload : zstdDecompressSync(payload, {
     maxOutputLength: Math.max(1, uncompressedSize),
     params: { [constants.ZSTD_d_windowLogMax]: 28 },
   });
@@ -619,11 +740,7 @@ function decodeValue(
     const start = lengthResult.nextOffset;
     assertAvailable(data, start, length);
     const bytes = data.subarray(start, start + length);
-    const text = bytes.toString('utf8');
-    return {
-      value: Buffer.from(text, 'utf8').equals(bytes) ? text : Buffer.from(bytes),
-      nextOffset: start + length,
-    };
+    return { value: isUtf8(bytes) ? bytes.toString('utf8') : Buffer.from(bytes), nextOffset: start + length };
   }
 
   const width = FIXED_WIDTH[baseType];

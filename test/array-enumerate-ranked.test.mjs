@@ -40,10 +40,10 @@ test('ranked array enumeration validates constant depth arguments against array 
   await withEngine(async (engine) => {
     await assert.rejects(engine.execute('SELECT arrayEnumerateDenseRanked(0,[1,2],1)'), /positive integer/);
     await assert.rejects(engine.execute('SELECT arrayEnumerateDenseRanked(2,[1,2],1)'), /larger than max_array_depth/);
-    await assert.rejects(engine.execute('SELECT arrayEnumerateUniqRanked(1,[1,2],2)'), /Array depth/);
+    await assert.rejects(engine.execute('SELECT arrayEnumerateUniqRanked(1,[1,2],2)'), /array depth/);
     await assert.rejects(
       engine.execute('SELECT arrayEnumerateDenseRanked(1,[1,2],number) FROM numbers(1)'),
-      /constant integers/,
+      /Expected a positive integer/,
     );
   });
 });

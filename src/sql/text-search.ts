@@ -1,4 +1,5 @@
 import { isUtf8 } from 'node:buffer';
+import { ClickHouseError } from '../error-definitions.js';
 import type { DataType } from '../storage/types.js';
 import {
   isWordByte, parseTextTokenizer, sparseGramTokens, splitNonAlpha, textBytes, tokenizeText, type TextTokenizer,
@@ -65,10 +66,13 @@ export function textSearchFunctionType(
   }
   if (name === 'sparsegrams' || name === 'sparsegramsutf8') {
     if (types.length < 1 || types.length > 4 || !isTextType(types[0]) ||
-        types.slice(1).some((type) => type === undefined || !/^[UI]nt(?:8|16|32|64)$/.test(type))) return undefined;
+        types.slice(1).some((type) => type === undefined || !/^U?Int(?:8|16|32|64)$/.test(type))) return undefined;
     return types[0] === 'Nullable(Nothing)' ? 'Nullable(Nothing)' : 'Array(String)';
   }
   if (name === 'tokens') {
+    if (types[1] === 'Nullable(Nothing)' && types[0] !== 'Nullable(Nothing)') {
+      throw new ClickHouseError('NOT_IMPLEMENTED', 'Method getDataAt is not supported for Nullable(Nothing) in case if value is NULL');
+    }
     if (types.length < 1 || types.length > 5 || !isTextType(types[0]) ||
         types.length > 1 && !isTextType(types[1])) return undefined;
     return types[0] === 'Nullable(Nothing)' ? 'Nullable(Nothing)' : 'Array(String)';

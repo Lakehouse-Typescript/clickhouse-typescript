@@ -1,22 +1,22 @@
 import type {
-  CompressionCodec,
-  ColumnDefinition,
   ColumnValue,
   ColumnDefaultKind,
   DataType,
   DictionaryDefinition,
-  GenerateRandomTableDefinition,
   ExactNumericLiteral,
-  JoinTableDefinition,
-  MinMaxIndexDefinition,
-  PartitionExpression,
-  PartitionValue,
-  TableTtlRule,
-  TableEngine,
 } from '../storage/types.js';
 import type { AccessPrivilege } from '../storage/access-control.js';
 import type { BackgroundAction, SyncReplicaMode } from '../storage/background-actions.js';
 import type { JsonObject } from '../storage/json-data.js';
+import type { AlterTableStatement, PartitionReference } from './alter-commands.js';
+import type { CreateTableStatement } from './create-table.js';
+import type { CreateMaterializedViewStatement, CreateViewStatement } from './create-view.js';
+import type { AlterDatabaseStatement, CreateDatabaseStatement } from './database-statements.js';
+import type { InsertColumn } from './insert-columns.js';
+import type { ObjectStatement } from './object-statements.js';
+import type { ViewTableFunction } from './parameterized-views.js';
+import type { ShowAccessStatement, ShowCreateStatement, ShowStatement } from './show-statements.js';
+import type { ViewActionStatement } from './view-actions.js';
 
 export type WindowFrameUnit = 'ROWS' | 'RANGE' | 'GROUPS';
 export type WindowIntervalUnit = 'SECOND' | 'MINUTE' | 'HOUR' | 'DAY' | 'WEEK' | 'MONTH' | 'QUARTER' | 'YEAR';
@@ -51,7 +51,7 @@ export type Expression =
       readonly dataType?: DataType;
       readonly displayName?: string;
     }
-  | { readonly kind: 'queryParameter'; readonly name: string; readonly dataType: DataType }
+  | { readonly kind: 'queryParameter'; readonly name: string; readonly dataType: DataType; readonly typeText?: string }
   | { readonly kind: 'identifier'; readonly name: string }
   | { readonly kind: 'star'; readonly qualifier?: string }
   | { readonly kind: 'tuple'; readonly elements: readonly Expression[] }
@@ -66,7 +66,9 @@ export type Expression =
   | { readonly kind: 'binary'; readonly operator: string; readonly left: Expression; readonly right: Expression }
   | { readonly kind: 'function'; readonly name: string; readonly arguments: readonly Expression[];
       readonly parameters?: readonly Expression[]; readonly displayName?: string; readonly originalName?: string;
-      readonly arrayLiteral?: true }
+      readonly arrayLiteral?: true; readonly correlated?: CorrelatedValues;
+      /** Column names of the arguments, only for formatRow. */
+      readonly argumentNames?: readonly string[] }
   | { readonly kind: 'lambda'; readonly parameters: readonly string[]; readonly body: Expression }
   | {
       readonly kind: 'windowFunction';
@@ -75,9 +77,11 @@ export type Expression =
       readonly parameters?: readonly Expression[];
       readonly partitionBy: readonly Expression[];
       readonly orderBy: readonly OrderItem[];
+      readonly base?: string;
       readonly windowName?: string;
       readonly frame?: WindowFrame;
       readonly nullTreatment?: 'IGNORE' | 'RESPECT';
+      readonly originalName?: string;
       readonly displayName: string;
     }
   | { readonly kind: 'scalarSubquery'; readonly query: SelectStatement; readonly displayName: string }
@@ -93,6 +97,10 @@ export type Expression =
       readonly constantSet?: true;
       readonly preparedSet?: { readonly types: readonly DataType[]; readonly keys: ReadonlySet<string> };
       readonly tupleAsValue?: true;
+      /** The right side as written, if all of it is constant. Its set follows ClickHouse's rules for constant sets. */
+      readonly constants?: readonly Expression[];
+      /** The values were written as a list, so one value in it is still a list. */
+      readonly valueList?: true;
       readonly nullAsFalse?: true;
       readonly displayName?: string;
       readonly negated: boolean;
@@ -102,17 +110,23 @@ export interface SelectItem {
   readonly expression: Expression;
   readonly alias?: string;
   readonly outputName?: string;
+  /** The name in its table of a column that `*` or COLUMNS stands for. */
+  readonly sourceName?: string;
+  /** Name of the column in the result, as ClickHouse writes it. */
+  readonly columnName?: (identifier?: (name: string) => string) => string;
   readonly valueKey?: string;
   readonly modifiers?: readonly SelectModifier[];
 }
 
 export type SelectModifier =
-  | { readonly kind: 'except'; readonly columns: readonly string[] }
+  | { readonly kind: 'except'; readonly columns: readonly string[]; readonly pattern?: string; readonly strict?: true }
+  | { readonly kind: 'like'; readonly pattern: string; readonly caseInsensitive: boolean; readonly negated: boolean }
   | {
       readonly kind: 'replace';
       readonly replacements: readonly { readonly column: string; readonly expression: Expression }[];
     }
-  | { readonly kind: 'apply'; readonly functionName: string; readonly originalName?: string;
+  | { readonly kind: 'apply'; readonly functionName: string; readonly originalName?: string; readonly sqlFunction?: string;
+      readonly parameters?: readonly Expression[];
       readonly lambda?: Extract<Expression, { kind: 'lambda' }> };
 
 export interface OrderItem {
@@ -145,6 +159,8 @@ export interface QuerySetting {
 }
 
 export interface WindowSpecification {
+  /** The named window that this one extends, as in OVER (w ORDER BY x). */
+  readonly base?: string;
   readonly partitionBy: readonly Expression[];
   readonly orderBy: readonly OrderItem[];
   readonly frame?: WindowFrame;
@@ -154,9 +170,23 @@ export interface WindowDefinition extends WindowSpecification {
   readonly name: string;
 }
 
+/** The results of a subquery for each combination of the outer values that it uses. */
+export interface CorrelatedValues {
+  readonly values: ReadonlyMap<string, ColumnValue>;
+  readonly type?: DataType;
+}
+
+/** Rows of a result: a negative number counts from the end, and one between 0 and 1 is a share of all rows. */
+export interface RowRange {
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
 export interface LimitByClause {
   readonly limit: number;
   readonly offset: number;
+  readonly limitExpression?: Expression;
+  readonly offsetExpression?: Expression;
   readonly expressions: readonly Expression[];
   readonly all?: true;
 }
@@ -185,6 +215,8 @@ export type RemoteTableFunction =
   | {
       readonly kind: 'cluster';
       readonly clusterName: string;
+      /** Reads every replica as if it were a shard. */
+      readonly allReplicas?: boolean;
       readonly database: string;
       readonly table: string;
       readonly shardingKey?: Expression;
@@ -208,7 +240,19 @@ export interface FileTableFunction {
   readonly compression?: string;
 }
 
-export type InsertTableFunction = RemoteTableFunction | FileTableFunction;
+/** A table without rows. It accepts every row and drops it. */
+export interface NullTableFunction {
+  readonly kind: 'null';
+  readonly structure: string;
+}
+
+export type InsertTableFunction = RemoteTableFunction | FileTableFunction | NullTableFunction;
+
+export interface PrimesTableFunction {
+  readonly kind: 'primes';
+  readonly arguments: readonly Expression[];
+}
+
 export interface FormatTableFunction {
   readonly kind: 'format';
   readonly arguments: readonly Expression[];
@@ -231,7 +275,7 @@ export interface GenerateRandomTableFunction {
 }
 
 export type SelectTableFunction = NumbersTableFunction | InsertTableFunction | FormatTableFunction | InputTableFunction |
-  MergeTableFunction | GenerateRandomTableFunction;
+  MergeTableFunction | GenerateRandomTableFunction | PrimesTableFunction | ViewTableFunction;
 
 export interface CommonTableExpression {
   readonly name: string;
@@ -313,6 +357,11 @@ export interface SelectStatement {
   readonly interpolate?: InterpolateClause;
   readonly limit?: number;
   readonly offset?: number;
+  /** LIMIT and OFFSET values that are not plain numbers. They are replaced before the query runs. */
+  readonly limitExpression?: Expression;
+  readonly offsetExpression?: Expression;
+  /** Negative and fractional limits, which need the number of all result rows. */
+  readonly limitRange?: RowRange;
   readonly limitWithTies?: true;
   readonly limitBy?: LimitByClause;
   readonly settings?: readonly QuerySetting[];
@@ -320,6 +369,19 @@ export interface SelectStatement {
   readonly format?: string;
   readonly unionHead?: SelectStatement;
   readonly union?: readonly UnionBranch[];
+}
+
+/** `SYSTEM DROP REPLICA 'r'`, `SYSTEM RESTART REPLICA` and `SYSTEM RESTORE REPLICA`. */
+export interface ReplicaActionStatement {
+  readonly kind: 'replicaAction';
+  readonly action: 'DROP' | 'RESTART' | 'RESTORE';
+  /** The replica that DROP removes. */
+  readonly replica?: string;
+  readonly target:
+    | { readonly kind: 'table'; readonly database?: string; readonly name: string }
+    | { readonly kind: 'database'; readonly database: string }
+    | { readonly kind: 'path'; readonly path: string }
+    | { readonly kind: 'all' };
 }
 
 export interface ExplainStatement {
@@ -335,6 +397,11 @@ export interface MutationAssignment {
 }
 
 export type Statement = (
+  | { readonly kind: 'use'; readonly database: string }
+  | { readonly kind: 'killQuery'; readonly where: Expression; readonly test: boolean; readonly sync: boolean;
+      readonly format?: string; readonly settings?: readonly QuerySetting[] }
+  | { readonly kind: 'existsObject'; readonly object: 'table' | 'view' | 'dictionary' | 'database'; readonly database?: string;
+      readonly name: string; readonly temporary?: boolean; readonly format?: string }
   | { readonly kind: 'explainAst'; readonly querySql: string; readonly graph: boolean; readonly optimize: boolean }
   | { readonly kind: 'explainSyntax'; readonly querySql: string; readonly oneline: boolean;
       readonly runQueryTreePasses: boolean; readonly queryTreePasses?: number; readonly singleRecord?: boolean }
@@ -357,11 +424,13 @@ export type Statement = (
       }[];
       readonly definition: Omit<DictionaryDefinition, 'definer'>;
       readonly sourceCurrentDatabase?: true;
+      readonly comment?: string;
     }
-  | { readonly kind: 'dropDictionary'; readonly database?: string; readonly name: string; readonly ifExists: boolean }
-  | { readonly kind: 'showCreateDictionary'; readonly database?: string; readonly name: string }
-  | { readonly kind: 'showDictionaries'; readonly database?: string }
+  | ShowStatement
+  | ShowCreateStatement
+  | ShowAccessStatement
   | { readonly kind: 'reloadDictionary'; readonly database?: string; readonly name?: string }
+  | ViewActionStatement
   | {
       readonly kind: 'systemAction';
       readonly action: BackgroundAction;
@@ -389,6 +458,7 @@ export type Statement = (
       readonly mode: SyncReplicaMode;
       readonly sourceReplicas?: readonly string[];
     }
+  | ReplicaActionStatement
   | ExplainStatement
   | {
       readonly kind: 'createUser';
@@ -417,14 +487,9 @@ export type Statement = (
       readonly table?: string;
       readonly grantees: readonly string[];
     }
-  | { readonly kind: 'showGrants'; readonly name?: string }
   | { readonly kind: 'setSettings'; readonly settings: readonly QuerySetting[] }
-  | {
-      readonly kind: 'createDatabase';
-      readonly name: string;
-      readonly ifNotExists: boolean;
-      readonly clusterName?: string;
-    }
+  | CreateDatabaseStatement
+  | AlterDatabaseStatement
   | {
       readonly kind: 'dropDatabase';
       readonly name: string;
@@ -432,234 +497,24 @@ export type Statement = (
       readonly clusterName?: string;
       readonly sync: boolean;
     }
-  | {
-      readonly kind: 'createView';
-      readonly database?: string;
-      readonly name: string;
-      readonly ifNotExists: boolean;
-      readonly orReplace: boolean;
-      readonly clusterName?: string;
-      readonly columns?: readonly Pick<ColumnDefinition, 'name' | 'type'>[];
-      readonly query: SelectStatement;
-      readonly querySql: string;
-    }
-  | {
-      readonly kind: 'createMaterializedView';
-      readonly database?: string;
-      readonly name: string;
-      readonly ifNotExists: boolean;
-      readonly clusterName?: string;
-      readonly clusterEngineSql?: string;
-      readonly columns?: readonly Pick<ColumnDefinition, 'name' | 'type'>[];
-      readonly populate?: true;
-      readonly target?: { readonly database?: string; readonly name: string };
-      readonly engine?: TableEngine;
-      readonly versionColumn?: string;
-      readonly deletedColumn?: string;
-      readonly summingColumns?: readonly string[];
-      readonly signColumn?: string;
-      readonly coalescingColumns?: readonly string[];
-      readonly minRowsToKeep?: number;
-      readonly maxRowsToKeep?: number;
-      readonly orderBy?: readonly string[];
-      readonly primaryKey?: readonly string[];
-      readonly sampleBy?: string;
-      readonly partitionBy?: PartitionExpression;
-      readonly indexGranularity: number;
-      readonly query: SelectStatement;
-      readonly querySql: string;
-    }
-  | {
-      readonly kind: 'createTable';
-      readonly database?: string;
-      readonly name: string;
-      readonly ifNotExists: boolean;
-      readonly temporary?: boolean;
-      readonly orReplace?: boolean;
-      readonly asSelect?: SelectStatement;
-      readonly asTable?: { readonly database?: string; readonly name: string };
-      readonly inheritTableEngine?: true;
-      readonly onClusterName?: string;
-      readonly clusterDefinitionSql?: string;
-      readonly columns: readonly {
-        readonly name: string;
-        readonly type: DataType;
-        readonly codec?: CompressionCodec;
-        readonly defaultKind?: ColumnDefaultKind;
-        readonly defaultExpression?: string;
-      }[];
-      readonly orderBy: readonly string[];
-      readonly primaryKey?: readonly string[];
-      readonly sampleBy?: string;
-      readonly partitionBy?: PartitionExpression;
-      readonly indexGranularity: number;
-      readonly nonReplicatedDeduplicationWindow?: number;
-      readonly mergeWithTtlTimeout?: number;
-      readonly materializeTtlRecalculateOnly?: boolean;
-      readonly ttlOnlyDropParts?: boolean;
-      readonly skipIndexes?: readonly MinMaxIndexDefinition[];
-      readonly ttlRules?: readonly TableTtlRule[];
-      readonly engine: TableEngine;
-      readonly joinTable?: JoinTableDefinition;
-      readonly mergeTable?: MergeTableFunction;
-      readonly aliasTable?: readonly Expression[];
-      readonly randomTableFunction?: GenerateRandomTableFunction;
-      readonly randomTable?: GenerateRandomTableDefinition;
-      readonly setPersistent?: boolean;
-      readonly clusterName?: string;
-      readonly remoteDatabase?: string;
-      readonly remoteTable?: string;
-      readonly shardingKey?: string;
-      readonly replicationPath?: string;
-      readonly replicaName?: string;
-      readonly versionColumn?: string;
-      readonly deletedColumn?: string;
-      readonly summingColumns?: readonly string[];
-      readonly signColumn?: string;
-      readonly coalescingColumns?: readonly string[];
-      readonly minRowsToKeep?: number;
-      readonly maxRowsToKeep?: number;
-    }
-  | {
-      readonly kind: 'alterTableAddColumn';
-      readonly database?: string;
-      readonly name: string;
-      readonly ifNotExists: boolean;
-      readonly column: {
-        readonly name: string;
-        readonly type: DataType;
-        readonly codec?: CompressionCodec;
-        readonly defaultKind?: ColumnDefaultKind;
-        readonly defaultExpression?: string;
-      };
-    }
-  | {
-      readonly kind: 'alterTableAddIndex';
-      readonly database?: string;
-      readonly name: string;
-      readonly ifNotExists: boolean;
-      readonly index: MinMaxIndexDefinition;
-    }
-  | {
-      readonly kind: 'alterTableChangeIndexMaterialization';
-      readonly database?: string;
-      readonly name: string;
-      readonly indexName: string;
-      readonly materialize: boolean;
-      readonly partition?: PartitionValue;
-      readonly byId?: true;
-    }
-  | {
-      readonly kind: 'alterTableDropIndex';
-      readonly database?: string;
-      readonly name: string;
-      readonly ifExists: boolean;
-      readonly indexName: string;
-    }
-  | {
-      readonly kind: 'alterTableDropColumn';
-      readonly database?: string;
-      readonly name: string;
-      readonly ifExists: boolean;
-      readonly column: string;
-    }
-  | {
-      readonly kind: 'alterTableRenameColumn';
-      readonly database?: string;
-      readonly name: string;
-      readonly ifExists: boolean;
-      readonly column: string;
-      readonly newName: string;
-    }
-  | {
-      readonly kind: 'alterTableModifyColumn';
-      readonly database?: string;
-      readonly name: string;
-      readonly ifExists: boolean;
-      readonly column: {
-        readonly name: string;
-        readonly type: DataType;
-        readonly codec?: CompressionCodec;
-        readonly defaultKind?: ColumnDefaultKind;
-        readonly defaultExpression?: string;
-      };
-    }
-  | {
-      readonly kind: 'alterTableModifyTtl';
-      readonly database?: string;
-      readonly name: string;
-      readonly ttlRules: readonly TableTtlRule[];
-      readonly settings?: readonly QuerySetting[];
-    }
-  | {
-      readonly kind: 'alterTableSettings';
-      readonly database?: string;
-      readonly name: string;
-      readonly reset: boolean;
-      readonly settings: readonly QuerySetting[];
-    }
-  | {
-      readonly kind: 'alterTableMaterializeTtl';
-      readonly database?: string;
-      readonly name: string;
-      readonly partition?: PartitionValue;
-      readonly byId?: true;
-      readonly partitionSql?: string;
-      readonly settings?: readonly QuerySetting[];
-    }
-  | {
-      readonly kind: 'alterTableRemoveTtl';
-      readonly database?: string;
-      readonly name: string;
-    }
-  | {
-      readonly kind: 'dropTable';
-      readonly targets: readonly { readonly database?: string; readonly name: string }[];
-      readonly ifExists: boolean;
-      readonly ifEmpty: boolean;
-      readonly temporary?: boolean;
-      readonly clusterName?: string;
-      readonly sync: boolean;
-    }
-  | {
-      readonly kind: 'renameTable';
-      readonly pairs: readonly {
-        readonly from: { readonly database?: string; readonly name: string };
-        readonly to: { readonly database?: string; readonly name: string };
-      }[];
-      readonly clusterName?: string;
-    }
-  | {
-      readonly kind: 'truncateTable';
-      readonly database?: string;
-      readonly name: string;
-      readonly ifExists: boolean;
-      readonly temporary?: boolean;
-      readonly clusterName?: string;
-      readonly sync: boolean;
-    }
-  | { readonly kind: 'dropView'; readonly database?: string; readonly name: string; readonly ifExists: boolean;
-      readonly clusterName?: string; readonly sync?: boolean }
-  | { readonly kind: 'dropMaterializedView'; readonly database?: string; readonly name: string; readonly ifExists: boolean }
-  | {
-      readonly kind: 'dropPartition';
-      readonly database?: string;
-      readonly name: string;
-      readonly partition: PartitionValue;
-      readonly byId?: true;
-    }
-  | { readonly kind: 'showDatabases' }
-  | { readonly kind: 'showTables'; readonly database?: string }
-  | { readonly kind: 'showCreateTable'; readonly database?: string; readonly name: string }
-  | { readonly kind: 'describeTable'; readonly database?: string; readonly name: string; readonly tableFunction?: SelectTableFunction }
-  | { readonly kind: 'optimizeTable'; readonly database?: string; readonly name: string; readonly final?: boolean }
+  | CreateViewStatement
+  | CreateMaterializedViewStatement
+  | CreateTableStatement
+  | AlterTableStatement
+  | ObjectStatement
+  | { readonly kind: 'describeTable'; readonly database?: string; readonly name: string; readonly tableFunction?: SelectTableFunction;
+      /** The query of `DESCRIBE (SELECT ...)`. */ readonly query?: SelectStatement }
   | {
       readonly kind: 'insert';
+      /** The rows come from a file of the client. */
+      readonly infile?: boolean;
       readonly database?: string;
       readonly name: string;
       readonly tableFunction?: InsertTableFunction;
-      readonly columns?: readonly string[];
+      readonly columns?: readonly InsertColumn[];
       readonly values?: readonly (readonly InsertValue[])[];
+      /** The text of the rows after VALUES. */
+      readonly valuesText?: string;
       readonly format?: string;
       readonly settings?: readonly QuerySetting[];
       readonly returning?: SelectStatement;
@@ -669,7 +524,7 @@ export type Statement = (
       readonly database?: string;
       readonly name: string;
       readonly tableFunction?: InsertTableFunction;
-      readonly columns?: readonly string[];
+      readonly columns?: readonly InsertColumn[];
       readonly select: SelectStatement;
       readonly settings?: readonly QuerySetting[];
       readonly returning?: SelectStatement;
@@ -681,12 +536,13 @@ export type Statement = (
       readonly operation: 'update' | 'delete';
       readonly alterCommand?: string;
       readonly lightweight?: boolean;
+      readonly partition?: PartitionReference;
       readonly assignments?: readonly MutationAssignment[];
       readonly where: Expression;
       readonly settings?: readonly QuerySetting[];
     }
   | SelectStatement
-) & { readonly querySettings?: readonly QuerySetting[]; readonly outputFormat?: string };
+) & { readonly querySettings?: readonly QuerySetting[]; readonly outputFormat?: string; readonly intoOutfile?: boolean };
 
 export const DEFAULT_INSERT_VALUE = Symbol('DEFAULT_INSERT_VALUE');
 

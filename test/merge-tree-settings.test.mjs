@@ -48,8 +48,8 @@ test('MergeTree settings can be changed and reset atomically', async () => {
     await assert.rejects(engine.execute('ALTER TABLE t MODIFY SETTING merge_with_ttl_timeout=5, index_granularity=1'),
       /readonly/);
     assert.equal((await engine.execute('SHOW CREATE TABLE t')).rows[0].statement, create);
-    await assert.rejects(engine.execute('ALTER TABLE t RESET SETTING missing_setting'), /Unknown MergeTree setting/);
-    await assert.rejects(engine.execute('ALTER TABLE t MODIFY SETTING materialize_ttl_recalculate_only=2'), /Invalid value/);
+    await assert.rejects(engine.execute('ALTER TABLE t RESET SETTING missing_setting'), /Cannot reset setting 'missing_setting' because it doesn't exist/);
+    await assert.rejects(engine.execute('ALTER TABLE t MODIFY SETTING materialize_ttl_recalculate_only=2'), /out of range of bool type/);
     const reopenedStore = new MergeTreeStore(root, { mergeAfterParts: 100 });
     await reopenedStore.open();
     const reopened = new ClickHouseEngine(reopenedStore);

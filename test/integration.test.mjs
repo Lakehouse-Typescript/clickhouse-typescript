@@ -70,7 +70,7 @@ test('HTTP sessions and Native TCP share persistent data', { timeout: 30_000 }, 
     assert.equal((await request('CREATE TEMPORARY TABLE scratch (n UInt8) ENGINE = Memory', 'one')).status, 200);
     assert.equal((await request('INSERT INTO scratch VALUES (9)', 'one')).status, 200);
     assert.equal((await request('SELECT n FROM scratch', 'one')).status, 200);
-    assert.equal((await request('SELECT n FROM scratch', 'two')).status, 400);
+    assert.equal((await request('SELECT n FROM scratch', 'two')).status, 404);
   } finally {
     if (http) await closeHttpServer(http);
     if (native) await closeNativeTcpServer(native);

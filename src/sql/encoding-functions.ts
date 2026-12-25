@@ -1,5 +1,6 @@
 import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
+import { ClickHouseError } from '../error-definitions.js';
 import { bfloat16Bits } from '../storage/bfloat16.js';
 import { encodeAddressValue, formatAddressValue } from '../storage/address-types.js';
 import { decodeByteString } from '../storage/byte-string.js';
@@ -121,7 +122,7 @@ function base64Value(name: string, input: Buffer): string | Buffer {
   const valid = pattern.test(text) && needed !== 3 && (url ? padding <= needed : padding === needed);
   if (!valid) {
     if (name.startsWith('try')) return '';
-    throw new Error(`${name} cannot decode the input`);
+    throw new ClickHouseError('INCORRECT_DATA', `Invalid ${name} value (${input.toString('utf8')}), cannot be decoded`);
   }
   return decodeByteString(Buffer.from(body, 'base64'));
 }

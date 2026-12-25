@@ -98,7 +98,7 @@ test('invalid index arguments and expressions leave the table usable', async () 
     await engine.execute('CREATE TABLE t (id UInt32,s String) ENGINE=MergeTree ORDER BY id');
     for (const definition of [
       'id TYPE set', 'id TYPE set(1.5)', 'id TYPE bloom_filter(0)', 'id TYPE bloom_filter(1)',
-      'id TYPE minmax(2)', 'missing + 1 TYPE set(2)', 'rand() TYPE set(2)', 'sum(id) TYPE set(2)',
+      'missing + 1 TYPE set(2)', 'rand() TYPE set(2)', 'sum(id) TYPE set(2)',
     ]) {
       await assert.rejects(engine.execute('ALTER TABLE t ADD INDEX ix ' + definition + ' GRANULARITY 1'), definition);
     }

@@ -43,8 +43,8 @@ test('Alias forwards reads, writes, changes and maintenance to the current targe
     assert.deepEqual((await engine.execute('DESCRIBE proxy')).rows.map((row) => row.name), ['id', 'value', 'extra']);
     await engine.execute('ALTER TABLE proxy UPDATE value=\'updated\' WHERE id=1');
     await engine.execute('ALTER TABLE chain DELETE WHERE id=2');
-    assert.deepEqual((await engine.execute('SELECT * FROM other.proxy')).rows, [{ id: 1, value: 'updated', extra: 9 }]);
-    await engine.execute('OPTIMIZE TABLE proxy FINAL');
+    assert.deepEqual((await engine.execute('SELECT * FROM other.proxy')).rows, [{ id: 1, value: 'updated', extra: 0 }]);
+    await assert.rejects(engine.execute('OPTIMIZE TABLE proxy FINAL'), /Method optimize is not supported by storage Memory/);
     await engine.execute('TRUNCATE TABLE chain');
     assert.equal((await engine.execute('SELECT count() AS n FROM data')).rows[0].n, 0n);
     await engine.execute('RENAME TABLE proxy TO other.moved');

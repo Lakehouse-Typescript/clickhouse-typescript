@@ -1,0 +1,138 @@
+# turkish
+group vowel aeiouöüı
+group U iuüı
+group vowel1 aouı
+group vowel2 eiöü
+group vowel3 aı
+group vowel4 ei
+group vowel5 ou
+group vowel6 öü
+among 0 -1: m n miz niz muz nuz müz nüz mız nız
+among 1 -1: leri ları
+among 2 -1: ni nu nü nı
+among 3 -1: in un ün ın
+among 4 -1: a e
+among 5 -1: na ne
+among 6 -1: da ta de te
+among 7 -1: nda nde
+among 8 -1: dan tan den ten
+among 9 -1: ndan nden
+among 10 -1: la le
+among 11 -1: ca ce
+among 12 -1: im um üm ım
+among 13 -1: sin sun sün sın
+among 14 -1: iz uz üz ız
+among 15 -1: siniz sunuz sünüz sınız
+among 16 -1: lar ler
+among 17 -1: niz nuz nüz nız
+among 18 -1: dir tir dur tur dür tür dır tır
+among 19 -1: casına cesine
+among 20 -1: di ti dik tik duk tuk dük tük dık tık dim tim dum tum düm tüm dım tım din tin dun tun dün tün dın tın du tu dü tü
+among 20 -1: dı tı
+among 21 -1: sa se sak sek sam sem san sen
+among 22 -1: miş muş müş mış
+among 23 1: b
+among 23 2: c
+among 23 3: d
+among 23 4: ğ
+strings 23 p|ç|t|k
+check_vowel_harmony: v1=end-c if !gooutb(vowel) fail loop{v2=end-c @0{if !eqb("a") @0 if !gooutb(vowel1) @0 break} c=end-v2
+  @0{if !eqb("e") @0 if !gooutb(vowel2) @0 break} c=end-v2 @0{if !eqb("ı") @0 if !gooutb(vowel3) @0 break} c=end-v2 @0{if
+  !eqb("i") @0 if !gooutb(vowel4) @0 break} c=end-v2 @0{if !eqb("o") @0 if !gooutb(vowel5) @0 break} c=end-v2 @0{if !eqb("ö") @0
+  if !gooutb(vowel6) @0 break} c=end-v2 @0{if !eqb("u") @0 if !gooutb(vowel5) @0 break} c=end-v2 if !eqb("ü") fail if
+  !gooutb(vowel6) fail break} c=end-v1 done
+mark_suffix_with_optional_n_consonant: loop{v1=end-c @0{if !eqb("n") @0 v2=end-c if !inb(vowel) @0 c=end-v2 break} c=end-v1
+  @0{if !eqb("n") @0 fail} v3=end-c if c<=begin fail c=c-1 if !inb(vowel) fail c=end-v3 break} done
+mark_suffix_with_optional_s_consonant: loop{v1=end-c @0{if !eqb("s") @0 v2=end-c if !inb(vowel) @0 c=end-v2 break} c=end-v1
+  @0{if !eqb("s") @0 fail} v3=end-c if c<=begin fail c=c-1 if !inb(vowel) fail c=end-v3 break} done
+mark_suffix_with_optional_y_consonant: loop{v1=end-c @0{if !eqb("y") @0 v2=end-c if !inb(vowel) @0 c=end-v2 break} c=end-v1
+  @0{if !eqb("y") @0 fail} v3=end-c if c<=begin fail c=c-1 if !inb(vowel) fail c=end-v3 break} done
+mark_suffix_with_optional_U_vowel: loop{v1=end-c @0{if !inb(U) @0 v2=end-c if !outb(vowel) @0 c=end-v2 break} c=end-v1 @0{if
+  !inb(U) @0 fail} v3=end-c if c<=begin fail c=c-1 if !outb(vowel) fail c=end-v3 break} done
+mark_possessives: if findb(0)==0 fail is mark_suffix_with_optional_U_vowel()
+mark_sU: if !check_vowel_harmony() fail if !inb(U) fail is mark_suffix_with_optional_s_consonant()
+mark_lArI: is findb(1)!=0
+mark_yU: if !check_vowel_harmony() fail if !inb(U) fail is mark_suffix_with_optional_y_consonant()
+mark_nU: if !check_vowel_harmony() fail is findb(2)!=0
+mark_nUn: if !check_vowel_harmony() fail if findb(3)==0 fail is mark_suffix_with_optional_n_consonant()
+mark_yA: if !check_vowel_harmony() fail if findb(4)==0 fail is mark_suffix_with_optional_y_consonant()
+mark_nA: if !check_vowel_harmony() fail is findb(5)!=0
+mark_DA: if !check_vowel_harmony() fail is findb(6)!=0
+mark_ndA: if !check_vowel_harmony() fail is findb(7)!=0
+mark_DAn: if !check_vowel_harmony() fail is findb(8)!=0
+mark_ndAn: if !check_vowel_harmony() fail is findb(9)!=0
+mark_ylA: if !check_vowel_harmony() fail if findb(10)==0 fail is mark_suffix_with_optional_y_consonant()
+mark_ncA: if !check_vowel_harmony() fail if findb(11)==0 fail is mark_suffix_with_optional_n_consonant()
+mark_yUm: if !check_vowel_harmony() fail if findb(12)==0 fail is mark_suffix_with_optional_y_consonant()
+mark_sUn: if !check_vowel_harmony() fail is findb(13)!=0
+mark_yUz: if !check_vowel_harmony() fail if findb(14)==0 fail is mark_suffix_with_optional_y_consonant()
+mark_sUnUz: is findb(15)!=0
+mark_lAr: if !check_vowel_harmony() fail is findb(16)!=0
+mark_nUz: if !check_vowel_harmony() fail is findb(17)!=0
+mark_DUr: if !check_vowel_harmony() fail is findb(18)!=0
+mark_cAsInA: is findb(19)!=0
+mark_yDU: if !check_vowel_harmony() fail if findb(20)==0 fail is mark_suffix_with_optional_y_consonant()
+mark_ysA: if findb(21)==0 fail is mark_suffix_with_optional_y_consonant()
+mark_ymUs_: if !check_vowel_harmony() fail if findb(22)==0 fail is mark_suffix_with_optional_y_consonant()
+mark_yken: if !eqb("ken") fail is mark_suffix_with_optional_y_consonant()
+stem_nominal_verb_suffixes: ket=c B_continue_stemming_noun_suffixes=1 loop{v1=end-c @0{loop{v2=end-c @1{if !mark_ymUs_() @1
+  break} c=end-v2 @1{if !mark_yDU() @1 break} c=end-v2 @1{if !mark_ysA() @1 break} c=end-v2 if !mark_yken() @0 break} break}
+  c=end-v1 @0{if !mark_cAsInA() @0 loop{v3=end-c @1{if !mark_sUnUz() @1 break} c=end-v3 @1{if !mark_lAr() @1 break} c=end-v3
+  @1{if !mark_yUm() @1 break} c=end-v3 @1{if !mark_sUn() @1 break} c=end-v3 @1{if !mark_yUz() @1 break} c=end-v3 break} if
+  !mark_ymUs_() @0 break} c=end-v1 @0{if !mark_lAr() @0 bra=c del() v4=end-c @1{ket=c loop{v5=end-c @2{if !mark_DUr() @2 break}
+  c=end-v5 @2{if !mark_yDU() @2 break} c=end-v5 @2{if !mark_ysA() @2 break} c=end-v5 if !mark_ymUs_() {c=end-v4 @1} break}}
+  B_continue_stemming_noun_suffixes=0 break} c=end-v1 @0{if !mark_nUz() @0 loop{v6=end-c @1{if !mark_yDU() @1 break} c=end-v6 if
+  !mark_ysA() @0 break} break} c=end-v1 @0{loop{v7=end-c @1{if !mark_sUnUz() @1 break} c=end-v7 @1{if !mark_yUz() @1 break}
+  c=end-v7 @1{if !mark_sUn() @1 break} c=end-v7 if !mark_yUm() @0 break} bra=c del() v8=end-c @1{ket=c if !mark_ymUs_()
+  {c=end-v8 @1}} break} c=end-v1 if !mark_DUr() fail bra=c del() v9=end-c @0{ket=c loop{v10=end-c @1{if !mark_sUnUz() @1 break}
+  c=end-v10 @1{if !mark_lAr() @1 break} c=end-v10 @1{if !mark_yUm() @1 break} c=end-v10 @1{if !mark_sUn() @1 break} c=end-v10
+  @1{if !mark_yUz() @1 break} c=end-v10 break} if !mark_ymUs_() {c=end-v9 @0}} break} bra=c del() done
+stem_suffix_chain_before_ki: ket=c if !eqb("ki") fail loop{v1=end-c @0{if !mark_DA() @0 bra=c del() v2=end-c @1{ket=c
+  loop{v3=end-c @2{if !mark_lAr() @2 bra=c del() v4=end-c @3{if !stem_suffix_chain_before_ki() {c=end-v4 @3}} break} c=end-v3 if
+  !mark_possessives() {c=end-v2 @1} bra=c del() v5=end-c @2{ket=c if !mark_lAr() {c=end-v5 @2} bra=c del() if
+  !stem_suffix_chain_before_ki() {c=end-v5 @2}} break}} break} c=end-v1 @0{if !mark_nUn() @0 bra=c del() v6=end-c @1{ket=c
+  loop{v7=end-c @2{if !mark_lArI() @2 bra=c del() break} c=end-v7 @2{ket=c loop{v8=end-c @3{if !mark_possessives() @3 break}
+  c=end-v8 if !mark_sU() @2 break} bra=c del() v9=end-c @3{ket=c if !mark_lAr() {c=end-v9 @3} bra=c del() if
+  !stem_suffix_chain_before_ki() {c=end-v9 @3}} break} c=end-v7 if !stem_suffix_chain_before_ki() {c=end-v6 @1} break}} break}
+  c=end-v1 if !mark_ndA() fail loop{v10=end-c @0{if !mark_lArI() @0 bra=c del() break} c=end-v10 @0{if !mark_sU() @0 bra=c del()
+  v11=end-c @1{ket=c if !mark_lAr() {c=end-v11 @1} bra=c del() if !stem_suffix_chain_before_ki() {c=end-v11 @1}} break}
+  c=end-v10 if !stem_suffix_chain_before_ki() fail break} break} done
+stem_noun_suffixes: loop{v1=end-c @0{ket=c if !mark_lAr() @0 bra=c del() v2=end-c @1{if !stem_suffix_chain_before_ki() {c=end-v2
+  @1}} break} c=end-v1 @0{ket=c if !mark_ncA() @0 bra=c del() v3=end-c @1{loop{v4=end-c @2{ket=c if !mark_lArI() @2 bra=c del()
+  break} c=end-v4 @2{ket=c loop{v5=end-c @3{if !mark_possessives() @3 break} c=end-v5 if !mark_sU() @2 break} bra=c del()
+  v6=end-c @3{ket=c if !mark_lAr() {c=end-v6 @3} bra=c del() if !stem_suffix_chain_before_ki() {c=end-v6 @3}} break} c=end-v4
+  ket=c if !mark_lAr() {c=end-v3 @1} bra=c del() if !stem_suffix_chain_before_ki() {c=end-v3 @1} break}} break} c=end-v1
+  @0{ket=c loop{v7=end-c @1{if !mark_ndA() @1 break} c=end-v7 if !mark_nA() @0 break} loop{v8=end-c @1{if !mark_lArI() @1 bra=c
+  del() break} c=end-v8 @1{if !mark_sU() @1 bra=c del() v9=end-c @2{ket=c if !mark_lAr() {c=end-v9 @2} bra=c del() if
+  !stem_suffix_chain_before_ki() {c=end-v9 @2}} break} c=end-v8 if !stem_suffix_chain_before_ki() @0 break} break} c=end-v1
+  @0{ket=c loop{v10=end-c @1{if !mark_ndAn() @1 break} c=end-v10 if !mark_nU() @0 break} loop{v11=end-c @1{if !mark_sU() @1
+  bra=c del() v12=end-c @2{ket=c if !mark_lAr() {c=end-v12 @2} bra=c del() if !stem_suffix_chain_before_ki() {c=end-v12 @2}}
+  break} c=end-v11 if !mark_lArI() @0 break} break} c=end-v1 @0{ket=c if !mark_DAn() @0 bra=c del() v13=end-c @1{ket=c
+  loop{v14=end-c @2{if !mark_possessives() @2 bra=c del() v15=end-c @3{ket=c if !mark_lAr() {c=end-v15 @3} bra=c del() if
+  !stem_suffix_chain_before_ki() {c=end-v15 @3}} break} c=end-v14 @2{if !mark_lAr() @2 bra=c del() v16=end-c @3{if
+  !stem_suffix_chain_before_ki() {c=end-v16 @3}} break} c=end-v14 if !stem_suffix_chain_before_ki() {c=end-v13 @1} break}}
+  break} c=end-v1 @0{ket=c loop{v17=end-c @1{if !mark_nUn() @1 break} c=end-v17 if !mark_ylA() @0 break} bra=c del() v18=end-c
+  @1{loop{v19=end-c @2{ket=c if !mark_lAr() @2 bra=c del() if !stem_suffix_chain_before_ki() @2 break} c=end-v19 @2{ket=c
+  loop{v20=end-c @3{if !mark_possessives() @3 break} c=end-v20 if !mark_sU() @2 break} bra=c del() v21=end-c @3{ket=c if
+  !mark_lAr() {c=end-v21 @3} bra=c del() if !stem_suffix_chain_before_ki() {c=end-v21 @3}} break} c=end-v19 if
+  !stem_suffix_chain_before_ki() {c=end-v18 @1} break}} break} c=end-v1 @0{ket=c if !mark_lArI() @0 bra=c del() break} c=end-v1
+  @0{if !stem_suffix_chain_before_ki() @0 break} c=end-v1 @0{ket=c loop{v22=end-c @1{if !mark_DA() @1 break} c=end-v22 @1{if
+  !mark_yU() @1 break} c=end-v22 if !mark_yA() @0 break} bra=c del() v23=end-c @1{ket=c loop{v24=end-c @2{if !mark_possessives()
+  @2 bra=c del() v25=end-c @3{ket=c if !mark_lAr() {c=end-v25 @3}} break} c=end-v24 if !mark_lAr() {c=end-v23 @1} break} bra=c
+  del() ket=c if !stem_suffix_chain_before_ki() {c=end-v23 @1}} break} c=end-v1 ket=c loop{v26=end-c @0{if !mark_possessives()
+  @0 break} c=end-v26 if !mark_sU() fail break} bra=c del() v27=end-c @0{ket=c if !mark_lAr() {c=end-v27 @0} bra=c del() if
+  !stem_suffix_chain_before_ki() {c=end-v27 @0}} break} done
+post_process_last_consonants: ket=c x=findb(23) if x==0 fail bra=c pick(23) done
+append_U_to_stems_ending_with_d_or_g: ket=c bra=c loop{@0{if !eqb("d") @0 break} if !eqb("g") fail break} if !gooutb(vowel) fail
+  loop{v1=end-c @0{loop{@1{if !eqb("a") @1 break} if !eqb("ı") @0 break} set("ı") break} c=end-v1 @0{loop{@1{if !eqb("e") @1
+  break} if !eqb("i") @0 break} set("i") break} c=end-v1 @0{loop{@1{if !eqb("o") @1 break} if !eqb("u") @0 break} set("u")
+  break} c=end-v1 loop{@0{if !eqb("ö") @0 break} if !eqb("ü") fail break} set("ü") break} done
+is_reserved_word: if !eqb("ad") fail v1=end-c @0{if !eqb("soy") {c=end-v1 @0}} is c<=begin
+remove_proper_noun_suffix: v1=c @0{bra=c loop{v2=c @1{@2{if !eq("'") @2 @1} c=v2 break} c=v2 if c>=end @0 c=c+1} ket=c del()}
+  c=v1 v3=c @0{if c+2>end @0 c=c+2 loop{v4=c @1{if !eq("'") @1 c=v4 break} c=v4 if c>=end @0 c=c+1} bra=c c=end ket=c del()}
+  c=v3 done
+more_than_one_syllable_word: v1=c repeat 2 {if !goout(vowel) fail c=c+1} c=v1 done
+postlude: begin=c c=end v1=end-c @0{if !is_reserved_word() @0 fail} c=end-v1 v2=end-c append_U_to_stems_ending_with_d_or_g()
+  c=end-v2 v3=end-c post_process_last_consonants() c=end-v3 c=begin done
+stem: remove_proper_noun_suffix() if !more_than_one_syllable_word() fail begin=c c=end v1=end-c stem_nominal_verb_suffixes()
+  c=end-v1 if !B_continue_stemming_noun_suffixes fail v2=end-c stem_noun_suffixes() c=end-v2 c=begin is postlude()

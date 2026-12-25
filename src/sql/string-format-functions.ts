@@ -1,3 +1,4 @@
+import { ClickHouseError } from '../error-definitions.js';
 import { decodeByteString } from '../storage/byte-string.js';
 import {
   isLowCardinalityDataType, isNullableDataType, lowCardinalityElementDataType, type DataType,
@@ -83,13 +84,19 @@ function parsePattern(pattern: Buffer, argumentCount: number): readonly Token[] 
   return tokens;
 }
 
+function badPattern(value: unknown): ClickHouseError {
+  const kind = Array.isArray(value) ? 'Array' : typeof value === 'bigint' && value < 0n || typeof value === 'number' && value < 0 ? 'Int64'
+    : typeof value === 'number' && !Number.isInteger(value) ? 'Float64' : 'UInt64';
+  return new ClickHouseError('BAD_GET', `Bad get: has ${kind}, requested String`);
+}
+
 export function evaluateStringFormat(
   values: readonly unknown[], types: readonly DataType[], serialize: (value: unknown, type: DataType) => Buffer,
 ): string | Buffer | null {
   if (values.includes(null)) return null;
   const value = values[0];
   const pattern = typeof value === 'string' ? Buffer.from(value, 'utf8') : value instanceof Uint8Array ? Buffer.from(value) : undefined;
-  if (pattern === undefined) throw new Error('format expects a String pattern');
+  if (pattern === undefined) throw badPattern(value);
   const tokens = parsePattern(pattern, values.length - 1);
   const parts = tokens.map((token) => typeof token === 'number'
     ? stringConcatPart(values[token + 1], types[token + 1]!, serialize) : token);

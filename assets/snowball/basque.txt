@@ -1,0 +1,42 @@
+# basque
+group v aeiou
+among 0 1: idea bidea kidea pidea kundea galea tailea tzailea gunea kunea tzaga gaia aldia taldia karia karria ka tzaka la mena
+among 0 1: pena kina ezina tezina kuna tuna kizuna era bera kera pera orra korra dura gura kura tura eta keta gailua eza erreza
+among 0 1: gaitza kaitza kuntza ide bide kide pide kunde tzake tzeke le gale taile tzaile gune kune tze atze gai aldi taldi ki
+among 0 1: ari kari lari tari etari karri arazi tarazi an ean rean kan etan men pen kin rekin ezin tezin tun kizun go ago tio
+among 0 1: dako or kor tzat du gailu tu atu aldatu tatu ez errez tzez gaitz kaitz
+among 0 2: garria tza garri
+among 0 -1: arabera atseden baditu
+among 1 1: ada kada anda denda gabea kabea aldea kaldea taldea ordea zalea tzalea gilea emea kumea nea enea zionea unea gunea
+among 1 1: pea aurrea tea kotea artea ostea etxea ga anga gaia aldia taldia handia mendia geia egia degia tegia nahia ohia kia
+among 1 1: tokia oia koia aria karia laria taria eria keria teria larria kirria duria asia tia ezia bizia ontzia ka ska xka zka
+among 1 1: gibela gela kaila skila tila ola na kana ena garrena gerrena urrena zaina tzaina kina mina garna una duna asuna
+among 1 1: tasuna ondoa kondoa ngoa zioa koa takoa zkoa noa zinoa aroa taroa zaroa eroa oroa osoa toa ttoa ztoa txoa tzoa ñoa ra
+among 1 1: ara dara liara tiara tara etara tzara bera kera pera tzarra korra tra sa osa ta eta keta sta dua mendua ordua lekua
+among 1 1: burua durua tsua tua mentua estua txua zua tzua za eza eroza koitza antza gintza kintza kuntza gabe kabe kide alde
+among 1 1: kalde talde orde ge zale tzale gile eme kume ne zione une gune pe aurre te kote arte oste etxe gai di aldi taldi
+among 1 1: handi mendi gei egi degi tegi nahi ohi ki toki oi goi koi ari kari lari tari larri kirri duri asi ti ontzi ñi ak ek
+among 1 1: tarik gibel ail kail kan tan etan garren gerren urren zain tzain kin min dun asun tasun aizun ondo kondo go ngo zio
+among 1 1: ko tako etako eko tariko sko tuko zko no zino ro aro taro zaro ero giro oro oso to tto zto txo tzo gintzo ño zp ar
+among 1 1: dar behar liar tiar tar tzar kor os ket du mendu ordu leku duru tsu tu mentu estu txu zu tzu gintzu z ez eroz tz
+among 1 1: koitz
+among 1 2: garria ora tza garri ren or buru
+among 1 3: joka
+among 1 -1: aurka geldi igaro zehar
+among 1 4: en ten tzen tatu
+among 1 5: trako
+among 1 6: minutuko
+among 2 2: zlea
+among 2 1: keria la era dade tade date tate gi ki ik lanik rik larik ztik go ro ero to
+mark_regions: I_pV=end I_p1=end I_p2=end v1=c @0{loop{v2=c @1{if !in(v) @1 loop{v3=c @2{if !out(v) @2 if !goout(v) @2 c=c+1
+  break} c=v3 if !in(v) @1 if !goin(v) @1 c=c+1 break} break} c=v2 if !out(v) @0 loop{v4=c @1{if !out(v) @1 if !goout(v) @1
+  c=c+1 break} c=v4 if !in(v) @0 if c>=end @0 c=c+1 break} break} I_pV=c} c=v1 v5=c @0{if !goout(v) @0 c=c+1 if !goin(v) @0
+  c=c+1 I_p1=c if !goout(v) @0 c=c+1 if !goin(v) @0 c=c+1 I_p2=c} c=v5 done
+RV: is I_pV<=c
+R2: is I_p2<=c
+aditzak: ket=c x=findb(0) if x==0 fail bra=c if x==1 {if !RV() fail del()} else if x==2 {if !R2() fail del()} done
+izenak: ket=c x=findb(1) if x==0 fail bra=c if x==1 {if !RV() fail del()} else if x==2 {if !R2() fail del()} else if x==3
+  set("jok") else if x==4 {if I_p1>c fail del()} else if x==5 set("tra") else if x==6 set("minutu") done
+adjetiboak: ket=c x=findb(2) if x==0 fail bra=c if x==1 {if !RV() fail del()} else set("z") done
+stem: mark_regions() begin=c c=end loop{v1=end-c @0{if !aditzak() @0 next} c=end-v1 break} loop{v2=end-c @0{if !izenak() @0
+  next} c=end-v2 break} v3=end-c adjetiboak() c=end-v3 c=begin done

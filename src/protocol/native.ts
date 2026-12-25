@@ -34,6 +34,7 @@ import {
   isNullableValueType,
   isNullableDataType,
   isTupleDataType,
+  isGeoDataType,
   isVariantDataType,
   lowCardinalityElementDataType,
   jsonPathDefaultValue,
@@ -83,6 +84,8 @@ import { timeSeriesSamplesPayloadLength } from '../storage/time-series-samples.j
 import { hasTimeSeriesGridExtraState, timeSeriesGridBucketCount, timeSeriesGridEntryLength, timeSeriesGridEntryPrefixSize,
   timeSeriesGridExtraPayloadLength, timeSeriesGridPayloadLength } from '../storage/time-series-grid.js';
 import { bitmapWirePayloadLength } from '../storage/bitmap.js';
+import { vectorBitmapCount } from '../storage/numeric-indexed-vector.js';
+import { masksByteLength } from '../storage/time-series-masks.js';
 import {
   convertVersionedNativeState,
   aggregateFunctionStateBinaryEncoding,
@@ -95,10 +98,13 @@ import {
   mapStateKeyWireKind,
   validateAggregateFunctionState,
 } from '../storage/aggregate-state.js';
+import { readRegisteredState } from './registered-states.js';
 import { decodeRowBinaryDynamicType, decodeRowBinaryDynamicValue, encodeRowBinaryDynamicValue, RowBinaryIncompleteError } from './row-binary.js';
 
 export interface NativeBlockReader {
   readBytes(length: number): Promise<Buffer>;
+  /** The received bytes that the next reads return. */
+  peekBytes?(): Buffer;
 }
 
 export interface NativeBlockOptions {
@@ -139,6 +145,8 @@ export class NativeBufferReader implements NativeBlockReader {
     return this.data.byteLength - this.offset;
   }
 
+  peekBytes(): Buffer { return this.data.subarray(this.offset); }
+
   async readBytes(length: number): Promise<Buffer> {
     if (!Number.isSafeInteger(length) || length < 0 || this.offset + length > this.data.byteLength) {
       throw new Error('Native block ended before its declared data was complete');
@@ -176,6 +184,11 @@ export function encodeNativeBlock(result: QueryResult, options: NativeBlockOptio
     }
   });
   return Buffer.concat(chunks);
+}
+
+/** The data of one column as it is in a Native block, without its name and type. */
+export function encodeNativeColumnData(type: string, values: readonly unknown[], json: JsonOptions): Buffer {
+  return encodeNativeColumn(type, values, undefined, { jsonAsString: false, flattenedDynamicAndJson: false, json });
 }
 
 export async function decodeNativeBlock(
@@ -471,6 +484,7 @@ function nativeLegacyMapState(type: string): boolean {
 }
 
 function nativeWireType(type: string, preserveDateTimeTimeZone: boolean, revision?: number): string {
+  if (isGeoDataType(type)) return type;
   if (!preserveDateTimeTimeZone && /^DateTime\('[^']+'\)$/.test(type)) return 'DateTime';
   const aggregate = aggregateFunctionInfo(type);
   if (aggregate !== undefined) {
@@ -1260,6 +1274,10 @@ async function decodeNativeValues(
     const values: Buffer[] = [];
     for (let row = 0; row < rowCount; row += 1) {
       const encoding = aggregateFunctionStateBinaryEncoding(type);
+      if (encoding?.registeredState === true) {
+        values.push(await readRegisteredState(type, reader));
+        continue;
+      }
       if (encoding !== undefined) {
         const prefix = encoding.nullableState === true ? await reader.readBytes(1) : Buffer.alloc(0);
         if (prefix.length !== 0 && prefix[0] !== 0 && prefix[0] !== 1) {
@@ -1280,6 +1298,33 @@ async function decodeNativeValues(
           const length = await readVarUInt(reader);
           pushState(Buffer.concat([flag, kind, encodeAggregateFunctionVarUInt(length),
             await reader.readBytes(bitmapWirePayloadLength(kind[0]!, length, width))]));
+          continue;
+        }
+        if (encoding.timeSeriesMasksState === true) {
+          const parts = [await reader.readBytes(2)];
+          if (parts[0]![1] !== 0) {
+            const steps = await readVarUInt(reader);
+            parts.push(encodeAggregateFunctionVarUInt(steps), await reader.readBytes(masksByteLength(steps, 8)));
+            for (let step = 0n; step < steps; step++) {
+              const count = await readVarUInt(reader);
+              parts.push(encodeAggregateFunctionVarUInt(count), await reader.readBytes(masksByteLength(count, 16)));
+            }
+          }
+          pushState(Buffer.concat(parts));
+          continue;
+        }
+        if (encoding.numericIndexedVectorState !== undefined) {
+          const parts = [await reader.readBytes(8)];
+          for (let bitmaps = vectorBitmapCount(parts[0]!); bitmaps > 0; bitmaps--) {
+            const flag = await reader.readBytes(1);
+            parts.push(flag);
+            if (flag[0] === 1) continue;
+            const kind = await reader.readBytes(1);
+            const length = await readVarUInt(reader);
+            parts.push(kind, encodeAggregateFunctionVarUInt(length),
+              await reader.readBytes(bitmapWirePayloadLength(kind[0]!, length, encoding.numericIndexedVectorState.width)));
+          }
+          pushState(Buffer.concat(parts));
           continue;
         }
         if (encoding.sequenceState !== undefined) {

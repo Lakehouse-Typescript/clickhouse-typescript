@@ -1,0 +1,80 @@
+# estonian
+group V1 aeiouäõöü
+group RV aeiou
+group KI bdfghkpstzšž
+group GI aceijlmnoqruvwxäõöü
+among 0 1: gi
+among 0 2: ki
+among 1 3: da b me n
+among 1 1: mata ksid nuksid sime ksime nuksime dakse takse site ksite nuksite sin ksin nuksin daks taks
+among 1 2: akse
+among 2 -1: aa ee ii oo uu ää õõ öö üü
+among 3 1: lane lasse lasi last
+among 3 3: line lisse lisi list
+among 3 2: mine misse misi mist
+strings 3 lase|mise|lise
+among 4 1: ga ta le sse l s ks lt st
+among 4 2: t
+among 5 2: ""
+among 5 1: las lis mis
+among 5 -1: t
+strings 5 e|
+among 6 4: d de
+among 6 2: sid
+among 6 1: ikkude ike ikke
+among 6 3: te
+among 7 -1: va du nu tu
+among 8 1: kk
+among 8 2: pp
+among 8 3: tt
+strings 8 k|p|t
+among 9 2: ma
+among 9 1: mai m
+among 10 1: joob jood joodakse jooma joomata joome joon joote joovad juua juuakse jõi jõid jõime jõin jõite
+among 10 12: jäi jäid jäime jäin jäite jääb jääd jääda jäädakse jäädi jääks jääksid jääksime jääksin jääksite jääma jäämata
+among 10 12: jääme jään jääte jäävad
+among 10 4: keeb keed keedakse keeks keeksid keeksime keeksin keeksite keema keemata keeme keen kees keeta keete keevad
+among 10 8: käia käiakse käib käid käidi käiks käiksid käiksime käiksin käiksite käima käimata käime käin käis käite käivad
+among 10 16: laob laod laoks laoksid laoksime laoksin laoksite laome laon laote laovad
+among 10 14: loeb loed loeks loeksid loeksime loeksin loeksite loeme loen loete loevad
+among 10 7: loob lood loodi looks looksid looksime looksin looksite looma loomata loome loon loote loovad luua luuakse
+among 10 6: lõi lõid lõime lõin lõite
+among 10 5: lööb lööd löödakse löödi lööks lööksid lööksime lööksin lööksite lööma löömata lööme löön lööte löövad lüüa lüüakse
+among 10 13: müüa müüakse müüb müüd müüdi müüks müüksid müüksime müüksin müüksite müüma müümata müüme müün müüs müüte müüvad
+among 10 18: näeb näed näeks näeksid näeksime näeksin näeksite näeme näen näete näevad nägema nägemata näha nähakse nähti
+among 10 15: põeb põed põeks põeksid põeksime põeksin põeksite põeme põen põete põevad
+among 10 2: saab saad saada saadakse saadi saaks saaksid saaksime saaksin saaksite saama saamata saame saan saate saavad sai
+among 10 2: said saime sain saite
+among 10 9: sõi sõid sõime sõin sõite sööb sööd söödakse söödi sööks sööksid sööksime sööksin sööksite sööma söömata sööme söön
+among 10 9: sööte söövad süüa süüakse
+among 10 17: teeb teed teeks teeksid teeksime teeksin teeksite teeme teen teete teevad tegema tegemata teha tehakse tehti
+among 10 10: toob tood toodi tooks tooksid tooksime tooksin tooksite tooma toomata toome toon toote toovad tuua tuuakse tõi tõid
+among 10 10: tõime tõin tõite
+among 10 3: viia viiakse viib viid viidi viiks viiksid viiksime viiksin viiksite viima viimata viime viin viisime viisin viisite
+among 10 3: viite viivad
+among 10 11: võib võid võida võidakse võidi võiks võiksid võiksime võiksin võiksite võima võimata võime võin võis võite võivad
+strings 10 joo|saa|viima|keesi|löö|lõi|loo|käisi|söö|too|võisi|jääma|müüsi|luge|põde|ladu|tegi|nägi
+mark_regions: I_p1=end loop{v1=c if !goout(V1) fail c=c+1 if !goin(V1) fail c=c+1 break} I_p1=c done
+emphasis: if c<I_p1 fail v2=begin begin=I_p1 ket=c x=findb(0) if x==0 {begin=v2 fail} bra=c begin=v2 v3=end-c if c-4<begin fail
+  c=c-4 c=end-v3 if x==1 {v4=end-c if !inb(GI) fail c=end-v4 v5=end-c @0{if !LONGV() @0 fail} c=end-v5 del()} else {if !inb(KI)
+  fail del()} done
+verb: if c<I_p1 fail v2=begin begin=I_p1 ket=c x=findb(1) if x==0 {begin=v2 fail} bra=c begin=v2 if x==1 del() else if x==2
+  set("a") else {if !inb(V1) fail del()} done
+LONGV: is findb(2)!=0
+i_plural: if c<I_p1 fail v2=begin begin=I_p1 ket=c if !eqb("i") {begin=v2 fail} bra=c begin=v2 if !inb(RV) fail del() done
+special_noun_endings: if c<I_p1 fail v2=begin begin=I_p1 ket=c x=findb(3) if x==0 {begin=v2 fail} bra=c begin=v2 pick(3) done
+case_ending: if c<I_p1 fail v2=begin begin=I_p1 ket=c x=findb(4) if x==0 {begin=v2 fail} bra=c begin=v2 if x==1 loop{@0{if
+  !inb(RV) @0 break} if !LONGV() fail break} else {v3=end-c if c-4<begin fail c=c-4 c=end-v3} del() done
+plural_three_first_cases: if c<I_p1 fail v2=begin begin=I_p1 ket=c x=findb(6) if x==0 {begin=v2 fail} bra=c begin=v2 if x==1
+  set("iku") else if x==2 {v3=end-c @0{if !LONGV() @0 fail} c=end-v3 del()} else if x==3 loop{v4=end-c @0{v5=end-c if c-4<begin
+  @0 c=c-4 c=end-v5 x=findb(5) if x>0 pick(5) break} c=end-v4 set("t") break} else {loop{@0{if !inb(RV) @0 break} if !LONGV()
+  fail break} del()} done
+nu: if c<I_p1 fail v2=begin begin=I_p1 ket=c if findb(7)==0 {begin=v2 fail} bra=c begin=v2 del() done
+undouble_kpt: if !inb(V1) fail if I_p1>c fail ket=c x=findb(8) if x==0 fail bra=c pick(8) done
+degrees: if c<I_p1 fail v2=begin begin=I_p1 ket=c x=findb(9) if x==0 {begin=v2 fail} bra=c begin=v2 if x==1 {if !inb(RV) fail
+  del()} else del() done
+substantive: v1=end-c special_noun_endings() c=end-v1 v2=end-c case_ending() c=end-v2 v3=end-c plural_three_first_cases()
+  c=end-v3 v4=end-c degrees() c=end-v4 v5=end-c i_plural() c=end-v5 v6=end-c nu() c=end-v6 done
+verb_exceptions: bra=c x=find(10) if x==0 fail ket=c if c<end fail pick(10) done
+stem: v1=c @0{if !verb_exceptions() @0 fail} c=v1 v2=c mark_regions() c=v2 begin=c c=end v3=end-c emphasis() c=end-v3 v4=end-c
+  @0{loop{v5=end-c @1{if !verb() @1 break} c=end-v5 substantive() break}} c=end-v4 v6=end-c undouble_kpt() c=end-v6 c=begin done

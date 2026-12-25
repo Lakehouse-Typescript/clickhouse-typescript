@@ -1,0 +1,34 @@
+# russian
+group v аеиоуыэюя
+among 0 1: в вши вшись
+among 0 2: ив ыв ивши ывши ившись ывшись
+among 1 1: ее ие ое ые ими ыми ей ий ой ый ем им ом ым его ого ему ому их ых ею ою ую юю ая яя
+among 2 1: ем нн вш щ ющ
+among 2 2: ивш ывш ующ
+among 3 1: сь ся
+among 4 1: ла на ете йте ли й л ем н ло но нно ет ют ны ть ешь
+among 4 2: ила ыла ена ите ейте уйте или ыли ей уй ил ыл им ым ен ило ыло ено ует ит ыт уют ят ены ить ыть ишь ю ую
+among 5 1: а ев ов е ие ье и еи ии ами ями иями й ей ией ий ой ам ем ием ом ям иям о у ах ях иях ы ь ю ию ью я ия ья
+among 6 1: ост ость
+among 7 1: ейше ейш
+among 7 2: н
+among 7 3: ь
+mark_regions: I_pV=end I_p2=end v1=c @0{if !goout(v) @0 c=c+1 I_pV=c if !goin(v) @0 c=c+1 if !goout(v) @0 c=c+1 if !goin(v) @0
+  c=c+1 I_p2=c} c=v1 done
+perfective_gerund: ket=c x=findb(0) if x==0 fail bra=c if x==1 {loop{@0{if !eqb("а") @0 break} if !eqb("я") fail break} del()}
+  else del() done
+adjective: ket=c if findb(1)==0 fail bra=c del() done
+adjectival: if !adjective() fail v1=end-c @0{ket=c x=findb(2) if x==0 {c=end-v1 @0} bra=c if x==1 {loop{@1{if !eqb("а") @1
+  break} if !eqb("я") {c=end-v1 @0} break} del()} else del()} done
+reflexive: ket=c if findb(3)==0 fail bra=c del() done
+verb: ket=c x=findb(4) if x==0 fail bra=c if x==1 {loop{@0{if !eqb("а") @0 break} if !eqb("я") fail break} del()} else del()
+  done
+noun: ket=c if findb(5)==0 fail bra=c del() done
+derivational: ket=c if findb(6)==0 fail bra=c if I_p2>c fail del() done
+tidy_up: ket=c x=findb(7) if x==0 fail bra=c if x==1 {del() ket=c if !eqb("н") fail bra=c if !eqb("н") fail del()} else if x==2
+  {if !eqb("н") fail del()} else del() done
+stem: v1=c @0{loop{v2=c @1{loop{v3=c @2{bra=c if !eq("ё") @2 ket=c c=v3 break} c=v3 if c>=end @1 c=c+1} set("е") next} c=v2
+  break}} c=v1 mark_regions() begin=c c=end if c<I_pV fail v5=begin begin=I_pV v6=end-c @0{loop{v7=end-c @1{if
+  !perfective_gerund() @1 break} c=end-v7 v8=end-c @1{if !reflexive() {c=end-v8 @1}} loop{v9=end-c @1{if !adjectival() @1 break}
+  c=end-v9 @1{if !verb() @1 break} c=end-v9 if !noun() @0 break} break}} c=end-v6 v10=end-c @0{ket=c if !eqb("и") {c=end-v10 @0}
+  bra=c del()} v11=end-c derivational() c=end-v11 v12=end-c tidy_up() c=end-v12 begin=v5 c=begin done

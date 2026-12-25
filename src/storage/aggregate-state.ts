@@ -18,6 +18,9 @@ import { exactQuantileValues, exactQuantileVariant, weightedExactQuantileValues,
 import { interpolatedWeightedQuantileValues } from './weighted-interpolated-quantile.js';
 import { clickHouseHashMapValues } from './clickhouse-hash-map.js';
 import { distinctKeysInHashOrder } from './distinct-hash.js';
+import { nodeMapOrder } from './aggregates/node-map-order.js';
+import { ClickHouseError, IncompleteStateError } from '../error-definitions.js';
+import { mergedState, readState, registeredStateLength, stateOfRows, writeState } from './aggregates/combinators.js';
 import { addWindowFunnel, decodeWindowFunnel, emptyWindowFunnel, encodeWindowFunnel, mergeWindowFunnel,
   windowFunnelLevel, windowFunnelModes, windowFunnelStateLength, type WindowFunnelState } from './window-funnel.js';
 import { addSequence, decodeSequence, emptySequence, encodeSequence, mergeSequence, parseSequencePattern,
@@ -28,16 +31,15 @@ import { addTimeSeriesGrid, decodeTimeSeriesGrid, emptyTimeSeriesGrid, encodeTim
   timeSeriesGridStateLength, timeSeriesGridValue, type TimeSeriesGridState } from './time-series-grid.js';
 import { aggregateIntegerLayout, aggregateIntegerValue, wrapAggregateInteger } from './aggregate-sum.js';
 import { bitmapIntegerLayout, type BitmapIntegerLayout } from './bitmap.js';
+import { addVectorValue, combineVectors, decodeVector, emptyVector, encodeVector, vectorBitParameters, vectorStateLength, vectorSum,
+  type NumericIndexedVector } from './numeric-indexed-vector.js';
+import { addMasksRow, decodeMasks, emptyMasks, encodeMasks, isMasksFunction, masksValue, mergeMasks, type MasksFunction,
+  type TimeSeriesMasks } from './time-series-masks.js';
 import { addBitmapAggregate, bitmapAggregateOperation, bitmapAggregateStateLength, bitmapAggregateValue,
   decodeBitmapAggregate, emptyBitmapAggregate, encodeBitmapAggregate, mergeBitmapAggregate,
   type BitmapAggregateOperation, type BitmapAggregateState } from './bitmap-aggregate.js';
 import { decodeBoolByte, encodeBoolByte } from './bool-byte.js';
-import {
-  decodeSignedBigIntLE,
-  encodeSignedBigIntLE,
-  formatDecimalValue,
-  decimalTypeInfo,
-} from './decimal.js';
+import { decodeSignedBigIntLE, encodeSignedBigIntLE, decimalTypeInfo } from './decimal.js';
 import { enumCodeForValue, enumDefaultValue } from './enums.js';
 import { encodeFixedStringValue, fixedStringLength, isFixedStringDataType } from './fixed-string.js';
 import { decodeAddressValue, encodeAddressValue, normalizeAddressValue } from './address-types.js';
@@ -67,6 +69,8 @@ import {
   decodeSpaceSaving, emptySpaceSaving, encodeSpaceSaving, insertSpaceSaving, mergeSpaceSaving, topSpaceSaving,
   type SpaceSavingConfig, type SpaceSavingState,
 } from './space-saving.js';
+import { FloatTotal } from './float-total.js';
+import { decimalToFloat64 } from './integer-to-float.js';
 import {
   aggregateFunctionInfo as parseAggregateFunctionInfo,
   aggregateFunctionDataType,
@@ -385,7 +389,9 @@ type MapCombinatorEntry = { key: ColumnValue; state: Uint8Array };
 function encodeMapCombinatorStates(plan: MapCombinatorPlan, entries: readonly MapCombinatorEntry[]): Buffer {
   if (entries.length > MAX_GROUP_ARRAY_STATE_ELEMENTS) throw new Error('Oversized map aggregate state');
   const chunks = [encodeAggregateFunctionVarUInt(BigInt(entries.length))];
-  for (const { key, state } of entries) chunks.push(encodeMapStateKey(plan.keyType, key), Buffer.from(state));
+  for (const { key, state } of nodeMapOrder(entries, plan.keyType, (entry) => entry.key)) {
+    chunks.push(encodeMapStateKey(plan.keyType, key), Buffer.from(state));
+  }
   return Buffer.concat(chunks);
 }
 
@@ -419,6 +425,8 @@ function mapCombinatorStates(plan: MapCombinatorPlan, value: unknown): Map<strin
 }
 
 export function createEmptyAggregateFunctionState(type: DataType): Uint8Array {
+  const instance = aggregateFunctionInfo(type)?.instance;
+  if (instance !== undefined) return writeState(instance, instance.create());
   const parsed = aggregateFunctionInfo(type);
   const plan = parsed === undefined ? undefined : aggregateCombinatorStatePlan(parsed);
   if (plan?.kind === 'foreach') return encodeForEachStates([]);
@@ -460,6 +468,8 @@ export interface AggregateFunctionStateBinaryEncoding {
   readonly timeSeriesSamplesState?: TimeSeriesSamplesLayout;
   readonly timeSeriesGridState?: TimeSeriesGridLayout;
   readonly bitmapState?: { readonly width: number; readonly initialized: boolean };
+  readonly numericIndexedVectorState?: { readonly width: number };
+  readonly timeSeriesMasksState?: true;
   readonly maximumArrayElementByteLength?: number;
   readonly maximumElementCount?: number;
   readonly componentEncodings?: readonly AggregateFunctionStateComponentBinaryEncoding[];
@@ -471,6 +481,8 @@ export interface AggregateFunctionStateBinaryEncoding {
   readonly uniqHllKeyByteLength?: number;
   readonly combinedConfig?: CombinedConfig;
   readonly uniqUpTo?: { readonly keyWidth: number; readonly threshold: number };
+  /** The function comes from `aggregates/registry.ts`: `aggregateFunctionStateBinaryLength` parses its states. */
+  readonly registeredState?: boolean;
 }
 
 export interface AggregateFunctionStateComponentBinaryEncoding {
@@ -485,6 +497,7 @@ export function aggregateFunctionStateBinaryEncoding(
 ): AggregateFunctionStateBinaryEncoding | undefined {
   const parsed = aggregateFunctionInfo(type);
   if (parsed === undefined) return undefined;
+  if (parsed.instance !== undefined) return { fixedByteLength: 0, trailingVarUInt: false, registeredState: true };
   const plan = aggregateCombinatorStatePlan(parsed);
   if (plan?.kind === 'foreach') return { fixedByteLength: 0, trailingVarUInt: false, forEachState: { nestedType: plan.nestedType } };
   if (plan?.kind === 'map') return { fixedByteLength: 0, trailingVarUInt: false, mapState: { keyType: plan.keyType, nestedType: plan.nestedType } };
@@ -520,6 +533,9 @@ function aggregateFunctionStateBinaryEncodingForInfo(info: AggregateFunctionInfo
   if (layout.kind === 'timeSeriesSamples') return { fixedByteLength: 0, trailingVarUInt: false, timeSeriesSamplesState: layout.layout };
   if (layout.kind === 'bitmap') return { fixedByteLength: 0, trailingVarUInt: false,
     bitmapState: { width: layout.layout.width, initialized: layout.operation !== 'build' && info.version !== 0 } };
+  if (layout.kind === 'numericIndexedVector') return { fixedByteLength: 0, trailingVarUInt: false,
+    numericIndexedVectorState: { width: bitmapIntegerLayout(layout.index)!.width } };
+  if (layout.kind === 'timeSeriesMasks') return { fixedByteLength: 0, trailingVarUInt: false, timeSeriesMasksState: true };
   if (layout.kind === 'retention') return { fixedByteLength: 4, trailingVarUInt: false };
   if (layout.kind === 'movingArray') return { fixedByteLength: 0, trailingVarUInt: false, leadingVarUInt: true,
     arrayElementByteLength: layout.numeric.width, maximumElementCount: MAX_GROUP_ARRAY_STATE_ELEMENTS };
@@ -660,6 +676,7 @@ export function aggregateFunctionStateBinaryLength(
   offset = 0,
 ): number | undefined {
   const parsed = aggregateFunctionInfo(type);
+  if (parsed?.instance !== undefined) return registeredStateLength(parsed.instance, bytes, offset);
   if (parsed === undefined) return undefined;
   const plan = aggregateCombinatorStatePlan(parsed);
   if (plan?.kind === 'foreach') return readForEachStates(plan.nestedType, bytes, offset).byteLength;
@@ -738,6 +755,8 @@ function aggregateFunctionStateBinaryLengthForInfo(info: AggregateFunctionInfo, 
   if (layout.kind === 'timeSeriesGrid') return timeSeriesGridStateLength(data, offset, layout.layout);
   if (layout.kind === 'timeSeriesSamples') return timeSeriesSamplesStateLength(data, offset, layout.layout);
   if (layout.kind === 'bitmap') return bitmapAggregateStateLength(data, offset, layout.layout, layout.operation !== 'build' && info.version !== 0);
+  if (layout.kind === 'numericIndexedVector') return vectorStateLength(data, offset, layout.index);
+  if (layout.kind === 'timeSeriesMasks') return decodeMasks(layout.name, data, offset).length;
   if (layout.kind === 'retention') {
     if (offset + 4 > data.length) throw new Error('Incomplete retention state');
     return 4;
@@ -970,7 +989,35 @@ function decodeGroupConcatState(data: Buffer, offset: number, limited: boolean):
     length: cursor - offset };
 }
 
+/** Converts a String with the bytes of a state, like `CAST(unhex('...') AS AggregateFunction(...))`. */
+export function aggregateFunctionStateFromBytes(type: DataType, value: unknown): Uint8Array {
+  const bytes = typeof value === 'string' ? Buffer.from(value) : Buffer.from(value as Uint8Array);
+  const incomplete = (required: number): ClickHouseError => new ClickHouseError('CANNOT_READ_ALL_DATA',
+    `Cannot read all data. Bytes read: ${bytes.length}. Bytes expected: ${required}`);
+  let length: number | undefined;
+  try {
+    length = aggregateFunctionStateBinaryLength(type, bytes);
+  } catch (error) {
+    if (error instanceof IncompleteStateError) throw incomplete(error.required);
+    if (error instanceof ClickHouseError) throw error;
+    throw incomplete(bytes.length + 1);
+  }
+  const name = /^AggregateFunction\((?:\d+, )?(\w+)/.exec(type)?.[1];
+  if (length === undefined) throw new ClickHouseError('NOT_IMPLEMENTED', `Conversion of a String to a state of ${name} is not supported`);
+  if (length > bytes.length) throw incomplete(length);
+  if (length < bytes.length) {
+    throw new ClickHouseError('BAD_ARGUMENTS',
+      `AggregateFunction state for \`${name}\` has ${bytes.length - length} trailing byte(s) after deserialization`);
+  }
+  return validateAggregateFunctionState(type, bytes);
+}
+
 export function validateAggregateFunctionState(type: DataType, value: unknown): Uint8Array {
+  const instance = aggregateFunctionInfo(type)?.instance;
+  if (instance !== undefined) {
+    readState(instance, value);
+    return value as Uint8Array;
+  }
   const parsed = aggregateFunctionInfo(type);
   const plan = parsed === undefined ? undefined : aggregateCombinatorStatePlan(parsed);
   if (plan?.kind === 'foreach') {
@@ -997,6 +1044,7 @@ export function validateAggregateFunctionState(type: DataType, value: unknown): 
 
 export function convertVersionedNativeState(type: string, value: Uint8Array, direction: 'read' | 'write'): Buffer {
   const parsed = aggregateFunctionInfo(type);
+  if (parsed?.instance !== undefined) return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
   const plan = parsed === undefined ? undefined : aggregateCombinatorStatePlan(parsed);
   if (plan?.kind === 'foreach' && parsed !== undefined) {
     const source = direction === 'read' && parsed.version === 1
@@ -1044,10 +1092,17 @@ export function convertVersionedNativeState(type: string, value: Uint8Array, dir
     convertUniqSketch(state, direction === 'read' ? 0 : 1, direction === 'read' ? 1 : 0)]);
 }
 
+/**
+ * The state of an aggregate function for these rows. Without GROUP BY, ClickHouse adds floating point numbers of a block in
+ * lanes. The rows of a group are added one after the other, which `order` says, because the last digits depend on it.
+ */
 export function aggregateFunctionStateForRows(
   type: AggregateFunctionDataType,
   rows: readonly (readonly unknown[])[],
+  order: 'block' | 'rows' = 'block',
 ): Uint8Array {
+  const instance = aggregateFunctionInfo(type)?.instance;
+  if (instance !== undefined) return writeState(instance, stateOfRows(instance, rows));
   let info = aggregateFunctionInfo(type);
   if (info === undefined) throw new Error(`${type} is not a supported AggregateFunction type`);
   const plan = aggregateCombinatorStatePlan(info);
@@ -1065,7 +1120,7 @@ export function aggregateFunctionStateForRows(
         (positions[index] ??= []).push(arrays.map((value) => value[index]));
       }
     }
-    return encodeForEachStates(positions.map((position) => aggregateFunctionStateForRows(plan.nestedType, position)));
+    return encodeForEachStates(positions.map((position) => aggregateFunctionStateForRows(plan.nestedType, position, 'rows')));
   }
   if (plan?.kind === 'map') {
     const groups = new Map<string, { key: ColumnValue; rows: unknown[][] }>();
@@ -1089,7 +1144,7 @@ export function aggregateFunctionStateForRows(
       }
     }
     return encodeMapCombinatorStates(plan, [...groups.values()].map(({ key, rows }) =>
-      ({ key, state: plan.nullResult === undefined ? aggregateFunctionStateForRows(plan.nestedType, rows)
+      ({ key, state: plan.nullResult === undefined ? aggregateFunctionStateForRows(plan.nestedType, rows, 'rows')
         : createEmptyAggregateFunctionState(plan.nestedType) })));
   }
   if (plan?.kind === 'distinct') {
@@ -1117,7 +1172,7 @@ export function aggregateFunctionStateForRows(
         present = selected.some((row) => row.every((value, index) => !isSkippedAggregateValue(value, info!.argumentTypes[index])));
       }
     }
-    return wrapFillState(plan, aggregateFunctionStateForRows(plan.nestedType, selected), present);
+    return wrapFillState(plan, aggregateFunctionStateForRows(plan.nestedType, selected, order), present);
   }
   for (;;) {
     const array = arrayAggregateFunction(info.functionName);
@@ -1143,7 +1198,15 @@ export function aggregateFunctionStateForRows(
   if ((base === 'topk' || base === 'topkweighted') && rows.length > 0) {
     (accumulator.space as SpaceSavingState).initialized = true;
   }
-  if (base === 'sumkahan' && decimalTypeInfo(uniqExactArgumentType(info.argumentTypes[0]!)) === undefined) {
+  if (order === 'block' && (base === 'sum' || base === 'avg') && /^Float(?:32|64)$/.test(baseDataType(uniqExactArgumentType(info.argumentTypes[0]!)))) {
+    addFloatBlock(accumulator, rows, conditionalAggregateBase(info.functionName) !== undefined);
+    return encodeState(type, info, accumulator);
+  }
+  if (order === 'block' && base === info.functionName && !base.endsWith('stable') && rows.length >= 2 * STATISTIC_LANES &&
+      (isVarianceFunction(base) || isBivariateStatisticFunction(base))) {
+    return encodeState(type, info, statisticInLanes(accumulator, rows, info));
+  }
+  if (order === 'block' && base === 'sumkahan' && decimalTypeInfo(uniqExactArgumentType(info.argumentTypes[0]!)) === undefined) {
     addKahanBatch(accumulator, rows, conditionalAggregateBase(info.functionName) !== undefined);
     return encodeState(type, info, accumulator);
   }
@@ -1198,6 +1261,8 @@ export function aggregateFunctionStateForRows(
 }
 
 export function aggregateFunctionValueForRows(type: AggregateFunctionDataType, rows: readonly (readonly unknown[])[]): ColumnValue {
+  const instance = aggregateFunctionInfo(type)?.instance;
+  if (instance !== undefined) return instance.finalize(stateOfRows(instance, rows)) as ColumnValue;
   const info = requireAggregateFunctionInfo(type);
   const parsed = aggregateFunctionInfo(type)!;
   const plan = aggregateCombinatorStatePlan(parsed);
@@ -1221,8 +1286,9 @@ export function aggregateFunctionValueForRows(type: AggregateFunctionDataType, r
     return aggregateFunctionValueForRows(plan.nestedType, selected);
   }
   const base = conditionalAggregateBase(info.functionName) ?? info.functionName;
-  if (!isInterpolatedWeightedQuantileFunction(info.functionName) && !isBFloat16QuantileFunction(base) && !isPrometheusHistogramQuantileFunction(base)) {
-    return finalizeAggregateFunctionState(type, aggregateFunctionStateForRows(type, rows));
+  if (!isInterpolatedWeightedQuantileFunction(info.functionName) && !isBFloat16QuantileFunction(base) && !isPrometheusHistogramQuantileFunction(base) &&
+      !base.startsWith('topk')) {
+    return finalizeAggregateFunctionState(type, aggregateFunctionStateForRows(type, rows, 'rows'));
   }
   const accumulator = emptyAccumulator(info.functionName, info.parameters, info.argumentTypes);
   for (const row of rows) addRow(info.functionName, accumulator, row, info.argumentTypes, info.parameters);
@@ -1243,6 +1309,8 @@ export function mergeAggregateFunctionStates(
   left: unknown,
   right: unknown,
 ): Uint8Array {
+  const instance = aggregateFunctionInfo(type)?.instance;
+  if (instance !== undefined) return writeState(instance, mergedState(instance, [left, right]));
   const parsed = aggregateFunctionInfo(type);
   const plan = parsed === undefined ? undefined : aggregateCombinatorStatePlan(parsed);
   if (plan?.kind === 'foreach') {
@@ -1277,6 +1345,7 @@ export function mergeAggregateFunctionStates(
 
 export function convertLegacyMapNativeState(type: DataType, value: Uint8Array, targetVersion: 0 | 1): Uint8Array {
   const parsed = aggregateFunctionInfo(type);
+  if (parsed?.instance !== undefined) return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
   const plan = parsed === undefined ? undefined : aggregateCombinatorStatePlan(parsed);
   if (plan?.kind === 'foreach') {
     return encodeForEachStates(forEachStates(plan, value).map((state) => convertLegacyMapNativeState(plan.nestedType, state, targetVersion)));
@@ -1301,6 +1370,8 @@ export function convertLegacyMapNativeState(type: DataType, value: Uint8Array, t
 }
 
 export function mergeAggregateFunctionStateValues(type: DataType, values: readonly unknown[]): Uint8Array {
+  const instance = aggregateFunctionInfo(type)?.instance;
+  if (instance !== undefined) return writeState(instance, mergedState(instance, values));
   const parsed = aggregateFunctionInfo(type);
   if (parsed !== undefined && aggregateCombinatorStatePlan(parsed) !== undefined) {
     let state = createEmptyAggregateFunctionState(type);
@@ -1318,6 +1389,8 @@ export function mergeAggregateFunctionStateValues(type: DataType, values: readon
 export function finalizeMergedAggregateFunctionStates(
   type: DataType, values: readonly unknown[], resultType: DataType = type,
 ): ColumnValue {
+  const instance = aggregateFunctionInfo(resultType)?.instance;
+  if (instance !== undefined) return instance.finalize(mergedState(instance, values)) as ColumnValue;
   const info = aggregateFunctionInfo(type);
   const plan = info === undefined ? undefined : aggregateCombinatorStatePlan(info);
   const resultInfo = aggregateFunctionInfo(resultType);
@@ -1355,6 +1428,8 @@ export function mergeAggregateFunctionStateValuesAs(
   sourceType: DataType,
   values: readonly unknown[],
 ): Uint8Array {
+  const instance = aggregateFunctionInfo(targetType)?.instance;
+  if (instance !== undefined) return writeState(instance, mergedState(instance, values));
   if (targetType === sourceType) return mergeAggregateFunctionStateValues(targetType, values);
   const target = requireAggregateFunctionInfo(targetType);
   const source = requireAggregateFunctionInfo(sourceType);
@@ -1384,6 +1459,8 @@ export function mergeAggregateFunctionStateValuesAs(
 }
 
 export function finalizeAggregateFunctionState(type: DataType, value: unknown): ColumnValue {
+  const instance = aggregateFunctionInfo(type)?.instance;
+  if (instance !== undefined) return instance.finalize(readState(instance, value)) as ColumnValue;
   const parsed = aggregateFunctionInfo(type);
   const plan = parsed === undefined ? undefined : aggregateCombinatorStatePlan(parsed);
   if (plan?.kind === 'foreach') return forEachStates(plan, value).map((state) => finalizeAggregateFunctionState(plan.nestedType, state));
@@ -1417,7 +1494,7 @@ function requireAggregateFunctionInfo(type: DataType): AggregateFunctionInfo {
   return nestedArrayAggregateInfo(info);
 }
 
-function encodeState(
+export function encodeState(
   type: DataType,
   info: AggregateFunctionInfo,
   accumulator: AggregateState,
@@ -1496,6 +1573,8 @@ function encodeState(
   if (layout?.kind === 'windowFunnel') return encodeWindowFunnel(accumulator as WindowFunnelState, layout.width, layout.once);
   if (layout?.kind === 'sequence') return encodeSequence(accumulator as SequenceState, layout.width);
   if (layout?.kind === 'bitmap') return encodeBitmapAggregate(accumulator as BitmapAggregateState, layout.operation, info.version);
+  if (layout?.kind === 'numericIndexedVector') return encodeVector(accumulator as NumericIndexedVector);
+  if (layout?.kind === 'timeSeriesMasks') return encodeMasks(layout.name, accumulator as unknown as TimeSeriesMasks);
   if (layout?.kind === 'retention') {
     const bytes = Buffer.allocUnsafe(4);
     bytes.writeUInt32LE(Number(accumulator.events) >>> 0);
@@ -1703,7 +1782,7 @@ function encodeState(
   return Buffer.concat([STATE_HEADER, length, payload]);
 }
 
-function encodeSingleValueState(layout: AnySingleValueStateLayout, value: unknown, hasValue: boolean): Buffer {
+export function encodeSingleValueState(layout: AnySingleValueStateLayout, value: unknown, hasValue: boolean): Buffer {
   if (layout.kind === 'generic') {
     return hasValue ? Buffer.concat([Buffer.from([1]), encodeSortedArrayField(layout.type, value as ColumnValue)]) : Buffer.from([0]);
   }
@@ -1723,7 +1802,7 @@ function encodeSingleValueState(layout: AnySingleValueStateLayout, value: unknow
   return Buffer.concat([Buffer.from([1]), encodeNumericState(layout, value)]);
 }
 
-function decodeState(
+export function decodeState(
   type: DataType,
   info: NonNullable<ReturnType<typeof aggregateFunctionInfo>>,
   value: unknown,
@@ -1749,7 +1828,7 @@ function decodeState(
         isGKQuantileFunction(conditionalAggregateBase(info.functionName) ?? info.functionName) ||
         isBFloat16QuantileFunction(conditionalAggregateBase(info.functionName) ?? info.functionName) ||
         isPrometheusHistogramQuantileFunction(conditionalAggregateBase(info.functionName) ?? info.functionName)) decoded.hasInput = true;
-    if ((conditionalAggregateBase(info.functionName) ?? info.functionName) === 'windowfunnel' ||
+    if (['windowfunnel', 'groupnumericindexedvector'].includes(conditionalAggregateBase(info.functionName) ?? info.functionName) ||
         isSequenceFunction(conditionalAggregateBase(info.functionName) ?? info.functionName) ||
         bitmapAggregateOperation(conditionalAggregateBase(info.functionName) ?? info.functionName) !== undefined) decoded.hasValue = true;
     return decoded;
@@ -1866,6 +1945,12 @@ function decodeState(
     return decodeWindowFunnel(bytes, 0, layout.width, layout.once, layout.order, layout.steps);
   }
   if (layout?.kind === 'bitmap') return decodeBitmapAggregate(bytes, layout.layout, layout.operation, info.version);
+  if (layout?.kind === 'numericIndexedVector') return decodeVector(bytes, layout.index, layout.value);
+  if (layout?.kind === 'timeSeriesMasks') {
+    const { state, length } = decodeMasks(layout.name, bytes);
+    if (length !== bytes.length) throw new Error('Invalid time series masks state size');
+    return { ...state };
+  }
   if (layout?.kind === 'sequence') {
     if (sequenceStateLength(bytes, 0, layout.width) !== bytes.length) throw new Error('Invalid sequence state size');
     return decodeSequence(bytes, 0, layout.width, layout.signed);
@@ -2134,7 +2219,7 @@ function decodeState(
   return decoded.accumulator;
 }
 
-function decodeSingleValueState(
+export function decodeSingleValueState(
   layout: AnySingleValueStateLayout,
   bytes: Buffer,
   offset: number,
@@ -2199,10 +2284,15 @@ function decodeTaggedValue(value: unknown): unknown {
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, decodeTaggedValue(item)]));
 }
 
-function emptyAccumulator(functionName: string, parameters?: readonly AggregateFunctionParameter[], argumentTypes: readonly DataType[] = []): AggregateState {
+export function emptyAccumulator(functionName: string, parameters?: readonly AggregateFunctionParameter[], argumentTypes: readonly DataType[] = []): AggregateState {
   functionName = conditionalAggregateBase(functionName) ?? functionName;
   const bitmap = bitmapAggregateOperation(functionName);
   if (bitmap !== undefined) return emptyBitmapAggregate(bitmapLayoutForAggregate(bitmap, argumentTypes));
+  if (functionName === 'groupnumericindexedvector') {
+    const { index, value } = vectorLayoutForAggregate(argumentTypes);
+    return emptyVector(index, value, vectorBitParameters(parameters));
+  }
+  if (isMasksFunction(functionName)) return { ...emptyMasks() };
   if (isDDQuantileFunction(functionName)) return emptyQuantileDD(Number(parameters?.[0]));
   if (isGKQuantileFunction(functionName)) return emptyQuantileGK(parameters?.[0] as bigint);
   if (isBFloat16QuantileFunction(functionName)) return emptyQuantileBFloat16();
@@ -2280,7 +2370,7 @@ export function isSkippedAggregateValue(value: unknown, type: DataType | undefin
   return scalar !== 'Dynamic' && (scalar === undefined || !isVariantDataType(scalar));
 }
 
-function addRow(functionName: string, accumulator: AggregateState, values: readonly unknown[], argumentTypes: readonly DataType[],
+export function addRow(functionName: string, accumulator: AggregateState, values: readonly unknown[], argumentTypes: readonly DataType[],
   parameters?: readonly AggregateFunctionParameter[]): void {
   const conditional = conditionalAggregateBase(functionName);
   if (conditional !== undefined) {
@@ -2291,6 +2381,16 @@ function addRow(functionName: string, accumulator: AggregateState, values: reado
   const bitmap = bitmapAggregateOperation(functionName);
   if (bitmap !== undefined) {
     if (!isSkippedAggregateValue(values[0], argumentTypes[0])) addBitmapAggregate(accumulator as BitmapAggregateState, values[0], bitmap);
+    return;
+  }
+  if (functionName === 'groupnumericindexedvector') {
+    if (values.some((value) => value === null)) return;
+    addVectorValue(accumulator as NumericIndexedVector, Number(values[0]), values[1] as number | bigint | boolean);
+    accumulator.hasValue = true;
+    return;
+  }
+  if (isMasksFunction(functionName)) {
+    if (values.every((value) => value !== null)) addMasksRow(accumulator as unknown as TimeSeriesMasks, functionName, values);
     return;
   }
   if (isDDQuantileFunction(functionName)) {
@@ -2658,6 +2758,35 @@ function addOverflowFloatBatch(state: AggregateState, rows: readonly (readonly u
   if (present) state.sum = add(sum, tail);
 }
 
+/** Adds the rows of a block for sum and avg. */
+function addFloatBlock(state: AggregateState, rows: readonly (readonly unknown[])[], conditional: boolean): void {
+  const total = new FloatTotal();
+  let count = 0n;
+  for (const [value, condition] of rows) {
+    const counts = value !== null && (!conditional || condition !== null && isTruthy(condition));
+    total.add(counts ? Number(value) : 0);
+    if (counts) count += 1n;
+  }
+  if (count === 0n) return;
+  state.sum = total.value();
+  if ('count' in state) state.count = count;
+}
+
+const STATISTIC_LANES = 16;
+
+/** Adds the rows of a block for variances and correlations: in lanes, then the lanes, then the rows that are left over. */
+function statisticInLanes(empty: AggregateState, rows: readonly (readonly unknown[])[], info: AggregateFunctionInfo): AggregateState {
+  const { functionName, argumentTypes, parameters } = info;
+  const count = argumentTypes.every(varianceFloat32) ? 2 * STATISTIC_LANES : STATISTIC_LANES;
+  const lanes = Array.from({ length: count }, () => ({ ...empty }));
+  const end = rows.length - rows.length % count;
+  for (let index = 0; index < end; index += 1) addRow(functionName, lanes[index % count]!, rows[index]!, argumentTypes, parameters);
+  let state = empty;
+  for (const lane of lanes) state = mergeAccumulators(functionName, state, lane, argumentTypes, parameters);
+  for (let index = end; index < rows.length; index += 1) addRow(functionName, state, rows[index]!, argumentTypes, parameters);
+  return state;
+}
+
 function addKahan(state: AggregateState, value: number): void {
   const sum = (state.sum ?? 0) as number;
   const adjusted = value - (state.compensation as number);
@@ -2749,7 +2878,7 @@ function addNumeric(accumulator: AggregateState, value: unknown, average: boolea
   if (average) accumulator.count = BigInt.asUintN(64, toBigInt(accumulator.count) + 1n);
 }
 
-function mergeAccumulators(
+export function mergeAccumulators(
   functionName: string,
   left: AggregateState,
   right: AggregateState,
@@ -2761,6 +2890,13 @@ function mergeAccumulators(
   const merged = { ...left };
   const bitmap = bitmapAggregateOperation(functionName);
   if (bitmap !== undefined) return mergeBitmapAggregate(left as BitmapAggregateState, right as BitmapAggregateState, bitmap);
+  if (functionName === 'groupnumericindexedvector') {
+    return { ...combineVectors(left as NumericIndexedVector, right as NumericIndexedVector, 'Add'),
+      hasValue: left.hasValue === true || right.hasValue === true };
+  }
+  if (isMasksFunction(functionName)) {
+    return { ...mergeMasks(functionName, left as unknown as TimeSeriesMasks, right as unknown as TimeSeriesMasks) };
+  }
   if (functionName === 'groupconcat') return { ...mergeGroupConcat(left as GroupConcatState, right as GroupConcatState, parameters) };
   if (functionName === 'retention') return { events: (Number(left.events) | Number(right.events)) >>> 0 };
   if (functionName === 'windowfunnel') return mergeWindowFunnel(left as WindowFunnelState, right as WindowFunnelState, parameters);
@@ -3181,7 +3317,7 @@ export function encodeSortedArrayField(type: DataType, value: ColumnValue): Buff
   return encodeNativeValue(type, value);
 }
 
-function decodeSortedArrayField(type: DataType, bytes: Buffer, offset: number): { value: ColumnValue; nextOffset: number } {
+export function decodeSortedArrayField(type: DataType, bytes: Buffer, offset: number): { value: ColumnValue; nextOffset: number } {
   if (isLowCardinalityDataType(type)) return decodeSortedArrayField(lowCardinalityElementDataType(type), bytes, offset);
   if (type === 'Dynamic' || isVariantDataType(type) || isJsonDataType(type)) {
     const decoded = decodeRowBinaryValue(type, bytes, offset);
@@ -3318,13 +3454,14 @@ function mergeLegacyMapValues(name: string, left: ColumnValue[], right: ColumnVa
       return /^Float(?:32|64)$/.test(baseDataType(types[index]!))
         ? Number(value) + Number(other) : BigInt(value as number | bigint) + BigInt(other as number | bigint);
     }
-    const comparison = compareTypedAggregateValues(types[index]!, value, other);
+    // NaN never wins against a number.
+    const comparison = compareTypedAggregateValues(types[index]!, value, other, name === 'minmap' ? 1 : -1);
     return (name === 'minmap' ? comparison <= 0 : comparison >= 0) ? value : other;
   });
 }
 
 function castLegacyMapValue(type: DataType, value: ColumnValue): ColumnValue {
-  if (value === null) return null;
+  if (value === null || Array.isArray(value)) return value;
   const scalar = isNullableValueType(type) ? type.slice(9, -1) as DataType : type;
   const decimal = decimalTypeInfo(scalar);
   if (decimal !== undefined) return BigInt.asIntN(decimal.width, BigInt(value as number | bigint));
@@ -3339,7 +3476,7 @@ function castLegacyMapValue(type: DataType, value: ColumnValue): ColumnValue {
   return value;
 }
 
-function finalizeAccumulator(
+export function finalizeAccumulator(
   functionName: string,
   argumentTypes: readonly DataType[],
   accumulator: AggregateState,
@@ -3352,6 +3489,10 @@ function finalizeAccumulator(
     const state = accumulator as BitmapAggregateState;
     return argumentTypes.some(isNullableValueType) && !state.hasValue ? null : bitmapAggregateValue(state);
   }
+  if (functionName === 'groupnumericindexedvector') {
+    return argumentTypes.some(isNullableValueType) && accumulator.hasValue !== true ? null : vectorSum(accumulator as NumericIndexedVector);
+  }
+  if (isMasksFunction(functionName)) return masksValue(accumulator as unknown as TimeSeriesMasks);
   if (functionName === 'groupconcat') {
     const state = accumulator as GroupConcatState;
     return argumentTypes.some(isNullableValueType) && !state.hasValue ? null : groupConcatValue(state);
@@ -3492,7 +3633,7 @@ function finalizeAccumulator(
         const entries = [...(accumulator.entries as LegacyMapEntries).values()]
           .filter(({ values }) => !compact || values.some((value, index) =>
             value !== null && (isNullableValueType(legacy.valueTypes[index]!) || value !== 0 && value !== 0n)))
-          .sort((a, b) => compareTypedAggregateValues(legacy.keyType, a.key, b.key));
+          .sort((a, b) => compareTypedAggregateValues(legacy.keyType, a.key, b.key, 1, -1));
         const keys = entries.map(({ key }) => key);
         const columns = legacy.valueTypes.map((type, index) => {
           const resultType = functionName === 'summap' && decimalTypeInfo(type) === undefined
@@ -3564,7 +3705,7 @@ function finalizeAccumulator(
       const decimal = argumentTypes[0] === undefined ? undefined : decimalTypeInfo(argumentTypes[0]);
       if (decimal !== undefined) {
         if (typeof sum !== 'bigint') throw new Error('Decimal avg state contains a non-integer sum');
-        return Number(formatDecimalValue(sum, decimal.scale)) / Number(count);
+        return decimalToFloat64(sum, { width: Math.max(128, decimal.width), scale: decimal.scale }) / Number(count);
       }
       return Number(sum) / Number(count);
     }
@@ -3963,6 +4104,8 @@ type ClickHouseStateLayout =
   | { readonly kind: 'windowFunnel'; readonly width: number; readonly once: boolean; readonly order: boolean; readonly steps: number }
   | { readonly kind: 'sequence'; readonly width: number; readonly signed: boolean }
   | { readonly kind: 'bitmap'; readonly layout: BitmapIntegerLayout; readonly operation: BitmapAggregateOperation }
+  | { readonly kind: 'numericIndexedVector'; readonly index: string; readonly value: string }
+  | { readonly kind: 'timeSeriesMasks'; readonly name: MasksFunction }
   | { readonly kind: 'singleSerialized'; readonly type: DataType; readonly width: number }
   | { readonly kind: 'heavy'; readonly type: DataType; readonly value?: SingleValueStateLayout }
   | { readonly kind: 'legacyMap'; readonly config: { readonly keyType: DataType; readonly valueTypes: readonly DataType[] } }
@@ -4023,7 +4166,7 @@ export function encodeMapStateKey(type: DataType, value: ColumnValue): Buffer {
   return bytes;
 }
 
-function decodeMapStateKey(type: DataType, bytes: Buffer, offset: number): { value: ColumnValue; nextOffset: number } {
+export function decodeMapStateKey(type: DataType, bytes: Buffer, offset: number): { value: ColumnValue; nextOffset: number } {
   const kind = mapStateKeyWireKind(type);
   if (kind === 'bytes') {
     const length = decodeAggregateFunctionVarUInt(bytes, offset);
@@ -4043,13 +4186,13 @@ function decodeMapStateKey(type: DataType, bytes: Buffer, offset: number): { val
   return decodeNativeValue(type, bytes, offset);
 }
 
-function mapStateKeyId(type: DataType, value: ColumnValue): string {
+export function mapStateKeyId(type: DataType, value: ColumnValue): string {
   const normalized = typeof value === 'number' && (value === 0 || Number.isNaN(value))
     ? value === 0 ? 0 : NaN : value;
   return encodeMapStateKey(type, normalized).toString('hex');
 }
 
-function compareMapStateKeys(type: DataType, left: unknown, right: unknown): number {
+export function compareMapStateKeys(type: DataType, left: unknown, right: unknown): number {
   const leftNaN = typeof left === 'number' && Number.isNaN(left);
   const rightNaN = typeof right === 'number' && Number.isNaN(right);
   if (leftNaN || rightNaN) return leftNaN === rightNaN ? 0 : leftNaN ? 1 : -1;
@@ -4064,7 +4207,7 @@ function legacyMapConfig(info: AggregateFunctionInfo): { keyType: DataType; valu
   return { keyType: types.keyType, valueTypes: types.valueTypes.map((type) => legacyMapValueSerializationType(type, info.version ?? 0)) };
 }
 
-function spaceSavingConfig(types: readonly DataType[], parameters?: readonly AggregateFunctionParameter[]): SpaceSavingConfig {
+export function spaceSavingConfig(types: readonly DataType[], parameters?: readonly AggregateFunctionParameter[]): SpaceSavingConfig {
   const type = spaceSavingScalar(types[0]!);
   const size = Number(parameters?.[0] ?? 10);
   const capacity = size * Number(parameters?.[1] ?? 3);
@@ -4093,7 +4236,7 @@ function contiguousTopKArrayElement(type: DataType): { type: DataType; width: nu
   return layout === undefined || layout.kind === 'string' ? undefined : { type: element, width: layout.width };
 }
 
-function encodeSpaceSavingKey(type: DataType, value: unknown): Buffer {
+export function encodeSpaceSavingKey(type: DataType, value: unknown): Buffer {
   if (type === 'String') {
     if (typeof value !== 'string') throw new Error('topK expects a string key');
     return Buffer.from(value, 'utf8');
@@ -4110,7 +4253,7 @@ function encodeSpaceSavingKey(type: DataType, value: unknown): Buffer {
   return uniqExactScalarBytes(type, value);
 }
 
-function decodeSpaceSavingKey(type: DataType, key: Buffer): unknown {
+export function decodeSpaceSavingKey(type: DataType, key: Buffer): unknown {
   if (type === 'String') return key.toString('utf8');
   const contiguous = contiguousTopKArrayElement(type);
   if (contiguous !== undefined) {
@@ -4148,7 +4291,7 @@ function computeAggregateStateNullableMode(info: AggregateFunctionInfo): 'always
   if (base === 'sumcount') return undefined;
   if (base === 'retention') return conditional === undefined && info.argumentTypes.some(isNullableValueType) ? 'always' : undefined;
   if (isTimeSeriesGridFunction(base)) return conditional === undefined && info.argumentTypes.some(isNullableValueType) ? 'always' : undefined;
-  if (isTimeSeriesSamplesFunction(base)) return conditional === undefined && info.argumentTypes.some(isNullableValueType) ? 'always' : undefined;
+  if (isTimeSeriesSamplesFunction(base) || isMasksFunction(base)) return conditional === undefined && info.argumentTypes.some(isNullableValueType) ? 'always' : undefined;
   if (base === 'sequencematchevents') return conditional === undefined && info.argumentTypes.some(isNullableValueType) ? 'always' : undefined;
   if (base === 'grouparrayinsertat') return info.argumentTypes.some(isNullableValueType) ? 'always' : undefined;
   if (base === 'grouparray' || base === 'grouparrayarray' || base === 'grouparraylast' || base === 'grouparraysorted' ||
@@ -4178,6 +4321,12 @@ function bitmapLayoutForAggregate(operation: BitmapAggregateOperation, types: re
   const layout = type === undefined ? undefined : bitmapIntegerLayout(uniqExactArgumentType(type));
   if (layout === undefined) throw new Error('groupBitmap expects a native integer');
   return layout;
+}
+
+function vectorLayoutForAggregate(types: readonly DataType[]): { readonly index: string; readonly value: string } {
+  const [index, value] = types.map(uniqExactArgumentType);
+  if (index === undefined || value === undefined) throw new Error('groupNumericIndexedVector expects two arguments');
+  return { index, value };
 }
 
 function createClickHouseStateLayout(info: AggregateFunctionInfo): ClickHouseStateLayout | undefined {
@@ -4212,6 +4361,8 @@ function createClickHouseStateLayout(info: AggregateFunctionInfo): ClickHouseSta
   if (info.functionName === 'retention') return { kind: 'retention' };
   const bitmap = bitmapAggregateOperation(info.functionName);
   if (bitmap !== undefined) return { kind: 'bitmap', layout: bitmapLayoutForAggregate(bitmap, info.argumentTypes), operation: bitmap };
+  if (info.functionName === 'groupnumericindexedvector') return { kind: 'numericIndexedVector', ...vectorLayoutForAggregate(info.argumentTypes) };
+  if (isMasksFunction(info.functionName)) return { kind: 'timeSeriesMasks', name: info.functionName };
   if (info.functionName === 'windowfunnel') return { kind: 'windowFunnel', width: windowFunnelTimestampWidth(argumentType)!,
     ...windowFunnelModes(info.parameters), steps: info.argumentTypes.length - 1 };
   if (isSequenceFunction(info.functionName)) return { kind: 'sequence', ...sequenceTimestampLayout(argumentType)! };
@@ -4403,6 +4554,7 @@ function encodeUniqExactKey(
     return encodeNumericState(layout, value);
   }
   if (types.length === 1 && base === 'String') {
+    if (tuple[0] instanceof Uint8Array) return sipHash128(tuple[0]);
     if (typeof tuple[0] !== 'string') throw new Error('AggregateFunction uniqExact String state requires a string');
     return sipHash128(Buffer.from(tuple[0], 'utf8'));
   }
@@ -4413,7 +4565,7 @@ function encodeUniqExactKey(
     aggregateHashValueParts(uniqExactArgumentType(item), tuple[index]))));
 }
 
-function aggregateHashValueParts(type: DataType, value: unknown): Buffer[] {
+export function aggregateHashValueParts(type: DataType, value: unknown): Buffer[] {
   if (isLowCardinalityDataType(type)) return aggregateHashValueParts(lowCardinalityElementDataType(type), value);
   if (type === 'Dynamic') {
     const dynamic = isDynamicValue(value) ? value : decodeRowBinaryDynamicValue(encodeRowBinaryDynamicValue(value));
@@ -4485,7 +4637,7 @@ function aggregateHashValueParts(type: DataType, value: unknown): Buffer[] {
   return aggregateColumnValueParts(type, value);
 }
 
-function aggregateColumnValueParts(type: DataType, value: unknown): Buffer[] {
+export function aggregateColumnValueParts(type: DataType, value: unknown): Buffer[] {
   if (isLowCardinalityDataType(type)) return aggregateColumnValueParts(lowCardinalityElementDataType(type), value);
   if (type === 'Dynamic') {
     if (value === null || isDynamicValue(value) && value.type === 'Nothing') return [Buffer.from([1])];
@@ -4573,7 +4725,7 @@ function encodeAggregateJsonValue(type: DataType, value: unknown): Buffer[] {
   return parts;
 }
 
-function distinctNumericWidth(types: readonly DataType[]): number | undefined {
+export function distinctNumericWidth(types: readonly DataType[]): number | undefined {
   if (types.length !== 1) return undefined;
   const type = types[0]!;
   if (isArrayDataType(type) || isTupleDataType(type) || isMapDataType(type) || type.startsWith('Nullable(')) return undefined;
@@ -4602,7 +4754,7 @@ function distinctFixedType(type: DataType): boolean {
     (singleValueStateLayout(type)?.kind ?? 'string') !== 'string';
 }
 
-function encodeDistinctKey(types: readonly DataType[], row: readonly unknown[]): Buffer {
+export function encodeDistinctKey(types: readonly DataType[], row: readonly unknown[]): Buffer {
   if (types.length !== row.length) throw new Error('Invalid distinct aggregate argument count');
   const type = types[0];
   if (types.length === 1 && type !== undefined && distinctPlainType(type)) {
@@ -4620,7 +4772,7 @@ function encodeDistinctKey(types: readonly DataType[], row: readonly unknown[]):
   return Buffer.concat(types.flatMap((item, index) => aggregateColumnValueParts(item, row[index])));
 }
 
-function decodeDistinctKey(types: readonly DataType[], key: Buffer): readonly unknown[] {
+export function decodeDistinctKey(types: readonly DataType[], key: Buffer): readonly unknown[] {
   const type = types[0];
   if (types.length === 1 && type !== undefined && distinctPlainType(type)) {
     if (baseDataType(isArrayDataType(type) ? arrayElementDataType(type) : type) === 'String' && !isArrayDataType(type)) {
@@ -4875,7 +5027,7 @@ function uniqHllKey(types: readonly DataType[], values: readonly unknown[]): Buf
   return raw;
 }
 
-function hashUniqValues(types: readonly DataType[], values: readonly unknown[]): bigint {
+export function hashUniqValues(types: readonly DataType[], values: readonly unknown[]): bigint {
   if (types.length === 1 && isTupleDataType(uniqExactArgumentType(types[0]!))) {
     const fields = tupleFields(uniqExactArgumentType(types[0]!));
     if (!Array.isArray(values[0])) throw new Error('Invalid uniq tuple');
@@ -4953,7 +5105,7 @@ function uniqContiguousBytes(type: DataType, value: unknown): Buffer {
   return uniqExactScalarBytes(type, value);
 }
 
-function uniqExactScalarBytes(type: DataType, value: unknown): Buffer {
+export function uniqExactScalarBytes(type: DataType, value: unknown): Buffer {
   const base = baseDataType(type);
   if (base === 'UUID' || base === 'IPv4' || base === 'IPv6') return encodeAddressValue(base, value);
   if (isFixedStringDataType(base)) return encodeFixedStringValue(base, value);
@@ -4965,7 +5117,7 @@ function uniqExactScalarBytes(type: DataType, value: unknown): Buffer {
   return encodeNumericState(layout, value);
 }
 
-function decodeAggregateColumnValue(
+export function decodeAggregateColumnValue(
   type: DataType,
   bytes: Buffer,
   offset: number,
@@ -5111,7 +5263,7 @@ function decodeAggregateJsonValue(
   return { value: decoded.value, nextOffset: cursor };
 }
 
-function singleValueStateLayout(type: DataType): SingleValueStateLayout | undefined {
+export function singleValueStateLayout(type: DataType): SingleValueStateLayout | undefined {
   if (isLowCardinalityDataType(type) || type.startsWith('Nullable(')) return undefined;
   const decimal = decimalTypeInfo(type);
   if (decimal !== undefined) return { kind: 'signed', width: decimal.width / 8 };

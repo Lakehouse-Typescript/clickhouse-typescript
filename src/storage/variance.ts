@@ -1,4 +1,5 @@
-import { decimalTypeInfo, formatDecimalValue } from './decimal.js';
+import { decimalTypeInfo } from './decimal.js';
+import { decimalToFloat64 } from './integer-to-float.js';
 import { dateTime64PrecisionOf, isLowCardinalityDataType, lowCardinalityElementDataType, type DataType } from './types.js';
 
 export interface VarianceAccumulator extends Record<string, unknown> {
@@ -24,7 +25,7 @@ export function statisticNumber(value: unknown, type: DataType): number {
   const scalarType = scalar.startsWith('Nullable(') ? scalar.slice(9, -1) as DataType : scalar;
   const precision = scalarType.startsWith('DateTime64') ? dateTime64PrecisionOf(scalarType) ?? 3 : undefined;
   const numeric = decimal !== undefined && typeof value === 'bigint'
-    ? Number(formatDecimalValue(value, decimal.scale))
+    ? decimalToFloat64(value, decimal)
     : precision !== undefined && typeof value === 'bigint' ? Number(value) / 10 ** precision : Number(value);
   return varianceFloat32(type) ? Math.fround(numeric) : numeric;
 }
@@ -80,7 +81,8 @@ export function finalizeVariance(state: VarianceAccumulator, name: string, float
     if (count < (sample ? 2 : 1)) return NaN;
     const numerator = round(state.sumSquares - round(round(state.sum * state.sum) / count));
     result = round(numerator / (sample ? round(count - 1) : count));
-    if (!Number.isNaN(result)) result = Math.max(0, result);
+    // ClickHouse also turns NaN into zero here, so infinite values or NaN in the column give 0.
+    if (!(result > 0)) result = 0;
   }
   if (name.startsWith('stddev')) result = Math.sqrt(result);
   return !stable && float32 ? Math.fround(result) : result;

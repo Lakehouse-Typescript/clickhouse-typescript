@@ -2,6 +2,20 @@
   "name": "clickhouse-typescript",
   "version": "0.1.0",
   "description": "A TypeScript implementation of ClickHouse's analytical database architecture.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/clickhouse-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/clickhouse-typescript",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/clickhouse-typescript/issues"
+  },
+  "keywords": [
+    "clickhouse",
+    "sql",
+    "analytics",
+    "typescript"
+  ],
   "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -23,6 +37,7 @@
     "dist/",
     "assets/jieba/",
     "assets/mecab/",
+    "assets/snowball/",
     "assets/unicode/",
     "README.md",
     "LICENSE",
@@ -30,12 +45,13 @@
     "LICENSE.fastops",
     "LICENSE.pcre",
     "LICENSE.public-suffix",
+    "LICENSE.third-party.md",
     "vendor/special-math/licenses/"
   ],
   "scripts": {
     "lint": "npm run lint:errors",
     "lint:errors": "node scripts/check-error-contracts.mjs",
-    "build": "tsc -p tsconfig.json && node scripts/timezone-data.mjs copy && node scripts/function-catalog.mjs copy && node scripts/url-data.mjs copy && node scripts/special-math.mjs copy",
+    "build": "tsc -p tsconfig.json && node scripts/timezone-data.mjs copy && node scripts/function-catalog.mjs copy && node scripts/settings-catalog.mjs copy && node scripts/url-data.mjs copy && node scripts/special-math.mjs copy",
     "build:special-math": "node scripts/special-math.mjs build",
     "test": "npm run build && node --test test/*.test.mjs",
     "start": "node dist/main.js",
@@ -45,7 +61,6 @@
   "devDependencies": {
     "@babel/parser": ">=7.29.21",
     "@types/node": "^24.0.0",
-    "@types/node-zookeeper-client": "^1.1.0",
     "tsx": "^4.20.0",
     "typescript": "^5.9.3"
   },
@@ -53,8 +68,7 @@
     "@clickhouse/parser": "0.3.0",
     "apache-arrow": "21.2.0",
     "lz4js": "0.2.0",
-    "node-zookeeper-client": "^1.2.1",
     "parquet-wasm": "0.9.0",
-    "re2-wasm": "^1.0.2"
+    "re2-wasm": "1.0.2"
   }
 }

@@ -18,10 +18,13 @@ import { timeSeriesSamplesPayloadLength } from '../storage/time-series-samples.j
 import { hasTimeSeriesGridExtraState, timeSeriesGridBucketCount, timeSeriesGridEntryLength, timeSeriesGridEntryPrefixSize,
   timeSeriesGridExtraPayloadLength, timeSeriesGridPayloadLength } from '../storage/time-series-grid.js';
 import { bitmapWirePayloadLength } from '../storage/bitmap.js';
+import { vectorBitmapCount } from '../storage/numeric-indexed-vector.js';
+import { masksByteLength } from '../storage/time-series-masks.js';
 import {
   aggregateFunctionDataType, aggregateFunctionInfo,
   arrayElementDataType, baseDataType, dateTime64PrecisionOf, dayNumberToDate, dayNumberToDate32, formatDateTime64Value,
-  isAggregateFunctionDataType, isArrayDataType, isDataType, isLowCardinalityDataType, isNullableDataType,
+  isAggregateFunctionDataType, isArrayDataType, isDataType, isGeoDataType,
+  isLowCardinalityDataType, isNullableDataType,
   isJsonDataType, isMapDataType, isNullableValueType, isTupleDataType, jsonPathDefaultValue,
   isVariantDataType, variantDataTypes,
   isDynamicIntegerType, isDynamicValue, lowCardinalityElementDataType, mapKeyValueDataTypes,
@@ -62,6 +65,7 @@ import {
   type JsonPathTypeHint,
   type JsonValue,
 } from '../storage/json-data.js';
+import { registeredStateSize } from './registered-states.js';
 import { inferJsonDynamicValue, jsonDynamicValueForType, jsonTypedDynamicValue } from '../sql/json-functions.js';
 import {
   aggregateFunctionStateBinaryEncoding,
@@ -321,6 +325,7 @@ function decodeValue(reader: RowBinaryReader, type: string): unknown {
     if (aggregateFunctionStateUsesClickHouseSerialization(type)) {
       const encoding = aggregateFunctionStateBinaryEncoding(type);
       if (encoding === undefined) throw new Error('AggregateFunction ' + type + ' has no binary state layout');
+      if (encoding.registeredState === true) return reader.readRegisteredState(type);
       const prefix = encoding.nullableState === true ? reader.readBytes(1) : Buffer.alloc(0);
       if (prefix.length !== 0 && prefix[0] !== 0 && prefix[0] !== 1) {
         throw new Error('RowBinary ' + type + ' state has an invalid nullable flag');
@@ -335,6 +340,31 @@ function decodeValue(reader: RowBinaryReader, type: string): unknown {
         const length = reader.readVarUInt();
         return finish(Buffer.concat([flag, kind, encodeAggregateFunctionVarUInt(length),
           reader.readBytes(bitmapWirePayloadLength(kind[0]!, length, width))]));
+      }
+      if (encoding.timeSeriesMasksState === true) {
+        const parts = [reader.readBytes(2)];
+        if (parts[0]![1] !== 0) {
+          const steps = reader.readVarUInt();
+          parts.push(encodeAggregateFunctionVarUInt(steps), reader.readBytes(masksByteLength(steps, 8)));
+          for (let step = 0n; step < steps; step++) {
+            const count = reader.readVarUInt();
+            parts.push(encodeAggregateFunctionVarUInt(count), reader.readBytes(masksByteLength(count, 16)));
+          }
+        }
+        return finish(Buffer.concat(parts));
+      }
+      if (encoding.numericIndexedVectorState !== undefined) {
+        const parts = [reader.readBytes(8)];
+        for (let bitmaps = vectorBitmapCount(parts[0]!); bitmaps > 0; bitmaps--) {
+          const flag = reader.readBytes(1);
+          parts.push(flag);
+          if (flag[0] === 1) continue;
+          const kind = reader.readBytes(1);
+          const length = reader.readVarUInt();
+          parts.push(kind, encodeAggregateFunctionVarUInt(length),
+            reader.readBytes(bitmapWirePayloadLength(kind[0]!, length, encoding.numericIndexedVectorState.width)));
+        }
+        return finish(Buffer.concat(parts));
       }
       if (encoding.sequenceState !== undefined) {
         const header = reader.readBytes(9);
@@ -864,6 +894,7 @@ export function encodeDynamicTypeTag(type: string, forHash = false): Buffer {
   const wideIntegerCode = integerTypeCodes[type];
   if (wideIntegerCode !== undefined) return Buffer.from([wideIntegerCode]);
   if (!isDataType(type)) throw new Error('Unsupported RowBinary Dynamic type ' + type);
+  if (isGeoDataType(type)) return Buffer.concat([Buffer.from([0x2c]), encodeString(type)]);
   if (isNullable(type)) {
     return Buffer.concat([Buffer.from([0x23]), encodeDynamicTypeTag(type.slice(9, -1), forHash)]);
   }
@@ -1108,6 +1139,11 @@ function readDynamicType(reader: RowBinaryReader): BinaryTypeDescriptor {
   if (code === 0x2b) {
     reader.readBytes(1);
     return { kind: 'dynamic', type: 'Dynamic' };
+  }
+  if (code === 0x2c) {
+    const type = reader.readString();
+    if (!isGeoDataType(type)) throw new Error('Unsupported RowBinary custom type ' + type);
+    return { kind: 'scalar', type };
   }
   if (code === 0x30) return readJsonBinaryType(reader);
   if (code === 0x17 || code === 0x18) {
@@ -1450,6 +1486,11 @@ class RowBinaryReader {
     const result = this.data.subarray(this.offset, this.offset + length);
     this.offset += length;
     return result;
+  }
+  readRegisteredState(type: DataType): Buffer {
+    const state = registeredStateSize(type, this.data, this.offset);
+    if ('required' in state) throw new RowBinaryIncompleteError(state.required);
+    return this.readBytes(state.length);
   }
   readCount(label: string, maximum = Number.MAX_SAFE_INTEGER): number {
     const value = this.readVarUInt();

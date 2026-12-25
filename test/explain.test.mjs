@@ -139,7 +139,7 @@ test('plans resolve values, aliases, and set operation types', async () => {
     const union = await explain(engine, 'EXPLAIN PLAN header=1 SELECT toUInt8(1) AS n UNION ALL SELECT toUInt16(2)');
     assert.match(union, /Header: n UInt16/);
     assert.match(await explain(engine, "EXPLAIN SELECT 1 UNION SELECT 2 SETTINGS union_default_mode='ALL'"), /Union \(ALL\)/);
-    await assert.rejects(engine.execute('EXPLAIN SELECT number FROM numbers(-1)'), /UInt64 range/);
+    await assert.rejects(engine.execute('EXPLAIN SELECT number FROM numbers(-1)'), /not representable as UInt64/);
     await assert.rejects(engine.execute('EXPLAIN SELECT number FROM numbers(number)'), /constant arguments/);
     await assert.rejects(engine.execute('EXPLAIN SELECT missing FROM numbers(1)'), /Unknown column missing/);
     await assert.rejects(engine.execute('EXPLAIN SELECT number FROM numbers(1) WHERE missing > 0'), /Unknown column missing/);

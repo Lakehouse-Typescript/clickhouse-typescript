@@ -152,8 +152,9 @@ test('empty aggregates distinguish nullable values and type defaults', async () 
       'UInt64', 'Float64', 'UInt64', 'Nullable(UInt64)', 'Nullable(Float64)', 'Nullable(UInt64)',
     ]);
     assert.deepEqual((await engine.execute(
-      "SELECT assumeNotNull(toUInt8(NULL)) AS x, assumeNotNull(toNullable(toUInt8(7))) AS y",
-    )).rows, [{ x: null, y: 7 }]);
+      'SELECT assumeNotNull(toNullable(toUInt8(7))) AS y',
+    )).rows, [{ y: 7 }]);
+    await assert.rejects(engine.execute('SELECT assumeNotNull(toUInt8(NULL))'), /non-empty column with type Nothing/);
   });
 });
 
@@ -179,7 +180,7 @@ test('Decimal types retain declared precision and use physical width for values'
     assert.deepEqual(result.rows, [{ a: 12345678n, b: 100n, c: 1000n, d: null }]);
     assert.deepEqual((await engine.execute(
       'SELECT toTypeName(CAST(1 AS Decimal(5, 2)) + CAST(1 AS Decimal(7, 3))) AS a, ' +
-      'toTypeName(toDecimal64(1, 3)) AS b, toTypeName(CAST(1 AS Array(Decimal(5, 2)))) AS c',
+      'toTypeName(toDecimal64(1, 3)) AS b, toTypeName(CAST([1] AS Array(Decimal(5, 2)))) AS c',
     )).rows, [{ a: 'Decimal(9, 3)', b: 'Decimal(18, 3)', c: 'Array(Decimal(5, 2))' }]);
     await assert.rejects(engine.execute("SELECT CAST('10000000.00' AS Decimal(5, 2))"));
     await assert.rejects(engine.execute('SELECT CAST(1 AS Decimal(2, 3))'));

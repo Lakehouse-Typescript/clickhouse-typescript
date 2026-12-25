@@ -44,18 +44,18 @@ test('JSON column formats read blocks, map names, and fill omitted columns', asy
     assert.equal(await output(execute, 'SELECT * FROM t', 'JSONCompactEachRow'),
       '[18446744073709551615, "x", null]\n[2, "y", null]\n[3, "", 7]\n[4, "z", null]\n[5, "w", null]\n');
     for (const [format, input, pattern] of [
-      ['JSONColumns', '{"a":[1],"a":[2]}', /Duplicate column a/],
+      ['JSONColumns', '{"a":[1],"a":[2]}', /Repeated field \(`a`\) when processing data/],
       ['JSONColumns', '{"a":[1],"b":[]}', /Number of rows differs/],
-      ['JSONColumns', '{"a":1}', /JSON array/],
+      ['JSONColumns', '{"a":1}', /expected '\[' before: '1\}'/],
       ['JSONCompactColumns', '[[1],["x"],[1],[]]', /too many columns/],
-      ['JSONColumnsWithMetadata', '{"data":{"a":[1]}}', /meta and data/],
-      ['JSONColumnsWithMetadata', '{"meta":[{"name":"a","type":"UInt8"}],"data":{"a":[1]}}', /expected UInt64/],
+      ['JSONColumnsWithMetadata', '{"data":{"a":[1]}}', /Expected field "meta"/],
+      ['JSONColumnsWithMetadata', '{"meta":[{"name":"a","type":"UInt8"}],"data":{"a":[1]}}', /Type UInt8 of column 'a' from metadata is not the same as type in header UInt64/],
     ]) {
       await assert.rejects(() => execute('INSERT INTO t SETTINGS input_format_with_types_use_header=0 FORMAT ' + format,
         { inputData: input }), pattern);
     }
     await assert.rejects(() => execute('INSERT INTO t SETTINGS input_format_skip_unknown_fields=0 FORMAT JSONColumns',
-      { inputData: '{"extra":[1]}' }), /Unknown column extra/);
+      { inputData: '{"extra":[1]}' }), /Unknown column found in input data: extra/);
     assert.equal((await execute('SELECT count() AS n FROM t')).rows[0].n, 5n);
   });
 });

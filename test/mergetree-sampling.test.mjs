@@ -84,7 +84,7 @@ test('expression keys survive reload and remain hidden from the table schema', a
   await withEngine(async (engine, root) => {
     for (const sql of setup) await engine.execute(sql);
     const ddl = (await engine.execute('SHOW CREATE TABLE h')).rows[0].statement;
-    assert.match(ddl, /ORDER BY \(cityHash64\(k\), k\) SAMPLE BY cityHash64\(k\)/);
+    assert.match(ddl, /ORDER BY \(cityHash64\(k\), k\)\s+SAMPLE BY cityHash64\(k\)/);
     assert.doesNotMatch(ddl, /__ch_key_expr/);
     assert.deepEqual((await engine.execute('DESCRIBE TABLE h')).rows.map((row) => row.name), ['k', 'v']);
     assert.deepEqual(Object.keys((await engine.execute('SELECT * FROM h LIMIT 1')).rows[0]), ['k', 'v']);
@@ -116,12 +116,12 @@ test('expression keys survive reload and remain hidden from the table schema', a
     await reopened.open();
     const second = new ClickHouseEngine(reopened);
     assert.deepEqual((await second.execute(queries[10])).rows, (await engine.execute(queries[10])).rows);
-    await second.execute(ddl.replace('default.h ', 'default.copy '));
+    await second.execute(ddl.replace('default.h\n', 'default.copy\n'));
     await second.execute('INSERT INTO copy SELECT number,number FROM numbers(100)');
     assert.deepEqual((await second.execute(queries[10].replace('FROM h ', 'FROM copy '))).rows,
       (await engine.execute(queries[10])).rows);
-    await assert.rejects(second.execute('ALTER TABLE h RENAME COLUMN k TO id'), /key column/);
-    await assert.rejects(second.execute('ALTER TABLE h DROP COLUMN k'), /key column/);
+    await assert.rejects(second.execute('ALTER TABLE h RENAME COLUMN k TO id'), /ALTER RENAME key k column/);
+    await assert.rejects(second.execute('ALTER TABLE h DROP COLUMN k'), /ALTER DROP key k column/);
     await assert.rejects(second.execute('ALTER TABLE h MODIFY COLUMN k UInt32'), /key column/);
     await assert.rejects(second.execute('ALTER TABLE h UPDATE k=1 WHERE 1'), /key column/);
     await second.execute('ALTER TABLE h UPDATE v=7 WHERE k=1 SETTINGS mutations_sync=1');

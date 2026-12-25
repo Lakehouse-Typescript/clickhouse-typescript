@@ -91,7 +91,7 @@ export function emptyBitmap(layout: BitmapIntegerLayout): BitmapState {
   return { layout, small: [], ranges: [], pending: new Set() };
 }
 
-function promote(state: BitmapState): void {
+export function promoteBitmap(state: BitmapState): void {
   if (state.small === undefined) return;
   for (const value of state.small) state.pending.add(value);
   state.small = undefined;
@@ -101,7 +101,7 @@ function addEncoded(state: BitmapState, value: bigint): void {
   if (state.small === undefined) { state.pending.add(value); return; }
   if (state.small.includes(value)) return;
   if (state.small.length < SMALL_LIMIT) { state.small.push(value); return; }
-  promote(state);
+  promoteBitmap(state);
   state.pending.add(value);
 }
 
@@ -571,7 +571,7 @@ export function bitmapSubOffset(state: BitmapState, offset: bigint, limit: bigin
 export function bitmapTransform(state: BitmapState, from: readonly unknown[], to: readonly unknown[]): BitmapState {
   if (from.length !== to.length) throw new Error('From array size and to array size mismatch');
   const result = copyBitmap(state);
-  promote(result);
+  promoteBitmap(result);
   const maximum = (1n << BigInt(elementBits(state.layout))) - 1n;
   for (let i = 0; i < from.length; i++) {
     const source = BigInt.asUintN(64, BigInt(from[i] as number | bigint | boolean));

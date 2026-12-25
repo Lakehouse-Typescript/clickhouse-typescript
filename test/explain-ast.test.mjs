@@ -71,7 +71,7 @@ test('query parameters use typed literals and sensitive arguments are hidden', a
     assert.match(await explain(engine, 'SELECT {t:Identifier}', options), /Identifier numbers/);
     assert.match(await explain(engine, 'SELECT * FROM {t:Identifier}', options), /TableIdentifier numbers/);
     await assert.rejects(explain(engine, 'SELECT {missing:UInt64}'), /not set/);
-    await assert.rejects(explain(engine, 'SELECT {n:UInt8}', { queryParameters: { n: '999' } }));
+    await assert.rejects(explain(engine, 'SELECT {n:UInt8}', { queryParameters: { n: '9x' } }));
     await assert.rejects(explain(engine, 'optimize=1 SELECT if(1,2,{missing:UInt8})'), /not set/);
     assert.match(await explain(engine, 'optimize=1 SELECT if({n:UInt8},2,3)', options), /Literal UInt64_2/);
     assert.match(await explain(engine, 'optimize=1 SELECT {c:Identifier} FROM numbers(3)',

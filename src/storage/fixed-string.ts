@@ -1,3 +1,4 @@
+import { ClickHouseError } from '../error-definitions.js';
 export type FixedStringDataType = `FixedString(${number})`;
 
 export function isFixedStringDataType(type: string): type is FixedStringDataType {
@@ -27,7 +28,7 @@ export function normalizeFixedStringValue(type: string, value: unknown): Buffer 
       : undefined;
   if (bytes === undefined) throw new Error(`Expected bytes or a string for ${type}`);
   if (bytes.byteLength > length) {
-    throw new Error(`${type} accepts at most ${length} bytes, received ${bytes.byteLength}`);
+    throw new ClickHouseError('TOO_LARGE_STRING_SIZE', `String too long for type ${type}`);
   }
   if (bytes.byteLength === length) return bytes;
   const padded = Buffer.alloc(length);

@@ -1,4 +1,4 @@
-import { roundIntegerToPrecision } from './integer-to-float.js';
+import { roundIntegerToPrecision } from '../storage/integer-to-float.js';
 
 const LIMB_BITS = 64n;
 const LIMB_MASK = (1n << LIMB_BITS) - 1n;

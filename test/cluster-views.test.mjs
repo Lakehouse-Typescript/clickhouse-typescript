@@ -107,7 +107,7 @@ test('inferred view schemas stay fixed when source columns change', async () => 
     assert.deepEqual((await engine.execute('SELECT * FROM other.mv')).rows, [{ x: 44 }]);
     assert.deepEqual((await engine.execute('SELECT `1` FROM literal_view')).rows, [{ '1': 1 }]);
     const create = (await engine.execute('SHOW CREATE TABLE other.v')).rows[0].statement;
-    assert.match(create, /`default`\.src/);
+    assert.match(create, /FROM default\.src/);
     await engine.execute('DROP VIEW other.v');
     await engine.execute(create, { defaultDatabase: 'other' });
     assert.deepEqual((await engine.execute('SELECT * FROM other.v')).columnTypes, ['UInt8']);

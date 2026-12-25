@@ -28,8 +28,8 @@ test('array set operations preserve difference order and unique set values', asy
       'arrayJaccardIndex([1,1,2],[2,2,3]) AS similarity',
     );
     assert.deepEqual(result.rows[0], {
-      intersection: [3,2], difference: [1,1], union_values: [3,1,2,4], union_alias: [2,3,4],
-      symmetric_difference: [1,2,4,5], similarity: 1 / 3,
+      intersection: [3,2], difference: [1,1], union_values: [3,2,1,4], union_alias: [3,2,4],
+      symmetric_difference: [2,1,4,5], similarity: 1 / 3,
     });
   });
 });
@@ -47,7 +47,7 @@ test('array set operations support nullable values and NaN keys', async () => {
     const row = result.rows[0];
     assert.deepEqual(row.nullable_intersection, [null]);
     assert.deepEqual(row.nullable_difference, [1]);
-    assert.deepEqual(row.nullable_union, [null,1,2]);
+    assert.deepEqual(row.nullable_union, [2,1,null]);
     assert.deepEqual(row.nan_intersection, [NaN]);
     assert.deepEqual(row.nan_difference, [1]);
     assert.deepEqual(row.nan_union, [NaN,1]);

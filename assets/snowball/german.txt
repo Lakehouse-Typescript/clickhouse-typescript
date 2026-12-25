@@ -1,0 +1,50 @@
+# german
+group v aeiouyäöü
+group et_ending Udfgklmnrstzä
+group s_ending bdfghklmnrt
+group st_ending bdfghklmnt
+among 0 5: ""
+among 0 2: ae
+among 0 3: oe
+among 0 -1: qu
+among 0 4: ue
+among 0 1: ß
+among 1 5: ""
+among 1 2: U ü
+among 1 1: Y
+among 1 3: ä
+among 1 4: ö
+among 2 3: e en es
+among 2 1: em
+among 2 2: erinnen erin ern er
+among 2 5: ln lns
+among 2 4: s
+among 3 -1: tick plan geordn intern tr
+among 4 1: en er est
+among 4 3: et
+among 4 2: st
+among 5 1: ig lich
+among 6 1: end ung
+among 6 2: ig isch ik
+among 6 3: lich heit
+among 6 4: keit
+prelude: v1=c loop{v2=c @0{loop{v3=c @1{if !in(v) @1 bra=c loop{v4=c @2{if !eq("u") @2 ket=c if !in(v) @2 set("U") break} c=v4
+  if !eq("y") @1 ket=c if !in(v) @1 set("Y") break} c=v3 break} c=v3 if c>=end @0 c=c+1} next} c=v2 break} c=v1 loop{v5=c
+  @0{bra=c x=find(0) ket=c if x==1 set("ss") else if x==2 set("ä") else if x==3 set("ö") else if x==4 set("ü") else if x==5 {if
+  c>=end @0 c=c+1} next} c=v5 break} done
+mark_regions: I_p1=end I_p2=end v1=c if c+3>end fail c=c+3 vI_x=c c=v1 if !goout(v) fail c=c+1 if !goin(v) fail c=c+1 I_p1=c
+  @0{if I_p1>=vI_x @0 I_p1=vI_x} if !goout(v) fail c=c+1 if !goin(v) fail c=c+1 I_p2=c done
+postlude: loop{v1=c @0{bra=c x=find(1) ket=c if x==1 set("y") else if x==2 set("u") else if x==3 set("a") else if x==4 set("o")
+  else {if c>=end @0 c=c+1} next} c=v1 break} done
+R1: is I_p1<=c
+R2: is I_p2<=c
+standard_suffix: v1=end-c @0{ket=c x=findb(2) if x==0 @0 bra=c if !R1() @0 if x==1 {@1{if !eqb("syst") @1 @0} del()} else if
+  x==2 del() else if x==3 {del() v2=end-c @1{ket=c if !eqb("s") {c=end-v2 @1} bra=c if !eqb("nis") {c=end-v2 @1} del()}} else if
+  x==4 {if !inb(s_ending) @0 del()} else set("l")} c=end-v1 v3=end-c @0{ket=c x=findb(4) if x==0 @0 bra=c if !R1() @0 if x==1
+  del() else if x==2 {if !inb(st_ending) @0 if c-3<begin @0 c=c-3 del()} else {v4=end-c if !inb(et_ending) @0 c=end-v4 v5=end-c
+  @1{if findb(3)==0 @1 @0} c=end-v5 del()}} c=end-v3 v6=end-c @0{ket=c x=findb(6) if x==0 @0 bra=c if !R2() @0 if x==1 {del()
+  v7=end-c @1{ket=c if !eqb("ig") {c=end-v7 @1} bra=c @2{if !eqb("e") @2 c=end-v7 @1} if !R2() {c=end-v7 @1} del()}} else if
+  x==2 {@1{if !eqb("e") @1 @0} del()} else if x==3 {del() v8=end-c @1{ket=c loop{@2{if !eqb("er") @2 break} if !eqb("en")
+  {c=end-v8 @1} break} bra=c if !R1() {c=end-v8 @1} del()}} else {del() v9=end-c @1{ket=c if findb(5)==0 {c=end-v9 @1} bra=c if
+  !R2() {c=end-v9 @1} del()}}} c=end-v6 done
+stem: v1=c prelude() c=v1 v2=c mark_regions() c=v2 begin=c c=end standard_suffix() c=begin v3=c postlude() c=v3 done

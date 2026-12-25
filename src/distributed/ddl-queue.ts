@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { describeError, errorText } from '../error-classification.js';
 import { ZooKeeperClient, type ZooKeeperEndpoint } from '../protocol/zookeeper.js';
 import { parseNativeQueryParameter, quoteNativeQueryParameter } from '../protocol/native-query-parameters.js';
 import { tokenize } from '../sql/lexer.js';
@@ -29,6 +30,8 @@ interface DdlQueueOptions {
   readonly maxTasksInQueue?: number;
   readonly cleanupDelaySeconds?: number;
   readonly initiator: DdlHost;
+  /** The same after a restart, so that a server knows what it left in Keeper. */
+  readonly serverId?: string;
   readonly isLocal: (host: string, port: number) => Promise<boolean>;
   readonly execute: (query: string, settings: string | undefined, user: string | undefined) => Promise<void>;
 }
@@ -110,20 +113,11 @@ function queryCluster(query: string): string {
   return '';
 }
 
-function milliseconds(stat: { readonly ctime: Buffer }): number {
-  return Number(stat.ctime.readBigInt64BE());
-}
-
 function ddlError(error: unknown): string {
+  const description = describeError(error);
   const message = error instanceof Error ? error.message : String(error);
-  const code = /\bCode:\s*(\d+)/.exec(message)?.[1] ??
-    (/^Database .+ already exists$/.test(message) ? '82' :
-      /^(?:Table(?: or view)?|View|Materialized view) .+ already exists$/.test(message) ? '57' :
-        /^Database .+ does not exist$/.test(message) ? '81' :
-          /^(?:Table|View|Materialized view) .+ does not exist/.test(message) ? '60' :
-            /is not a View/.test(message) ? '80' : /privilege|not allowed/i.test(message) ? '497' : '62');
-  const text = /\bCode:\s*\d+/.test(message) ? message : `Code: ${code}. DB::Exception: ${message}.`;
-  return code + '\n' + escapeField(text);
+  const code = /\bCode:\s*(\d+)/.exec(message)?.[1] ?? String(description.code);
+  return code + '\n' + escapeField(/\bCode:\s*\d+/.test(message) ? message : errorText(description, false).trimEnd());
 }
 
 function writeEntry(query: string, hosts: readonly string[], settings: string, initiator: string) {
@@ -194,7 +188,7 @@ export class DistributedDdlQueue {
   private readonly keeper: ZooKeeperClient;
   private readonly path: string;
   private readonly replicasPath: string;
-  private readonly serverId = randomUUID();
+  private readonly serverId: string;
   private readonly claims = new Set<string>();
   private readonly results = new Map<string, string>();
   private readonly entries = new Map<string, DdlEntry>();
@@ -216,6 +210,7 @@ export class DistributedDdlQueue {
     ] as const) {
       if (value !== undefined && (!Number.isSafeInteger(value) || value < minimum)) throw new Error(`Invalid ${name}`);
     }
+    this.serverId = options.serverId ?? randomUUID();
     this.keeper = new ZooKeeperClient(options.endpoints);
     this.path = options.path ?? '/clickhouse/task_queue/ddl';
     this.replicasPath = options.replicasPath ?? '/clickhouse/task_queue/replicas';
@@ -280,7 +275,7 @@ export class DistributedDdlQueue {
       try {
         const node = await this.keeper.getData(path);
         const entry = readEntry(node.data.toString('utf8'));
-        const created = milliseconds(node.stat);
+        const created = node.stat.createdAt;
         const initiator = entry.initiator === undefined ? undefined : hostFromId(entry.initiator);
         const [active, finished] = await Promise.all([
           this.childrenIfExists(path + '/active'), this.childrenIfExists(path + '/finished'),
@@ -298,7 +293,7 @@ export class DistributedDdlQueue {
             const text = statusNode.data.toString('utf8');
             const separator = text.indexOf('\n');
             const code = Number(separator < 0 ? text : text.slice(0, separator));
-            const finishedAt = milliseconds(statusNode.stat);
+            const finishedAt = statusNode.stat.createdAt;
             rows.push({ ...common, ...host, status: 'Finished', exception_code: code,
               exception_text: separator < 0 ? '' : unescapeField(text.slice(separator + 1)),
               query_finish_time: Math.floor(finishedAt / 1000), query_duration_ms: BigInt(Math.max(0, finishedAt - created)) });
@@ -403,8 +398,7 @@ export class DistributedDdlQueue {
             const path = this.replicasPath + '/' + id;
             await this.keeper.ensurePath(path);
             const active = path + '/active';
-            if (await this.keeper.tryCreateEphemeral(active, Buffer.from(this.serverId)) ||
-                (await this.keeper.getData(active)).data.toString() === this.serverId) this.claims.add(id);
+            if (await this.claim(active)) this.claims.add(id);
             else this.claims.delete(id);
           }
         }
@@ -442,6 +436,16 @@ export class DistributedDdlQueue {
     if (this.running) await this.cleanup(entries);
   }
 
+  /** Creates the node that shows that this server is there. One from before a restart would end with its old session. */
+  private async claim(path: string): Promise<boolean> {
+    if (await this.keeper.tryCreateEphemeral(path, Buffer.from(this.serverId))) return true;
+    const { data, stat } = await this.keeper.getData(path);
+    if (data.toString() !== this.serverId) return false;
+    if (stat.ephemeralOwner === this.keeper.sessionId) return true;
+    await this.keeper.delete(path, stat.version);
+    return this.keeper.tryCreateEphemeral(path, Buffer.from(this.serverId));
+  }
+
   private async cleanup(entries: readonly string[]): Promise<void> {
     const now = Date.now();
     if (now - this.lastCleanup < (this.options.cleanupDelaySeconds ?? 60) * 1000) return;
@@ -454,7 +458,7 @@ export class DistributedDdlQueue {
       const path = this.path + '/' + name;
       try {
         const outsideWindow = newest - Number(name.slice('query-'.length)) > maxTasks;
-        if (!outsideWindow && Math.floor(now / 1000) - Math.floor(milliseconds((await this.keeper.getData(path)).stat) / 1000) <= lifetime) continue;
+        if (!outsideWindow && Math.floor(now / 1000) - Math.floor((await this.keeper.getData(path)).stat.createdAt / 1000) <= lifetime) continue;
         if (!await this.createStatusDirs(path)) continue;
         if ((await this.keeper.getChildren(path + '/active')).length !== 0) continue;
         const finished = await this.keeper.getChildren(path + '/finished');
@@ -477,8 +481,7 @@ export class DistributedDdlQueue {
       this.results.delete(finished);
       return true;
     }
-    if (!await this.keeper.tryCreateEphemeral(active, Buffer.from(this.serverId)) &&
-        (await this.keeper.getData(active)).data.toString() !== this.serverId) return false;
+    if (!await this.claim(active)) return false;
     if (await this.keeper.exists(finished) !== undefined) {
       await this.keeper.delete(active);
       return true;

@@ -38,10 +38,10 @@ test('JSONObjectEachRow maps outer keys and preserves repeated keys', async () =
       '{\n\t"foo": {"a":1,"b":"x"},\n\t"foo": {"a":2,"b":""},\n\t"bar": {"a":0,"b":""}\n}\n');
     assert.equal(await output(execute, 'SELECT * FROM t WHERE 0', 'JSONObjectEachRow'), '{\n\n}\n');
     await assert.rejects(() => execute('INSERT INTO t SETTINGS ' + keySetting + "='k' FORMAT JSONObjectEachRow",
-      { inputData: '{"foo":{"k":"inner"}}' }), /Duplicate column k/);
-    await assert.rejects(() => execute('INSERT INTO t FORMAT JSONObjectEachRow', { inputData: '{"foo":[1]}' }), /JSON object/);
+      { inputData: '{"foo":{"k":"inner"}}' }), /Duplicate field found while parsing JSONEachRow format: k/);
+    await assert.rejects(() => execute('INSERT INTO t FORMAT JSONObjectEachRow', { inputData: '{"foo":[1]}' }), /expected '\{' before: '\[1\]\}'/);
     await assert.rejects(() => output(execute, 'SELECT * FROM t SETTINGS ' + keySetting + "='a'", 'JSONObjectEachRow'), /String type/);
-    await assert.rejects(() => output(execute, 'SELECT * FROM t SETTINGS ' + keySetting + "='missing'", 'JSONObjectEachRow'), /does not exist/);
+    await assert.rejects(() => output(execute, 'SELECT * FROM t SETTINGS ' + keySetting + "='missing'", 'JSONObjectEachRow'), /Column name 'missing' from setting format_json_object_each_row_column_for_object_name doesn't exists in header/);
     const data = '{"foo":{"a":1,"b":"x"}}';
     const sessionSettings = new Map();
     await execute('SET ' + keySetting + "='k'", { sessionSettings });
@@ -62,10 +62,10 @@ test('TSKV maps escaped names and values and fills defaults', async () => {
       'a=1\ts=hello\\tworld\tn=3\na=2\ts=hello\\\\q=x\tn=\\N\na=0\ts=\tn=\\N\n');
     assert.equal(await output(execute, 'SELECT * FROM format(\'TSKV\',\'`a=b` UInt8\',' + quote('a\\=b=1\n') + ')', 'JSONCompactEachRow'),
       '[1]\n');
-    await assert.rejects(() => execute('INSERT INTO t FORMAT TSKV', { inputData: 's=x\ts=y\n' }), /Duplicate column s/);
-    await assert.rejects(() => execute('INSERT INTO t FORMAT TSKV', { inputData: 's=x\tbad\n' }), /no value/);
+    await assert.rejects(() => execute('INSERT INTO t FORMAT TSKV', { inputData: 's=x\ts=y\n' }), /Duplicate field found while parsing TSKV format: s/);
+    await assert.rejects(() => execute('INSERT INTO t FORMAT TSKV', { inputData: 's=x\tbad\n' }), /Found field without value while parsing TSKV format: bad/);
     await assert.rejects(() => execute('INSERT INTO t SETTINGS input_format_skip_unknown_fields=0 FORMAT TSKV',
-      { inputData: 'extra=1\n' }), /Unknown column extra/);
+      { inputData: 'extra=1\n' }), /Unknown field found while parsing TSKV format: extra/);
     const schema = await execute('DESCRIBE format(\'TSKV\',\'auto\',' + quote('a=1\tb=x\na=2\tb=y\n') + ')');
     assert.deepEqual(schema.rows.map(({ name, type }) => [name, type]), [['a', 'Nullable(Int64)'], ['b', 'Nullable(String)']]);
   });

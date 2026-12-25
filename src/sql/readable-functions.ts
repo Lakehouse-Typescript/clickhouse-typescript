@@ -1,3 +1,6 @@
+import type { ErrorName } from '../error-codes.js';
+import { ClickHouseError } from '../error-definitions.js';
+
 const sizeUnits = [' B', ' KiB', ' MiB', ' GiB', ' TiB', ' PiB', ' EiB', ' ZiB', ' YiB'];
 const decimalUnits = [' B', ' KB', ' MB', ' GB', ' TB', ' PB', ' EB', ' ZB', ' YB'];
 const quantityUnits = [
@@ -59,14 +62,23 @@ for (const [index, prefix] of ['k', 'm', 'g', 't', 'p', 'e'].entries()) {
   sizeFactors.set(prefix + 'ib', 1024 ** (index + 1));
 }
 
-export function parseReadableSize(value: string): bigint | undefined {
-  const match = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)[\t\n\v\f\r ]*([^\t\n\v\f\r ]+)$/.exec(value);
-  if (match === null) return undefined;
-  const base = Number(match[1]);
-  const factor = sizeFactors.get(match[2]!.toLowerCase());
-  if (factor === undefined || !Number.isFinite(base) || base < 0) return undefined;
+const sizeError = (name: ErrorName, message: string): ClickHouseError =>
+  new ClickHouseError(name, `Invalid expression for function parseReadableSize - ${message}`);
+
+export function parseReadableSize(value: string): bigint {
+  if (/^[\t\n\v\f\r ]/.test(value)) throw sizeError('CANNOT_PARSE_INPUT_ASSERTION_FAILED', `Leading whitespace is not allowed ("${value}")`);
+  const number = /^[+-]?(?:\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|inf(?:inity)?|nan)/i.exec(value)?.[0];
+  if (number === undefined) throw sizeError('CANNOT_PARSE_NUMBER', `Unable to parse readable size numeric component ("${value}")`);
+  const base = /[a-df-z]/i.test(number) ? Number.NaN : Number(number);
+  if (!Number.isFinite(base)) throw sizeError('BAD_ARGUMENTS', `Invalid numeric component: ${/nan/i.test(number) ? 'nan' : 'inf'}`);
+  if (base < 0) throw sizeError('BAD_ARGUMENTS', `Negative sizes are not allowed (${base})`);
+  const [, unit, rest] = /^[\t\n\v\f\r ]*([^\t\n\v\f\r ]*)([\s\S]*)$/.exec(value.slice(number.length))!;
+  const factor = sizeFactors.get(unit!.toLowerCase());
+  if (factor === undefined) throw sizeError('CANNOT_PARSE_TEXT', `Unknown readable size unit ("${unit!.toLowerCase()}")`);
+  if (rest !== '') throw sizeError('UNEXPECTED_DATA_AFTER_PARSED_VALUE', `Found trailing characters after readable size string ("${value}")`);
   const bytes = Math.ceil(base * factor);
-  return Number.isFinite(bytes) && bytes < 2 ** 64 ? BigInt(bytes) : undefined;
+  if (!(bytes < 2 ** 64)) throw sizeError('BAD_ARGUMENTS', `Result is too big for output type ("${bytes}")`);
+  return BigInt(bytes);
 }
 
 const timeFactors = new Map<string, number>();

@@ -37,10 +37,10 @@ test('CSV and TSV headers honor mapping and type settings', async () => {
     ]);
     await assert.rejects(engine.execute('INSERT INTO t SETTINGS input_format_skip_unknown_fields=0 FORMAT TSVWithNames', {
       inputData: 'extra\nx\n',
-    }), /Unknown column extra/);
+    }), /Unknown field found in format header: 'extra' at position 0/);
     await assert.rejects(engine.execute('INSERT INTO t FORMAT CSVWithNamesAndTypes', {
       inputData: '"n"\n"UInt8"\n1\n',
-    }), /expected UInt64/);
+    }), /Type of 'n' must be UInt64, not UInt8/);
     await engine.execute('CREATE TABLE u (a String,b String) ENGINE=Memory');
     await engine.execute('INSERT INTO u SETTINGS input_format_with_names_use_header=0 FORMAT TSVWithNames', {
       inputData: 'b\ta\nfirst\tsecond\n',

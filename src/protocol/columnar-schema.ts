@@ -8,6 +8,7 @@ function fieldType(field: arrow.Field, nullable = field.nullable): DataType {
   const type = field.type;
   const extension = field.metadata.get('ARROW:extension:name');
   const extensionType = field.metadata.get('ARROW:extension:metadata');
+  if (extension === 'clickhouse.opaque' && extensionType === 'Nothing') return 'Nullable(String)';
   if (extension === 'clickhouse.opaque' && extensionType !== undefined && isDataType(extensionType)) return extensionType;
   if (extension === 'arrow.uuid') return nullable ? 'Nullable(UUID)' : 'UUID';
   let name: string;
@@ -35,7 +36,7 @@ function fieldType(field: arrow.Field, nullable = field.nullable): DataType {
   } else if (arrow.DataType.isDictionary(type)) {
     const value = fieldType(new arrow.Field('value', type.dictionary, false), false);
     return parseDataType('LowCardinality(' + (nullable ? 'Nullable(' + value + ')' : value) + ')');
-  } else if (arrow.DataType.isNull(type)) return 'Nullable(Nothing)' as DataType;
+  } else if (arrow.DataType.isNull(type)) return 'Nullable(String)';
   else throw new Error('Unsupported Arrow schema type ' + type);
   return parseDataType(nullable ? 'Nullable(' + name + ')' : name);
 }

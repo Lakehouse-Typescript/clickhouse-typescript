@@ -1,3 +1,4 @@
+import { ClickHouseError } from '../error-definitions.js';
 import {
   dateToDayNumber32,
   clickHouseTimeZoneOffsetAt,
@@ -45,7 +46,7 @@ export function parseCalendar(
   let offset: number | undefined;
   const minYear = precise ? 0 : 1970;
   const maxYear = precise ? 9999 : 2106;
-  const fail = (): never => { throw new Error('Invalid date input ' + JSON.stringify(input)); };
+  const fail = (): never => { throw new ClickHouseError('CANNOT_PARSE_DATETIME', `Unable to parse ${input}`); };
   const literal = (text: string): void => {
     if (!input.startsWith(text, position)) fail();
     position += text.length;

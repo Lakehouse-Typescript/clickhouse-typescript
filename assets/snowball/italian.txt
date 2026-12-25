@@ -1,0 +1,64 @@
+# italian
+group v aeiouàèìòù
+group AEIO aeioàèìò
+group CG cg
+among 0 -1: all' d' dall' dell' gl' l' m' nell' quell' quest' s' sull' t' tutt' un' v'
+among 1 7: ""
+among 1 6: qu
+among 1 1: á
+among 1 2: é
+among 1 3: í
+among 1 4: ó
+among 1 5: ú
+among 2 3: ""
+among 2 1: I
+among 2 2: U
+among 3 -1: la cela gliela mela tela vela le cele gliele mele tele vele ne cene gliene mene sene tene vene ci li celi glieli
+among 3 -1: meli teli veli gli mi si ti vi lo celo glielo melo telo velo
+among 4 1: ando endo
+among 4 2: ar er ir
+strings 4 |e
+among 5 -1: ic abil os
+among 5 1: iv
+among 6 1: ic abil iv
+among 7 1: ica osa ista anza ice atrice iche abile ibile ose ante mente iste anze ici atrici ichi abili ibili ismi osi anti isti
+among 7 1: ico ismo oso istà istè istì
+among 7 3: logia logie
+among 7 9: iva ive ivi ivo
+among 7 5: enza enze
+among 7 4: usione uzione usioni uzioni
+among 7 2: azione atore azioni atori
+among 7 7: amente
+among 7 6: amenti imenti amento imento
+among 7 8: ità
+among 8 1: isca enda ata ita uta ava eva iva erebbe irebbe isce ende are ere ire asse ate avate evate ivate ete erete irete ite
+among 8 1: ereste ireste ute erai irai isci endi erei irei assi ati iti eresti iresti uti avi evi ivi isco ando endo Yamo iamo
+among 8 1: avamo evamo ivamo eremo iremo assimo ammo emmo eremmo iremmo immo ano iscano avano evano ivano eranno iranno ono
+among 8 1: iscono arono erono irono erebbero irebbero assero essero issero ato ito uto avo evo ivo ar ir erà irà erò irò
+prelude: v1=c loop{v2=c @0{bra=c x=find(1) ket=c if x==1 set("à") else if x==2 set("è") else if x==3 set("ì") else if x==4
+  set("ò") else if x==5 set("ù") else if x==6 set("qU") else {if c>=end @0 c=c+1} next} c=v2 break} c=v1 loop{v3=c @0{loop{v4=c
+  @1{if !in(v) @1 bra=c loop{v5=c @2{if !eq("u") @2 ket=c if !in(v) @2 set("U") break} c=v5 if !eq("i") @1 ket=c if !in(v) @1
+  set("I") break} c=v4 break} c=v4 if c>=end @0 c=c+1} next} c=v3 break} done
+mark_regions: I_pV=end I_p1=end I_p2=end v1=c @0{loop{v2=c @1{if !in(v) @1 loop{v3=c @2{if !out(v) @2 if !goout(v) @2 c=c+1
+  break} c=v3 if !in(v) @1 if !goin(v) @1 c=c+1 break} break} c=v2 @1{if !eq("divan") @1 break} c=v2 if !out(v) @0 loop{v4=c
+  @1{if !out(v) @1 if !goout(v) @1 c=c+1 break} c=v4 if !in(v) @0 if c>=end @0 c=c+1 break} break} I_pV=c} c=v1 v5=c @0{if
+  !goout(v) @0 c=c+1 if !goin(v) @0 c=c+1 I_p1=c if !goout(v) @0 c=c+1 if !goin(v) @0 c=c+1 I_p2=c} c=v5 done
+postlude: loop{v1=c @0{bra=c x=find(2) ket=c if x==1 set("i") else if x==2 set("u") else {if c>=end @0 c=c+1} next} c=v1 break}
+  done
+RV: is I_pV<=c
+R2: is I_p2<=c
+attached_pronoun: ket=c if findb(3)==0 fail bra=c x=findb(4) if x==0 fail if !RV() fail pick(4) done
+standard_suffix: ket=c x=findb(7) if x==0 fail bra=c if x==1 {if !R2() fail del()} else if x==2 {if !R2() fail del() v1=end-c
+  @0{ket=c if !eqb("ic") {c=end-v1 @0} bra=c if !R2() {c=end-v1 @0} del()}} else if x==3 {if !R2() fail set("log")} else if x==4
+  {if !R2() fail set("u")} else if x==5 {if !R2() fail set("ente")} else if x==6 {if !RV() fail del()} else if x==7 {if I_p1>c
+  fail del() v2=end-c @0{ket=c x=findb(5) if x==0 {c=end-v2 @0} bra=c if !R2() {c=end-v2 @0} del() if x==1 {ket=c if !eqb("at")
+  {c=end-v2 @0} bra=c if !R2() {c=end-v2 @0} del()}}} else if x==8 {if !R2() fail del() v3=end-c @0{ket=c if findb(6)==0
+  {c=end-v3 @0} bra=c if !R2() {c=end-v3 @0} del()}} else {if !R2() fail del() v4=end-c @0{ket=c if !eqb("at") {c=end-v4 @0}
+  bra=c if !R2() {c=end-v4 @0} del() ket=c if !eqb("ic") {c=end-v4 @0} bra=c if !R2() {c=end-v4 @0} del()}} done
+verb_suffix: if c<I_pV fail v2=begin begin=I_pV ket=c if findb(8)==0 {begin=v2 fail} bra=c del() begin=v2 done
+vowel_suffix: v1=end-c @0{ket=c if !inb(AEIO) {c=end-v1 @0} bra=c if !RV() {c=end-v1 @0} del() ket=c if !eqb("i") {c=end-v1 @0}
+  bra=c if !RV() {c=end-v1 @0} del()} v2=end-c @0{ket=c if !eqb("h") {c=end-v2 @0} bra=c if !inb(CG) {c=end-v2 @0} if !RV()
+  {c=end-v2 @0} del()} done
+stem: v2=c prelude() c=v2 mark_regions() begin=c c=end v3=end-c attached_pronoun() c=end-v3 v4=end-c @0{loop{v5=end-c @1{if
+  !standard_suffix() @1 break} c=end-v5 if !verb_suffix() @0 break}} c=end-v4 v6=end-c vowel_suffix() c=end-v6 c=begin v7=c
+  postlude() c=v7 done

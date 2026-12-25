@@ -1,6 +1,10 @@
-const MASK_64 = 0xffff_ffff_ffff_ffffn;
+/*
+ * SipHash-2-4 with a 128-bit result, in the variant of ClickHouse and in the reference variant. The 64-bit words are kept as
+ * pairs of 32-bit integers, because arithmetic on bigint values is many times slower.
+ */
 
-type SipHashState = [bigint, bigint, bigint, bigint];
+/** Low and high halves of v0, v1, v2 and v3. */
+const state = new Int32Array(8);
 
 export function sipHash128(data: Uint8Array, key0 = 0n, key1 = 0n): Buffer {
   return sipHash(data, key0, key1, false);
@@ -15,77 +19,111 @@ export function sipHash128Reference(data: Uint8Array, key0 = 0n, key1 = 0n): Buf
   return sipHash(data, key0, key1, true);
 }
 
-function sipHash(data: Uint8Array, key0: bigint, key1: bigint, reference: boolean): Buffer {
-  const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-  const state: SipHashState = [
-    0x736f6d6570736575n ^ key0,
-    0x646f72616e646f6dn ^ key1 ^ (reference ? 0xeen : 0n),
-    0x6c7967656e657261n ^ key0,
-    0x7465646279746573n ^ key1,
-  ];
-  let offset = 0;
-  while (offset + 8 <= bytes.byteLength) {
-    const word = bytes.readBigUInt64LE(offset);
-    state[3] = state[3]! ^ word;
-    sipRound(state);
-    sipRound(state);
-    state[0] = state[0]! ^ word;
-    offset += 8;
-  }
+function sipHash(bytes: Uint8Array, key0: bigint, key1: bigint, reference: boolean): Buffer {
+  const low0 = key0 === 0n ? 0 : Number(BigInt.asIntN(32, key0));
+  const high0 = key0 === 0n ? 0 : Number(BigInt.asIntN(32, key0 >> 32n));
+  const low1 = key1 === 0n ? 0 : Number(BigInt.asIntN(32, key1));
+  const high1 = key1 === 0n ? 0 : Number(BigInt.asIntN(32, key1 >> 32n));
+  state[0] = 0x70736575 ^ low0;
+  state[1] = 0x736f6d65 ^ high0;
+  state[2] = 0x6e646f6d ^ low1 ^ (reference ? 0xee : 0);
+  state[3] = 0x646f7261 ^ high1;
+  state[4] = 0x6e657261 ^ low0;
+  state[5] = 0x6c796765 ^ high0;
+  state[6] = 0x79746573 ^ low1;
+  state[7] = 0x74656462 ^ high1;
 
-  let lastWord = BigInt(bytes.byteLength & 0xff) << 56n;
-  for (let index = offset; index < bytes.byteLength; index += 1) {
-    lastWord |= BigInt(bytes[index] ?? 0) << BigInt((index - offset) * 8);
+  const { byteLength } = bytes;
+  const end = byteLength - byteLength % 8;
+  for (let offset = 0; offset <= end; offset += 8) {
+    let low = 0;
+    let high = 0;
+    if (offset < end) {
+      low = bytes[offset]! | bytes[offset + 1]! << 8 | bytes[offset + 2]! << 16 | bytes[offset + 3]! << 24;
+      high = bytes[offset + 4]! | bytes[offset + 5]! << 8 | bytes[offset + 6]! << 16 | bytes[offset + 7]! << 24;
+    } else {
+      for (let index = 0; offset + index < byteLength; index += 1) {
+        if (index < 4) low |= bytes[offset + index]! << index * 8;
+        else high |= bytes[offset + index]! << (index - 4) * 8;
+      }
+      high |= (byteLength & 0xff) << 24;
+    }
+    state[6]! ^= low;
+    state[7]! ^= high;
+    sipRounds(2);
+    state[0]! ^= low;
+    state[1]! ^= high;
   }
-  state[3] = state[3]! ^ lastWord;
-  sipRound(state);
-  sipRound(state);
-  state[0] = state[0]! ^ lastWord;
-  state[2] = state[2]! ^ (reference ? 0xeen : 0xffn);
-  sipRound(state);
-  sipRound(state);
-  sipRound(state);
-  sipRound(state);
+  state[4]! ^= reference ? 0xee : 0xff;
+  sipRounds(4);
 
   const hash = Buffer.allocUnsafe(16);
   if (reference) {
-    hash.writeBigUInt64LE(state[0]! ^ state[1]! ^ state[2]! ^ state[3]!, 0);
-    state[1] = state[1]! ^ 0xddn;
-    sipRound(state);
-    sipRound(state);
-    sipRound(state);
-    sipRound(state);
-    hash.writeBigUInt64LE(state[0]! ^ state[1]! ^ state[2]! ^ state[3]!, 8);
+    hash.writeInt32LE(state[0]! ^ state[2]! ^ state[4]! ^ state[6]!, 0);
+    hash.writeInt32LE(state[1]! ^ state[3]! ^ state[5]! ^ state[7]!, 4);
+    state[2]! ^= 0xdd;
+    sipRounds(4);
+    hash.writeInt32LE(state[0]! ^ state[2]! ^ state[4]! ^ state[6]!, 8);
+    hash.writeInt32LE(state[1]! ^ state[3]! ^ state[5]! ^ state[7]!, 12);
   } else {
-    hash.writeBigUInt64LE(state[0]! ^ state[1]!, 0);
-    hash.writeBigUInt64LE(state[2]! ^ state[3]!, 8);
+    hash.writeInt32LE(state[0]! ^ state[2]!, 0);
+    hash.writeInt32LE(state[1]! ^ state[3]!, 4);
+    hash.writeInt32LE(state[4]! ^ state[6]!, 8);
+    hash.writeInt32LE(state[5]! ^ state[7]!, 12);
   }
   return hash;
 }
 
-function sipRound(state: SipHashState): void {
-  let [v0, v1, v2, v3] = state;
-  v0 = add64(v0, v1);
-  v1 = rotate64(v1, 13) ^ v0;
-  v0 = rotate64(v0, 32);
-  v2 = add64(v2, v3);
-  v3 = rotate64(v3, 16) ^ v2;
-  v0 = add64(v0, v3);
-  v3 = rotate64(v3, 21) ^ v0;
-  v2 = add64(v2, v1);
-  v1 = rotate64(v1, 17) ^ v2;
-  v2 = rotate64(v2, 32);
-  state[0] = v0;
-  state[1] = v1;
-  state[2] = v2;
-  state[3] = v3;
-}
+function sipRounds(count: number): void {
+  let a0 = state[0]!;
+  let a1 = state[1]!;
+  let b0 = state[2]!;
+  let b1 = state[3]!;
+  let c0 = state[4]!;
+  let c1 = state[5]!;
+  let d0 = state[6]!;
+  let d1 = state[7]!;
+  for (let round = 0; round < count; round += 1) {
+    let sum = (a0 >>> 0) + (b0 >>> 0);
+    a1 = a1 + b1 + (sum > 0xffff_ffff ? 1 : 0) | 0;
+    a0 = sum | 0;
+    let swap = b0 << 13 | b1 >>> 19;
+    b1 = (b1 << 13 | b0 >>> 19) ^ a1;
+    b0 = swap ^ a0;
+    swap = a0;
+    a0 = a1;
+    a1 = swap;
 
-function add64(left: bigint, right: bigint): bigint {
-  return (left + right) & MASK_64;
-}
+    sum = (c0 >>> 0) + (d0 >>> 0);
+    c1 = c1 + d1 + (sum > 0xffff_ffff ? 1 : 0) | 0;
+    c0 = sum | 0;
+    swap = d0 << 16 | d1 >>> 16;
+    d1 = (d1 << 16 | d0 >>> 16) ^ c1;
+    d0 = swap ^ c0;
 
-function rotate64(value: bigint, shift: number): bigint {
-  const amount = BigInt(shift);
-  return (value << amount | value >> (64n - amount)) & MASK_64;
+    sum = (a0 >>> 0) + (d0 >>> 0);
+    a1 = a1 + d1 + (sum > 0xffff_ffff ? 1 : 0) | 0;
+    a0 = sum | 0;
+    swap = d0 << 21 | d1 >>> 11;
+    d1 = (d1 << 21 | d0 >>> 11) ^ a1;
+    d0 = swap ^ a0;
+
+    sum = (c0 >>> 0) + (b0 >>> 0);
+    c1 = c1 + b1 + (sum > 0xffff_ffff ? 1 : 0) | 0;
+    c0 = sum | 0;
+    swap = b0 << 17 | b1 >>> 15;
+    b1 = (b1 << 17 | b0 >>> 15) ^ c1;
+    b0 = swap ^ c0;
+    swap = c0;
+    c0 = c1;
+    c1 = swap;
+  }
+  state[0] = a0;
+  state[1] = a1;
+  state[2] = b0;
+  state[3] = b1;
+  state[4] = c0;
+  state[5] = c1;
+  state[6] = d0;
+  state[7] = d1;
 }

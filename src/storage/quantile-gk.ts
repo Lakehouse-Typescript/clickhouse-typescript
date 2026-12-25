@@ -146,7 +146,7 @@ export function quantileGKValues(
   const current = copy(state);
   compress(current);
   const samples = current.sampled, requested = levels ?? [0.5];
-  const result: ColumnValue[] = Array.from({ length: requested.length }, () => defaultValue);
+  const result: ColumnValue[] = mapPreservingFloatBits(requested, () => defaultValue);
   if (samples.length === 0) return plural ? result : result[0];
   let maximum = 0n;
   for (const sample of samples) if (sample.g + sample.delta > maximum) maximum = sample.g + sample.delta;

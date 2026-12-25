@@ -1,0 +1,134 @@
+# arabic
+among 0 1: ـ ً ٌ ٍ َ ُ ِ ّ ْ
+among 0 2: ٠
+among 0 3: ١
+among 0 4: ٢
+among 0 5: ٣
+among 0 6: ٤
+among 0 7: ٥
+among 0 8: ٦
+among 0 9: ٧
+among 0 10: ٨
+among 0 11: ٩
+among 0 12: ﺀ
+among 0 16: ﺁ ﺂ
+among 0 13: ﺃ ﺄ
+among 0 17: ﺅ ﺆ
+among 0 14: ﺇ ﺈ
+among 0 15: ﺉ ﺊ ﺋ ﺌ
+among 0 18: ﺍ ﺎ
+among 0 19: ﺏ ﺐ ﺑ ﺒ
+among 0 20: ﺓ ﺔ
+among 0 21: ﺕ ﺖ ﺗ ﺘ
+among 0 22: ﺙ ﺚ ﺛ ﺜ
+among 0 23: ﺝ ﺞ ﺟ ﺠ
+among 0 24: ﺡ ﺢ ﺣ ﺤ
+among 0 25: ﺥ ﺦ ﺧ ﺨ
+among 0 26: ﺩ ﺪ
+among 0 27: ﺫ ﺬ
+among 0 28: ﺭ ﺮ
+among 0 29: ﺯ ﺰ
+among 0 30: ﺱ ﺲ ﺳ ﺴ
+among 0 31: ﺵ ﺶ ﺷ ﺸ
+among 0 32: ﺹ ﺺ ﺻ ﺼ
+among 0 33: ﺽ ﺾ ﺿ ﻀ
+among 0 34: ﻁ ﻂ ﻃ ﻄ
+among 0 35: ﻅ ﻆ ﻇ ﻈ
+among 0 36: ﻉ ﻊ ﻋ ﻌ
+among 0 37: ﻍ ﻎ ﻏ ﻐ
+among 0 38: ﻑ ﻒ ﻓ ﻔ
+among 0 39: ﻕ ﻖ ﻗ ﻘ
+among 0 40: ﻙ ﻚ ﻛ ﻜ
+among 0 41: ﻝ ﻞ ﻟ ﻠ
+among 0 42: ﻡ ﻢ ﻣ ﻤ
+among 0 43: ﻥ ﻦ ﻧ ﻨ
+among 0 44: ﻩ ﻪ ﻫ ﻬ
+among 0 45: ﻭ ﻮ
+among 0 46: ﻯ ﻰ
+among 0 47: ﻱ ﻲ ﻳ ﻴ
+among 0 51: ﻵ ﻶ
+among 0 49: ﻷ ﻸ
+among 0 50: ﻹ ﻺ
+among 0 48: ﻻ ﻼ
+strings 0 |0|1|2|3|4|5|6|7|8|9|ء|أ|إ|ئ|آ|ؤ|ا|ب|ة|ت|ث|ج|ح|خ|د|ذ|ر|ز|س|ش|ص|ض|ط|ظ|ع|غ|ف|ق|ك|ل|م|ن|ه|و|ى|ي|لا|لأ|لإ|لآ
+among 1 1: آ أ ؤ إ ئ
+among 2 1: آ أ إ
+among 2 2: ؤ
+among 2 3: ئ
+strings 2 ا|و|ي
+among 3 2: ال لل
+among 3 1: بال كال
+among 4 2: أآ
+among 4 1: أأ أؤ
+among 4 4: أإ
+among 4 3: أا
+among 5 1: ف و
+among 6 2: ال لل
+among 6 1: بال كال
+among 7 1: ب
+among 7 -1: با
+among 7 2: بب
+among 7 3: كك
+among 8 4: سأ
+among 8 2: ست
+among 8 3: سن
+among 8 1: سي
+among 9 1: تست نست يست
+among 10 3: كما هما
+among 10 2: نا ها كم هم هن
+among 10 1: ك ه ي
+among 11 1: ا و ي
+among 12 3: كما هما كمو
+among 12 2: نا ها كم هم كن هن ني
+among 12 1: ك ه
+among 13 1: ا ت ن ي
+among 13 2: تا نا تن
+among 13 4: تما
+among 13 3: ان ون ين
+among 14 1: وا تم
+among 15 1: و
+among 15 2: تمو
+Normalize_pre: v1=c @0{loop{v2=c @1{loop{v3=c @2{bra=c x=find(0) if x==0 @2 ket=c pick(0) break} c=v3 if c>=end @1 c=c+1 break}
+  next} c=v2 break}} c=v1 done
+Normalize_post: v1=c @0{begin=c c=end ket=c if findb(1)==0 @0 bra=c set("ء") c=begin} c=v1 v2=c @0{loop{v3=c @1{loop{v4=c
+  @2{bra=c x=find(2) if x==0 @2 ket=c pick(2) break} c=v4 if c>=end @1 c=c+1 break} next} c=v3 break}} c=v2 done
+Checks1: bra=c x=find(3) if x==0 fail ket=c if x==1 {if length<=4 fail B_is_noun=1 B_is_verb=0 B_is_defined=1} else {if
+  length<=3 fail B_is_noun=1 B_is_verb=0 B_is_defined=1} done
+Prefix_Step1: bra=c x=find(4) if x==0 fail ket=c if x==1 {if length<=3 fail set("أ")} else if x==2 {if length<=3 fail set("آ")}
+  else if x==3 {if length<=3 fail set("ا")} else {if length<=3 fail set("إ")} done
+Prefix_Step2: bra=c if find(5)==0 fail ket=c if length<=3 fail @0{if !eq("ا") @0 fail} del() done
+Prefix_Step3a_Noun: bra=c x=find(6) if x==0 fail ket=c if x==1 {if length<=5 fail del()} else {if length<=4 fail del()} done
+Prefix_Step3b_Noun: bra=c x=find(7) if x==0 fail ket=c if x==1 {if length<=3 fail del()} else if x==2 {if length<=3 fail
+  set("ب")} else if x==3 {if length<=3 fail set("ك")} done
+Prefix_Step3_Verb: bra=c x=find(8) if x==0 fail ket=c if x==1 {if length<=4 fail set("ي")} else if x==2 {if length<=4 fail
+  set("ت")} else if x==3 {if length<=4 fail set("ن")} else {if length<=4 fail set("أ")} done
+Prefix_Step4_Verb: bra=c if find(9)==0 fail ket=c if length<=4 fail B_is_verb=1 B_is_noun=0 set("است") done
+Suffix_Noun_Step1a: ket=c x=findb(10) if x==0 fail bra=c if x==1 {if length<4 fail del()} else if x==2 {if length<5 fail del()}
+  else {if length<6 fail del()} done
+Suffix_Noun_Step1b: ket=c if !eqb("ن") fail bra=c if length<=5 fail del() done
+Suffix_Noun_Step2a: ket=c if findb(11)==0 fail bra=c if length<=4 fail del() done
+Suffix_Noun_Step2b: ket=c if !eqb("ات") fail bra=c if length<5 fail del() done
+Suffix_Noun_Step2c1: ket=c if !eqb("ت") fail bra=c if length<4 fail del() done
+Suffix_Noun_Step2c2: ket=c if !eqb("ة") fail bra=c if length<4 fail del() done
+Suffix_Noun_Step3: ket=c if !eqb("ي") fail bra=c if length<3 fail del() done
+Suffix_Verb_Step1: ket=c x=findb(12) if x==0 fail bra=c if x==1 {if length<4 fail del()} else if x==2 {if length<5 fail del()}
+  else {if length<6 fail del()} done
+Suffix_Verb_Step2a: ket=c x=findb(13) if x==0 fail bra=c if x==1 {if length<4 fail del()} else if x==2 {if length<5 fail del()}
+  else if x==3 {if length<=5 fail del()} else {if length<6 fail del()} done
+Suffix_Verb_Step2b: ket=c if findb(14)==0 fail bra=c if length<5 fail del() done
+Suffix_Verb_Step2c: ket=c x=findb(15) if x==0 fail bra=c if x==1 {if length<4 fail del()} else {if length<6 fail del()} done
+Suffix_All_alef_maqsura: ket=c if !eqb("ى") fail bra=c set("ي") done
+stem: B_is_noun=1 B_is_verb=1 B_is_defined=0 v1=c Checks1() c=v1 Normalize_pre() begin=c c=end v2=end-c @0{loop{v3=end-c @1{if
+  !B_is_verb @1 loop{v4=end-c @2{v5=1 loop{v6=end-c @3{if !Suffix_Verb_Step1() @3 v5=v5-1 next} c=end-v6 break} if v5>0 @2
+  loop{v7=end-c @3{if !Suffix_Verb_Step2a() @3 break} c=end-v7 @3{if !Suffix_Verb_Step2c() @3 break} c=end-v7 if c<=begin @2
+  c=c-1 break} break} c=end-v4 @2{if !Suffix_Verb_Step2b() @2 break} c=end-v4 if !Suffix_Verb_Step2a() @1 break} break} c=end-v3
+  @1{if !B_is_noun @1 v8=end-c @2{loop{v9=end-c @3{if !Suffix_Noun_Step2c2() @3 break} c=end-v9 @3{if B_is_defined @3 if
+  !Suffix_Noun_Step1a() @3 loop{v10=end-c @4{if !Suffix_Noun_Step2a() @4 break} c=end-v10 @4{if !Suffix_Noun_Step2b() @4 break}
+  c=end-v10 @4{if !Suffix_Noun_Step2c1() @4 break} c=end-v10 if c<=begin @3 c=c-1 break} break} c=end-v9 @3{if
+  !Suffix_Noun_Step1b() @3 loop{v11=end-c @4{if !Suffix_Noun_Step2a() @4 break} c=end-v11 @4{if !Suffix_Noun_Step2b() @4 break}
+  c=end-v11 if !Suffix_Noun_Step2c1() @3 break} break} c=end-v9 @3{if B_is_defined @3 if !Suffix_Noun_Step2a() @3 break}
+  c=end-v9 if !Suffix_Noun_Step2b() {c=end-v8 @2} break}} if !Suffix_Noun_Step3() @1 break} c=end-v3 if
+  !Suffix_All_alef_maqsura() @0 break}} c=end-v2 c=begin v12=c @0{v13=c @1{if !Prefix_Step1() {c=v13 @1}} v14=c @1{if
+  !Prefix_Step2() {c=v14 @1}} loop{v15=c @1{if !Prefix_Step3a_Noun() @1 break} c=v15 @1{if !B_is_noun @1 if
+  !Prefix_Step3b_Noun() @1 break} c=v15 if !B_is_verb @0 v16=c @1{if !Prefix_Step3_Verb() {c=v16 @1}} if !Prefix_Step4_Verb() @0
+  break}} c=v12 Normalize_post() done

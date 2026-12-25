@@ -1,0 +1,67 @@
+# spanish
+group v aeiouáéíóúü
+among 0 6: ""
+among 0 1: á
+among 0 2: é
+among 0 3: í
+among 0 4: ó
+among 0 5: ú
+among 1 -1: la sela le me se lo selo las selas les los selos nos
+among 2 6: ando iendo ar er ir
+among 2 7: yendo
+among 2 2: ándo
+among 2 1: iéndo
+among 2 3: ár
+among 2 4: ér
+among 2 5: ír
+among 3 -1: ic ad os
+among 3 1: iv
+among 4 1: able ible ante
+among 5 1: ic abil iv
+among 6 1: ica osa ista anza able ible ico ismo oso amiento imiento icas osas istas anzas ables ibles icos ismos osos amientos
+among 6 1: imientos
+among 6 2: ancia adora ante acion ación ador ancias adoras aciones adores antes
+among 6 5: encia encias
+among 6 9: iva ivo ivas ivos
+among 6 3: logía logías
+among 6 8: idad idades
+among 6 7: mente
+among 6 6: amente
+among 6 4: ucion ución uciones
+among 7 1: ya ye yan yen yeron yendo yo yas yes yais yamos yó
+among 8 2: aba ada ida ara iera ía aría ería iría ad ed id ase iese aste iste an aban aran ieran ían arían erían irían asen
+among 8 2: iesen aron ieron arán erán irán ado ido ando iendo ar er ir as abas adas idas aras ieras ías arías erías irías ases
+among 8 2: ieses abais arais ierais íais aríais eríais iríais aseis ieseis asteis isteis áis aréis eréis iréis ados idos amos
+among 8 2: ábamos áramos iéramos íamos aríamos eríamos iríamos aremos eremos iremos ásemos iésemos imos arás erás irás ís ará
+among 8 2: erá irá aré eré iré ió
+among 8 1: en es éis emos
+among 9 1: a o os á í ó
+among 9 2: e é
+mark_regions: I_pV=end I_p1=end I_p2=end v1=c @0{loop{v2=c @1{if !in(v) @1 loop{v3=c @2{if !out(v) @2 if !goout(v) @2 c=c+1
+  break} c=v3 if !in(v) @1 if !goin(v) @1 c=c+1 break} break} c=v2 if !out(v) @0 loop{v4=c @1{if !out(v) @1 if !goout(v) @1
+  c=c+1 break} c=v4 if !in(v) @0 if c>=end @0 c=c+1 break} break} I_pV=c} c=v1 v5=c @0{if !goout(v) @0 c=c+1 if !goin(v) @0
+  c=c+1 I_p1=c if !goout(v) @0 c=c+1 if !goin(v) @0 c=c+1 I_p2=c} c=v5 done
+postlude: loop{v1=c @0{bra=c x=find(0) ket=c if x==1 set("a") else if x==2 set("e") else if x==3 set("i") else if x==4 set("o")
+  else if x==5 set("u") else {if c>=end @0 c=c+1} next} c=v1 break} done
+RV: is I_pV<=c
+R2: is I_p2<=c
+attached_pronoun: ket=c if findb(1)==0 fail bra=c x=findb(2) if x==0 fail if !RV() fail if x==1 {bra=c set("iendo")} else if
+  x==2 {bra=c set("ando")} else if x==3 {bra=c set("ar")} else if x==4 {bra=c set("er")} else if x==5 {bra=c set("ir")} else if
+  x==6 del() else {if !eqb("u") fail del()} done
+standard_suffix: ket=c x=findb(6) if x==0 fail bra=c if x==1 {if !R2() fail del()} else if x==2 {if !R2() fail del() v1=end-c
+  @0{ket=c if !eqb("ic") {c=end-v1 @0} bra=c if !R2() {c=end-v1 @0} del()}} else if x==3 {if !R2() fail set("log")} else if x==4
+  {if !R2() fail set("u")} else if x==5 {if !R2() fail set("ente")} else if x==6 {if I_p1>c fail del() v2=end-c @0{ket=c
+  x=findb(3) if x==0 {c=end-v2 @0} bra=c if !R2() {c=end-v2 @0} del() if x==1 {ket=c if !eqb("at") {c=end-v2 @0} bra=c if !R2()
+  {c=end-v2 @0} del()}}} else if x==7 {if !R2() fail del() v3=end-c @0{ket=c if findb(4)==0 {c=end-v3 @0} bra=c if !R2()
+  {c=end-v3 @0} del()}} else if x==8 {if !R2() fail del() v4=end-c @0{ket=c if findb(5)==0 {c=end-v4 @0} bra=c if !R2()
+  {c=end-v4 @0} del()}} else {if !R2() fail del() v5=end-c @0{ket=c if !eqb("at") {c=end-v5 @0} bra=c if !R2() {c=end-v5 @0}
+  del()}} done
+y_verb_suffix: if c<I_pV fail v2=begin begin=I_pV ket=c if findb(7)==0 {begin=v2 fail} bra=c begin=v2 if !eqb("u") fail del()
+  done
+verb_suffix: if c<I_pV fail v2=begin begin=I_pV ket=c x=findb(8) if x==0 {begin=v2 fail} bra=c begin=v2 if x==1 {v3=end-c @0{if
+  !eqb("u") {c=end-v3 @0} v4=end-c if !eqb("g") {c=end-v3 @0} c=end-v4} bra=c del()} else del() done
+residual_suffix: ket=c x=findb(9) if x==0 fail bra=c if x==1 {if !RV() fail del()} else {if !RV() fail del() v1=end-c @0{ket=c
+  if !eqb("u") {c=end-v1 @0} bra=c v2=end-c if !eqb("g") {c=end-v1 @0} c=end-v2 if !RV() {c=end-v1 @0} del()}} done
+stem: mark_regions() begin=c c=end v1=end-c attached_pronoun() c=end-v1 v2=end-c @0{loop{v3=end-c @1{if !standard_suffix() @1
+  break} c=end-v3 @1{if !y_verb_suffix() @1 break} c=end-v3 if !verb_suffix() @0 break}} c=end-v2 v4=end-c residual_suffix()
+  c=end-v4 c=begin v5=c postlude() c=v5 done

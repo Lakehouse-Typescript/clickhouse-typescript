@@ -1,0 +1,1734 @@
+[
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x UInt8) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 300",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '300' FROM ti",
+  "x\ttoTypeName(x)\t\\'300\\'\nUInt8\tString\tString\n44\tUInt8\t300\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (300)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nUInt8\tUInt8\n44\t2\n44\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x UInt8) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 1.5",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '1.5' FROM ti",
+  "x\ttoTypeName(x)\t\\'1.5\\'\nUInt8\tString\tString\n1\tUInt8\t1.5\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (1.5)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nUInt8\tUInt8\n1\t2\n1\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x UInt8) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT -1",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '-1' FROM ti",
+  "x\ttoTypeName(x)\t\\'-1\\'\nUInt8\tString\tString\n255\tUInt8\t-1\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (-1)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nUInt8\tUInt8\n255\t2\n255\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x UInt8) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT '12'",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'12\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'12\\\\\\'\\'\nUInt8\tString\tString\n12\tUInt8\t\\'12\\'\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('12')",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nUInt8\tUInt8\n12\t2\n12\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x UInt8) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 'x'",
+  6
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'x\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'x\\\\\\'\\'\nUInt8\tString\tString\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('x')",
+  6
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nUInt8\tUInt8\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x UInt8) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT NULL",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), 'NULL' FROM ti",
+  "x\ttoTypeName(x)\t\\'NULL\\'\nUInt8\tString\tString\n0\tUInt8\tNULL\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (NULL)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nUInt8\tUInt8\n0\t2\n0\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x UInt8) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT true",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), 'true' FROM ti",
+  "x\ttoTypeName(x)\t\\'true\\'\nUInt8\tString\tString\n1\tUInt8\ttrue\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (true)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nUInt8\tUInt8\n1\t2\n1\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x UInt8) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT toDecimal32(2.7,1)",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), 'toDecimal32(2.7,1)' FROM ti",
+  "x\ttoTypeName(x)\t\\'toDecimal32(2.7,1)\\'\nUInt8\tString\tString\n2\tUInt8\ttoDecimal32(2.7,1)\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (toDecimal32(2.7,1))",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nUInt8\tUInt8\n2\t2\n2\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Int32) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT toUInt64(5000000000)",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), 'toUInt64(5000000000)' FROM ti",
+  "x\ttoTypeName(x)\t\\'toUInt64(5000000000)\\'\nInt32\tString\tString\n705032704\tInt32\ttoUInt64(5000000000)\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (toUInt64(5000000000))",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nInt32\tUInt8\n705032704\t2\n705032704\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Float32) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 0.1",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '0.1' FROM ti",
+  "x\ttoTypeName(x)\t\\'0.1\\'\nFloat32\tString\tString\n0.1\tFloat32\t0.1\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (0.1)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nFloat32\tUInt8\n0.1\t2\n0.1\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Float32) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT '1.5'",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'1.5\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'1.5\\\\\\'\\'\nFloat32\tString\tString\n1.5\tFloat32\t\\'1.5\\'\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('1.5')",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nFloat32\tUInt8\n1.5\t2\n1.5\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Float64) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT toDecimal64('1.25',2)",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), 'toDecimal64(\\'1.25\\',2)' FROM ti",
+  "x\ttoTypeName(x)\t\\'toDecimal64(\\\\\\'1.25\\\\\\',2)\\'\nFloat64\tString\tString\n1.25\tFloat64\ttoDecimal64(\\'1.25\\',2)\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (toDecimal64('1.25',2))",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nFloat64\tUInt8\n1.25\t2\n1.25\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x String) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 5",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '5' FROM ti",
+  "x\ttoTypeName(x)\t\\'5\\'\nString\tString\tString\n5\tString\t5\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (5)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nString\tUInt8\n5\t2\n5\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x String) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 1.5",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '1.5' FROM ti",
+  "x\ttoTypeName(x)\t\\'1.5\\'\nString\tString\tString\n1.5\tString\t1.5\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (1.5)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nString\tUInt8\n1.5\t2\n1.5\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x String) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT toDate('2026-01-02')",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), 'toDate(\\'2026-01-02\\')' FROM ti",
+  "x\ttoTypeName(x)\t\\'toDate(\\\\\\'2026-01-02\\\\\\')\\'\nString\tString\tString\n2026-01-02\tString\ttoDate(\\'2026-01-02\\')\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (toDate('2026-01-02'))",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nString\tUInt8\n2026-01-02\t2\n2026-01-02\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x String) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT [1,2]",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '[1,2]' FROM ti",
+  "x\ttoTypeName(x)\t\\'[1,2]\\'\nString\tString\tString\n[1,2]\tString\t[1,2]\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ([1,2])",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nString\tUInt8\n[1,2]\t2\n[1,2]\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x String) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT toDecimal32(1.50,2)",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), 'toDecimal32(1.50,2)' FROM ti",
+  "x\ttoTypeName(x)\t\\'toDecimal32(1.50,2)\\'\nString\tString\tString\n1.5\tString\ttoDecimal32(1.50,2)\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (toDecimal32(1.50,2))",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nString\tUInt8\n1.5\t2\n1.5\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Decimal(9,2)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 1.255",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '1.255' FROM ti",
+  "x\ttoTypeName(x)\t\\'1.255\\'\nDecimal(9, 2)\tString\tString\n1.25\tDecimal(9, 2)\t1.255\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (1.255)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nDecimal(9, 2)\tUInt8\n1.25\t2\n1.25\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Decimal(9,2)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT '1.255'",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'1.255\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'1.255\\\\\\'\\'\nDecimal(9, 2)\tString\tString\n1.25\tDecimal(9, 2)\t\\'1.255\\'\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('1.255')",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nDecimal(9, 2)\tUInt8\n1.25\t2\n1.25\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Decimal(9,2)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT toDecimal64(1.255,3)",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), 'toDecimal64(1.255,3)' FROM ti",
+  "x\ttoTypeName(x)\t\\'toDecimal64(1.255,3)\\'\nDecimal(9, 2)\tString\tString\n1.25\tDecimal(9, 2)\ttoDecimal64(1.255,3)\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (toDecimal64(1.255,3))",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nDecimal(9, 2)\tUInt8\n1.25\t2\n1.25\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Decimal(9,2)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 1e10",
+  407
+ ],
+ [
+  "SELECT x, toTypeName(x), '1e10' FROM ti",
+  "x\ttoTypeName(x)\t\\'1e10\\'\nDecimal(9, 2)\tString\tString\n"
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nDecimal(9, 2)\tUInt8\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Date) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT '2026-01-02'",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'2026-01-02\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'2026-01-02\\\\\\'\\'\nDate\tString\tString\n2026-01-02\tDate\t\\'2026-01-02\\'\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('2026-01-02')",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nDate\tUInt8\n2026-01-02\t2\n2026-01-02\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Date) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 'x'",
+  38
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'x\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'x\\\\\\'\\'\nDate\tString\tString\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('x')",
+  38
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nDate\tUInt8\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Date) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 20000",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '20000' FROM ti",
+  "x\ttoTypeName(x)\t\\'20000\\'\nDate\tString\tString\n2024-10-04\tDate\t20000\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (20000)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nDate\tUInt8\n2024-10-04\t2\n2024-10-04\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Date) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT toDateTime('2026-01-02 03:04:05','UTC')",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), 'toDateTime(\\'2026-01-02 03:04:05\\',\\'UTC\\')' FROM ti",
+  "x\ttoTypeName(x)\t\\'toDateTime(\\\\\\'2026-01-02 03:04:05\\\\\\',\\\\\\'UTC\\\\\\')\\'\nDate\tString\tString\n2026-01-02\tDate\ttoDateTime(\\'2026-01-02 03:04:05\\',\\'UTC\\')\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (toDateTime('2026-01-02 03:04:05','UTC'))",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nDate\tUInt8\n2026-01-02\t2\n2026-01-02\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x DateTime) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT toDate('2026-01-02')",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), 'toDate(\\'2026-01-02\\')' FROM ti",
+  "x\ttoTypeName(x)\t\\'toDate(\\\\\\'2026-01-02\\\\\\')\\'\nDateTime\tString\tString\n2026-01-02 00:00:00\tDateTime\ttoDate(\\'2026-01-02\\')\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (toDate('2026-01-02'))",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nDateTime\tUInt8\n2026-01-02 00:00:00\t2\n2026-01-02 00:00:00\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x DateTime) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT '2026-01-02 03:04:05'",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'2026-01-02 03:04:05\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'2026-01-02 03:04:05\\\\\\'\\'\nDateTime\tString\tString\n2026-01-02 03:04:05\tDateTime\t\\'2026-01-02 03:04:05\\'\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('2026-01-02 03:04:05')",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nDateTime\tUInt8\n2026-01-02 03:04:05\t2\n2026-01-02 03:04:05\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x DateTime) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 1",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '1' FROM ti",
+  "x\ttoTypeName(x)\t\\'1\\'\nDateTime\tString\tString\n1970-01-01 00:00:01\tDateTime\t1\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (1)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nDateTime\tUInt8\n1970-01-01 00:00:01\t2\n1970-01-01 00:00:01\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x DateTime64(3)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 1.5",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '1.5' FROM ti",
+  "x\ttoTypeName(x)\t\\'1.5\\'\nDateTime64(3)\tString\tString\n1970-01-01 00:00:01.500\tDateTime64(3)\t1.5\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (1.5)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nDateTime64(3)\tUInt8\n1970-01-01 00:00:01.500\t2\n1970-01-01 00:00:01.500\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x DateTime64(3)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT toDateTime64('2026-01-02 03:04:05.123456',6)",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), 'toDateTime64(\\'2026-01-02 03:04:05.123456\\',6)' FROM ti",
+  "x\ttoTypeName(x)\t\\'toDateTime64(\\\\\\'2026-01-02 03:04:05.123456\\\\\\',6)\\'\nDateTime64(3)\tString\tString\n2026-01-02 03:04:05.123\tDateTime64(3)\ttoDateTime64(\\'2026-01-02 03:04:05.123456\\',6)\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (toDateTime64('2026-01-02 03:04:05.123456',6))",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nDateTime64(3)\tUInt8\n2026-01-02 03:04:05.123\t2\n2026-01-02 03:04:05.123\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Bool) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 2",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '2' FROM ti",
+  "x\ttoTypeName(x)\t\\'2\\'\nBool\tString\tString\ntrue\tBool\t2\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (2)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nBool\tUInt8\ntrue\t2\ntrue\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Bool) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 'yes'",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'yes\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'yes\\\\\\'\\'\nBool\tString\tString\ntrue\tBool\t\\'yes\\'\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('yes')",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nBool\tUInt8\ntrue\t2\ntrue\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Bool) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 'x'",
+  467
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'x\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'x\\\\\\'\\'\nBool\tString\tString\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('x')",
+  467
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nBool\tUInt8\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Bool) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 0.5",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '0.5' FROM ti",
+  "x\ttoTypeName(x)\t\\'0.5\\'\nBool\tString\tString\ntrue\tBool\t0.5\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (0.5)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nBool\tUInt8\ntrue\t2\ntrue\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Enum8('a'=1,'b'=2)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 'a'",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'a\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'a\\\\\\'\\'\nEnum8(\\'a\\' = 1, \\'b\\' = 2)\tString\tString\na\tEnum8(\\'a\\' = 1, \\'b\\' = 2)\t\\'a\\'\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('a')",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nEnum8(\\'a\\' = 1, \\'b\\' = 2)\tUInt8\na\t2\na\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Enum8('a'=1,'b'=2)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 2",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '2' FROM ti",
+  "x\ttoTypeName(x)\t\\'2\\'\nEnum8(\\'a\\' = 1, \\'b\\' = 2)\tString\tString\nb\tEnum8(\\'a\\' = 1, \\'b\\' = 2)\t2\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (2)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nEnum8(\\'a\\' = 1, \\'b\\' = 2)\tUInt8\nb\t2\nb\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Enum8('a'=1,'b'=2)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 'c'",
+  691
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'c\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'c\\\\\\'\\'\nEnum8(\\'a\\' = 1, \\'b\\' = 2)\tString\tString\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('c')",
+  691
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nEnum8(\\'a\\' = 1, \\'b\\' = 2)\tUInt8\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Enum8('a'=1,'b'=2)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 5",
+  691
+ ],
+ [
+  "SELECT x, toTypeName(x), '5' FROM ti",
+  "x\ttoTypeName(x)\t\\'5\\'\nEnum8(\\'a\\' = 1, \\'b\\' = 2)\tString\tString\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (5)",
+  691
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nEnum8(\\'a\\' = 1, \\'b\\' = 2)\tUInt8\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Array(UInt8)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT [1.5,300]",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '[1.5,300]' FROM ti",
+  "x\ttoTypeName(x)\t\\'[1.5,300]\\'\nArray(UInt8)\tString\tString\n[1,44]\tArray(UInt8)\t[1.5,300]\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ([1.5,300])",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nArray(UInt8)\tUInt8\n[1,44]\t2\n[1,44]\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Array(UInt8)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT ['1','2']",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '[\\'1\\',\\'2\\']' FROM ti",
+  "x\ttoTypeName(x)\t\\'[\\\\\\'1\\\\\\',\\\\\\'2\\\\\\']\\'\nArray(UInt8)\tString\tString\n[1,2]\tArray(UInt8)\t[\\'1\\',\\'2\\']\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (['1','2'])",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nArray(UInt8)\tUInt8\n[1,2]\t2\n[1,2]\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Array(UInt8)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT '[1,2]'",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'[1,2]\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'[1,2]\\\\\\'\\'\nArray(UInt8)\tString\tString\n[1,2]\tArray(UInt8)\t\\'[1,2]\\'\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('[1,2]')",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nArray(UInt8)\tUInt8\n[1,2]\t2\n[1,2]\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Array(UInt8)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT [1,NULL]",
+  349
+ ],
+ [
+  "SELECT x, toTypeName(x), '[1,NULL]' FROM ti",
+  "x\ttoTypeName(x)\t\\'[1,NULL]\\'\nArray(UInt8)\tString\tString\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ([1,NULL])",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nArray(UInt8)\tUInt8\n[1,0]\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Array(Nullable(UInt8))) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT [1,NULL]",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '[1,NULL]' FROM ti",
+  "x\ttoTypeName(x)\t\\'[1,NULL]\\'\nArray(Nullable(UInt8))\tString\tString\n[1,NULL]\tArray(Nullable(UInt8))\t[1,NULL]\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ([1,NULL])",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nArray(Nullable(UInt8))\tUInt8\n[1,NULL]\t2\n[1,NULL]\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Array(String)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT [1,2]",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '[1,2]' FROM ti",
+  "x\ttoTypeName(x)\t\\'[1,2]\\'\nArray(String)\tString\tString\n['1','2']\tArray(String)\t[1,2]\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ([1,2])",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nArray(String)\tUInt8\n['1','2']\t2\n['1','2']\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Array(UInt8)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT []",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '[]' FROM ti",
+  "x\ttoTypeName(x)\t\\'[]\\'\nArray(UInt8)\tString\tString\n[]\tArray(UInt8)\t[]\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ([])",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nArray(UInt8)\tUInt8\n[]\t2\n[]\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Array(UInt8)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 1",
+  53
+ ],
+ [
+  "SELECT x, toTypeName(x), '1' FROM ti",
+  "x\ttoTypeName(x)\t\\'1\\'\nArray(UInt8)\tString\tString\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (1)",
+  53
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nArray(UInt8)\tUInt8\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Tuple(UInt8,String)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT (300,5)",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '(300,5)' FROM ti",
+  "x\ttoTypeName(x)\t\\'(300,5)\\'\nTuple(UInt8, String)\tString\tString\n(44,'5')\tTuple(UInt8, String)\t(300,5)\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ((300,5))",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nTuple(UInt8, String)\tUInt8\n(44,'5')\t2\n(44,'5')\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Tuple(a UInt8,b String)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT (300,5)",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '(300,5)' FROM ti",
+  "x\ttoTypeName(x)\t\\'(300,5)\\'\nTuple(a UInt8, b String)\tString\tString\n(44,'5')\tTuple(\\n    a UInt8,\\n    b String)\t(300,5)\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ((300,5))",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nTuple(a UInt8, b String)\tUInt8\n(44,'5')\t2\n(44,'5')\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Tuple(a UInt8,b String)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT tuple(1 AS b, 2 AS a)",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), 'tuple(1 AS b, 2 AS a)' FROM ti",
+  "x\ttoTypeName(x)\t\\'tuple(1 AS b, 2 AS a)\\'\nTuple(a UInt8, b String)\tString\tString\n(1,'2')\tTuple(\\n    a UInt8,\\n    b String)\ttuple(1 AS b, 2 AS a)\n"
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nTuple(a UInt8, b String)\tUInt8\n(1,'2')\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Tuple(UInt8)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT (1,2)",
+  53
+ ],
+ [
+  "SELECT x, toTypeName(x), '(1,2)' FROM ti",
+  "x\ttoTypeName(x)\t\\'(1,2)\\'\nTuple(UInt8)\tString\tString\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ((1,2))",
+  53
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nTuple(UInt8)\tUInt8\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Map(String,UInt8)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT map('a',300)",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), 'map(\\'a\\',300)' FROM ti",
+  "x\ttoTypeName(x)\t\\'map(\\\\\\'a\\\\\\',300)\\'\nMap(String, UInt8)\tString\tString\n{'a':44}\tMap(String, UInt8)\tmap(\\'a\\',300)\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (map('a',300))",
+  ""
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Map(String,UInt8)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT [('a',1)]",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '[(\\'a\\',1)]' FROM ti",
+  "x\ttoTypeName(x)\t\\'[(\\\\\\'a\\\\\\',1)]\\'\nMap(String, UInt8)\tString\tString\n{'a':1}\tMap(String, UInt8)\t[(\\'a\\',1)]\n"
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nMap(String, UInt8)\tUInt8\n{'a':1}\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Map(String,UInt8)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT '{}'",
+  53
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'{}\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'{}\\\\\\'\\'\nMap(String, UInt8)\tString\tString\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('{}')",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nMap(String, UInt8)\tUInt8\n{}\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x LowCardinality(String)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 5",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '5' FROM ti",
+  "x\ttoTypeName(x)\t\\'5\\'\nLowCardinality(String)\tString\tString\n5\tLowCardinality(String)\t5\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (5)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nLowCardinality(String)\tUInt8\n5\t2\n5\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x LowCardinality(Nullable(String))) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT NULL",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), 'NULL' FROM ti",
+  "x\ttoTypeName(x)\t\\'NULL\\'\nLowCardinality(Nullable(String))\tString\tString\n\\N\tLowCardinality(Nullable(String))\tNULL\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (NULL)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nLowCardinality(Nullable(String))\tUInt8\n\\N\t2\n\\N\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Nullable(UInt8)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 'x'",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'x\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'x\\\\\\'\\'\nNullable(UInt8)\tString\tString\n\\N\tNullable(UInt8)\t\\'x\\'\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('x')",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nNullable(UInt8)\tUInt8\n\\N\t2\n\\N\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Nullable(UInt8)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT '5'",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'5\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'5\\\\\\'\\'\nNullable(UInt8)\tString\tString\n5\tNullable(UInt8)\t\\'5\\'\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('5')",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nNullable(UInt8)\tUInt8\n5\t2\n5\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x FixedString(3)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 'ab'",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'ab\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'ab\\\\\\'\\'\nFixedString(3)\tString\tString\nab\\0\tFixedString(3)\t\\'ab\\'\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('ab')",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nFixedString(3)\tUInt8\nab\\0\t2\nab\\0\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x FixedString(3)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 'abcd'",
+  131
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'abcd\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'abcd\\\\\\'\\'\nFixedString(3)\tString\tString\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('abcd')",
+  131
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nFixedString(3)\tUInt8\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x UUID) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT '61f0c404-5cb3-11e7-907b-a6006ad3dba0'",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'61f0c404-5cb3-11e7-907b-a6006ad3dba0\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'61f0c404-5cb3-11e7-907b-a6006ad3dba0\\\\\\'\\'\nUUID\tString\tString\n61f0c404-5cb3-11e7-907b-a6006ad3dba0\tUUID\t\\'61f0c404-5cb3-11e7-907b-a6006ad3dba0\\'\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('61f0c404-5cb3-11e7-907b-a6006ad3dba0')",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nUUID\tUInt8\n61f0c404-5cb3-11e7-907b-a6006ad3dba0\t2\n61f0c404-5cb3-11e7-907b-a6006ad3dba0\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x UUID) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 'x'",
+  376
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'x\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'x\\\\\\'\\'\nUUID\tString\tString\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('x')",
+  376
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nUUID\tUInt8\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x IPv4) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT '1.2.3.4'",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'1.2.3.4\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'1.2.3.4\\\\\\'\\'\nIPv4\tString\tString\n1.2.3.4\tIPv4\t\\'1.2.3.4\\'\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('1.2.3.4')",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nIPv4\tUInt8\n1.2.3.4\t2\n1.2.3.4\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x IPv4) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 16909060",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '16909060' FROM ti",
+  "x\ttoTypeName(x)\t\\'16909060\\'\nIPv4\tString\tString\n1.2.3.4\tIPv4\t16909060\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (16909060)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nIPv4\tUInt8\n1.2.3.4\t2\n1.2.3.4\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x IPv6) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT toIPv4('1.2.3.4')",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), 'toIPv4(\\'1.2.3.4\\')' FROM ti",
+  "x\ttoTypeName(x)\t\\'toIPv4(\\\\\\'1.2.3.4\\\\\\')\\'\nIPv6\tString\tString\n::ffff:1.2.3.4\tIPv6\ttoIPv4(\\'1.2.3.4\\')\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (toIPv4('1.2.3.4'))",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nIPv6\tUInt8\n::ffff:1.2.3.4\t2\n::ffff:1.2.3.4\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Int256) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT '123456789012345678901234567890'",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'123456789012345678901234567890\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'123456789012345678901234567890\\\\\\'\\'\nInt256\tString\tString\n123456789012345678901234567890\tInt256\t\\'123456789012345678901234567890\\'\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('123456789012345678901234567890')",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nInt256\tUInt8\n123456789012345678901234567890\t2\n123456789012345678901234567890\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x UInt8) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT '256'",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'256\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'256\\\\\\'\\'\nUInt8\tString\tString\n0\tUInt8\t\\'256\\'\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('256')",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nUInt8\tUInt8\n0\t2\n0\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x UInt64) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT -1",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '-1' FROM ti",
+  "x\ttoTypeName(x)\t\\'-1\\'\nUInt64\tString\tString\n18446744073709551615\tUInt64\t-1\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (-1)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nUInt64\tUInt8\n18446744073709551615\t2\n18446744073709551615\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Date32) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT toDate('2026-01-02')",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), 'toDate(\\'2026-01-02\\')' FROM ti",
+  "x\ttoTypeName(x)\t\\'toDate(\\\\\\'2026-01-02\\\\\\')\\'\nDate32\tString\tString\n2026-01-02\tDate32\ttoDate(\\'2026-01-02\\')\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (toDate('2026-01-02'))",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nDate32\tUInt8\n2026-01-02\t2\n2026-01-02\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Variant(UInt8,String)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 5",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '5' FROM ti",
+  "x\ttoTypeName(x)\t\\'5\\'\nVariant(String, UInt8)\tString\tString\n5\tVariant(String, UInt8)\t5\n"
+ ],
+ [
+  "INSERT INTO ti VALUES (5)",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nVariant(String, UInt8)\tUInt8\n5\t2\n5\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Variant(UInt8,String)) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT 'x'",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'x\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'x\\\\\\'\\'\nVariant(String, UInt8)\tString\tString\nx\tVariant(String, UInt8)\t\\'x\\'\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('x')",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nVariant(String, UInt8)\tUInt8\nx\t2\nx\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x Dynamic) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT [1,2]",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '[1,2]' FROM ti",
+  "x\ttoTypeName(x)\t\\'[1,2]\\'\nDynamic\tString\tString\n[1,2]\tDynamic\t[1,2]\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ([1,2])",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nDynamic\tUInt8\n[1,2]\t2\n[1,2]\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x JSON) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT '{\"a\":1}'",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), '\\'{\"a\":1}\\'' FROM ti",
+  "x\ttoTypeName(x)\t\\'\\\\\\'{\"a\":1}\\\\\\'\\'\nJSON\tString\tString\n{\"a\":1}\tJSON\t\\'{\"a\":1}\\'\n"
+ ],
+ [
+  "INSERT INTO ti VALUES ('{\"a\":1}')",
+  ""
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nJSON\tUInt8\n{\"a\":1}\t2\n{\"a\":1}\t2\n"
+ ],
+ [
+  "DROP TABLE IF EXISTS ti",
+  ""
+ ],
+ [
+  "CREATE TABLE ti (x JSON) ENGINE = Memory",
+  ""
+ ],
+ [
+  "INSERT INTO ti SELECT map('a',1)",
+  ""
+ ],
+ [
+  "SELECT x, toTypeName(x), 'map(\\'a\\',1)' FROM ti",
+  "x\ttoTypeName(x)\t\\'map(\\\\\\'a\\\\\\',1)\\'\nJSON\tString\tString\n{\"a\":1}\tJSON\tmap(\\'a\\',1)\n"
+ ],
+ [
+  "SELECT x, 2 FROM ti",
+  "x\t2\nJSON\tUInt8\n{\"a\":1}\t2\n"
+ ]
+]

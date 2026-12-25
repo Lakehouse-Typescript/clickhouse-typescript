@@ -1,0 +1,36 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ClickHouseEngine, MergeTreeStore } from '../dist/index.js';
+
+const size = Number(process.argv[2] ?? 1_000_000);
+assert.ok(Number.isSafeInteger(size) && size > 0 && size % 100 === 0, 'Use a positive multiple of 100');
+const root = await mkdtemp(join(tmpdir(), 'merge-tree-benchmark-'));
+async function measure(label, run) {
+  const start = performance.now();
+  const result = await run();
+  console.log(label, Math.round(performance.now() - start), 'ms', Math.round(process.resourceUsage().maxRSS / 1024), 'MiB peak');
+  return result;
+}
+try {
+  const store = new MergeTreeStore(root, { mergeAfterParts: 100 });
+  await store.open();
+  const engine = new ClickHouseEngine(store);
+  await engine.execute('CREATE TABLE orders (id UInt64, amount UInt64) ENGINE=MergeTree ORDER BY id');
+  await measure('insert', async () => {
+    for (let start = 0; start < size; start += size / 10) {
+      const rows = Array.from({ length: size / 10 }, (_, i) => ({ id: BigInt(start + i), amount: BigInt((start + i) % 100) }));
+      await engine.executeNativeInsert('INSERT INTO orders FORMAT Native', rows);
+    }
+  });
+  const query = 'SELECT count() AS n, sum(amount) AS total FROM orders';
+  for (const phase of ['unmasked', 'masked', 'repeat']) {
+    if (phase !== 'unmasked') await measure('delete', () => engine.execute('DELETE FROM orders WHERE id % 10 = 0'));
+    const { rows } = await measure(phase, () => engine.execute(query));
+    const blocks = BigInt(size / 100);
+    assert.deepEqual(rows, [{ n: blocks * (phase === 'unmasked' ? 100n : 90n), total: blocks * (phase === 'unmasked' ? 4950n : 4500n) }]);
+  }
+} finally {
+  await rm(root, { recursive: true, force: true });
+}

@@ -1,5 +1,8 @@
 # clickhouse-typescript
 
+Node.js 22.15+ · [`npm install clickhouse-typescript`][lh-pkg] ·
+[Ecosystem][lh-hub]
+
 A TypeScript implementation of ClickHouse's analytical database architecture,
 with SQL, storage, and protocol behavior implemented directly in TypeScript.
 
@@ -2664,3 +2667,6 @@ SELECT site_id, reading
 FROM analytics.measurements
 WHERE reading >= 100;
 ```
+
+[lh-pkg]: https://www.npmjs.com/package/clickhouse-typescript
+[lh-hub]: https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs

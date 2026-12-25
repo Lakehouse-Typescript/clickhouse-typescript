@@ -151,6 +151,7 @@ import {
 } from '../storage/decimal.js';
 import {
   MergeTreeStore,
+  type ColumnBlock,
   defaultValueForType as defaultValueForStorageType,
   type DefaultColumnResolver,
   type EarlyReadFilter,
@@ -3436,6 +3437,7 @@ export class ClickHouseEngine {
     row: Record<string, ColumnValue>,
     missingColumns: readonly string[],
   ): void {
+    if (missingColumns.length === 0) return;
     const definitions = new Map(columns.map((column) => [column.name, column]));
     const columnTypes = new Map<string, DataType>(columns.map((column) => [column.name, column.type]));
     const expressions = this.defaultExpressions(columns);
@@ -7090,6 +7092,7 @@ export class ClickHouseEngine {
     let inputRowsExpanded = false;
     let numberStatistics: NumberTableStatistics | undefined;
     let numberSourceIsZero = false;
+    let blockAggregates: ReturnType<typeof integerBlockAggregates>;
     let metadataCount: bigint | undefined;
     const simpleGlobalAggregates = grouped && !hasArrayJoin && !statement.distinct && !statement.withTotals &&
       !statement.groupByAll && statement.groupBy.length === 0 && statement.groupByModifier === undefined &&
@@ -7419,6 +7422,11 @@ export class ClickHouseEngine {
       }
     } else {
       const source = sources[0]!;
+      if (simpleGlobalAggregates && sources.length === 1 && source.engine === 'MergeTree' &&
+          !source.final && source.sample === undefined && statement.where === undefined &&
+          statement.prewhere === undefined && statement.limit === undefined && statement.offset === undefined) {
+        blockAggregates = integerBlockAggregates(items, source.columnDefinitions ?? [], neededColumnNames);
+      }
       let predicate = combinePrimaryKeyConditions(
         statement.prewhere === undefined ? undefined : extractSourcePrimaryKeyCondition(statement.prewhere, source),
         hasArrayJoin || statement.where === undefined ? undefined : extractSourcePrimaryKeyCondition(statement.where, source),
@@ -7464,6 +7472,10 @@ export class ClickHouseEngine {
           false,
           partition?.test,
         )) {
+          if (blockAggregates !== undefined) {
+            blockAggregates.add(block);
+            continue;
+          }
           for (let rowIndex = 0; rowIndex < block.rowCount; rowIndex += 1) {
             const row: Record<string, ColumnValue> = {};
             for (const [name, values] of block.columns) {
@@ -7506,10 +7518,10 @@ export class ClickHouseEngine {
     let results: EvaluatedResult[];
     let totalsResult: EvaluatedResult | undefined;
     let grouping: GroupingResult | undefined;
-    if (numberStatistics !== undefined || metadataCount !== undefined) {
+    if (numberStatistics !== undefined || metadataCount !== undefined || blockAggregates !== undefined) {
       validateGroupedItems(items, groupingKeyExpressions, sourceTypes);
       results = [{
-        values: Object.fromEntries(items.map((item) => {
+        values: blockAggregates?.finish() ?? Object.fromEntries(items.map((item) => {
           if (metadataCount !== undefined) return [projectionValueKey(item), metadataCount];
           const statistics = numberStatistics!;
           const expression = item.expression;
@@ -23420,6 +23432,47 @@ function numericOrBigInt(value: unknown): number | bigint {
     throw new Error('Aggregate expects numeric values');
   }
   return value;
+}
+
+// Consume visible rows from the normal storage scan without building joined rows.
+function integerBlockAggregates(
+  items: readonly SelectItem[], columns: readonly ColumnDefinition[], needed: ReadonlySet<string>,
+) {
+  let count = 0n;
+  const sums = new Map<string, bigint>();
+  const outputs: Array<readonly [string, () => bigint]> = [];
+  for (const item of items) {
+    const expr = item.expression;
+    if (expr.kind !== 'function' || expr.parameters !== undefined) return undefined;
+    const name = expr.name.toLowerCase();
+    const [arg] = expr.arguments;
+    if (name === 'count' && (expr.arguments.length === 0 ||
+        (expr.arguments.length === 1 && arg?.kind === 'star'))) {
+      outputs.push([projectionValueKey(item), () => count]);
+      continue;
+    }
+    if (name !== 'sum' || expr.arguments.length !== 1 || arg?.kind !== 'identifier' || !needed.has(arg.name)) return undefined;
+    const column = columns.find(({ name }) => name === arg.name);
+    if (!column || column.defaultKind !== undefined || !/^U?Int[0-9]+$/.test(column.type)) return undefined;
+    const layout = aggregateIntegerLayout(column.type);
+    if (!layout) return undefined;
+    sums.set(column.name, 0n);
+    outputs.push([projectionValueKey(item), () => wrapAggregateInteger(sums.get(column.name)!, layout)]);
+  }
+  if (!sums.size) return undefined;
+  return {
+    add(block: ColumnBlock) {
+      count += BigInt(block.rowCount);
+      for (const [name, previous] of sums) {
+        const values = block.columns.get(name);
+        if (values?.length !== block.rowCount) throw new Error(`Invalid column ${name} in part ${block.part}`);
+        let total = previous;
+        for (const value of values) total += aggregateIntegerValue(value);
+        sums.set(name, total);
+      }
+    },
+    finish: () => Object.fromEntries(outputs.map(([key, value]) => [key, value()])),
+  };
 }
 
 function sumAggregateValues(values: readonly unknown[], type: DataType | undefined): number | bigint | null {

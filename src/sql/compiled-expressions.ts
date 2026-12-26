@@ -252,18 +252,26 @@ function compare(operator: string): (left: number | bigint, right: number | bigi
 export function integerColumnFilter(
   expression: Expression, types: ReadonlyMap<string, DataType>, columns: ReadonlyMap<string, readonly ColumnValue[]>,
 ): ((index: number) => boolean) | undefined {
+  return bindIntegerPredicate(expression, (column) => types.get(column.name), columns);
+}
+
+/** Shared by WHERE and aggregate conditions. Bind the whole predicate or leave it to the row evaluator. */
+export function bindIntegerPredicate(
+  expression: Expression, typeOf: (column: Extract<Expression, { kind: 'identifier' }>) => DataType | undefined,
+  columns: ReadonlyMap<string, readonly unknown[]>,
+): ((index: number) => boolean) | undefined {
   if (expression.kind !== 'binary') return undefined;
   const { operator, left, right } = expression;
   if (operator === 'AND' || operator === 'OR') {
-    const first = integerColumnFilter(left, types, columns);
-    const second = integerColumnFilter(right, types, columns);
+    const first = bindIntegerPredicate(left, typeOf, columns);
+    const second = bindIntegerPredicate(right, typeOf, columns);
     if (!first || !second) return undefined;
     return operator === 'AND' ? (i) => first(i) && second(i) : (i) => first(i) || second(i);
   }
   if (!['=', '==', '!=', '<>', '<', '<=', '>', '>='].includes(operator) ||
       left.kind !== 'identifier' || right.kind !== 'literal' || right.dataType !== undefined) return undefined;
   const values = columns.get(left.name);
-  const type = types.get(left.name);
+  const type = typeOf(left);
   if (!values || !type || !/^U?Int(8|16|32|64)$/.test(type)) return undefined;
   const value = right.value;
   if (typeof value !== 'bigint' && !(typeof value === 'number' && Number.isSafeInteger(value))) return undefined;

@@ -157,6 +157,53 @@ test('uniqExact keeps binary strings separate from text that spells their intern
   assert.deepEqual((await engine.execute('SELECT uniqExact(s) AS n FROM t')).rows, [{ n: 2n }]);
 });
 
+test('conditional aggregates bind flags and comparisons without dropping unmatched groups', () => {
+  const k = { kind: 'identifier', name: 'k' };
+  const v = { kind: 'identifier', name: 'v' };
+  const flag = { kind: 'identifier', name: 'flag' };
+  const positive = { kind: 'binary', operator: '>', left: k, right: { kind: 'literal', value: 0 } };
+  const calls = [
+    { kind: 'function', name: 'countif', arguments: [flag] },
+    ...['sumif', 'avgif', 'minif', 'maxif'].map((name) => ({ kind: 'function', name, arguments: [v, flag] })),
+    { kind: 'function', name: 'countif', arguments: [positive] },
+  ];
+  const stream = createStreamingAggregation([k], calls, {
+    typeOf: (expr) => expr === k ? 'Int32' : expr === v ? 'Nullable(Int64)' : 'Nullable(UInt8)',
+    evaluator: () => () => assert.fail('unexpected row evaluation'),
+  });
+  const keys = [0, 1, 0, 1, 1, 1];
+  const columns = new Map([['k', keys], ['v', [2n, null, 3n, 4n, 99n, -2n]]]);
+  assert.equal(stream.bindColumns(columns, () => assert.fail()), undefined);
+  columns.set('flag', [0, 1, null, 2, 0, 1]);
+  const built = [];
+  const add = stream.bindColumns(columns, (i) => {
+    built.push(i);
+    return { k: keys[i] };
+  });
+  assert.equal(typeof add, 'function');
+  keys.forEach((_, i) => add(i));
+  assert.deepEqual(built, [0, 1]);
+  assert.deepEqual(stream.finish().map(({ value }) => calls.map((_, i) => value(i))), [
+    [0n, null, null, null, null, 0n],
+    [3n, 2n, 1, -2n, 4n, 4n],
+  ]);
+});
+
+test('conditional aggregates handle nullable flags and fall back for computed inputs', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'block-conditions-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new MergeTreeStore(root);
+  await store.open();
+  const engine = new ClickHouseEngine(store);
+  await engine.execute('CREATE TABLE t (id UInt32, flag Nullable(Bool)) ENGINE=MergeTree ORDER BY id');
+  await engine.execute('INSERT INTO t VALUES (1,true),(2,NULL),(3,false),(4,true)');
+  const query = 'SELECT countIf(flag) AS n, sumIf(id, flag) AS s';
+  assert.deepEqual((await engine.execute(query + ' FROM t')).rows, [{ n: 2n, s: 5n }]);
+  assert.deepEqual((await engine.execute(query +
+    ', sumIf(id + 1, flag) AS shifted, sumIf(id, id % 2 = 0) AS even FROM t',
+  )).rows, [{ n: 2n, s: 5n, shifted: 7n, even: 6n }]);
+});
+
 test('MergeTree integer sums match row evaluation across parts, overflow and deletion masks', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'block-sums-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -212,7 +259,9 @@ test('column aggregates match row evaluation across filtered groups, nulls and o
     '(2,-1,NULL,9007199254740993),(3,0,1,2),(4,2,-5,0),(5,-1,NULL,9007199254740992)');
   await engine.execute('INSERT INTO t VALUES (6,0,NULL,5),(7,2,-9223372036854775808,1)');
   const projection = 'count() AS n, count(*) AS c, sum(v) AS s, avg(v) AS a, sum(u) AS total, ' +
-    'count(v) AS present, min(v) AS lo, max(v) AS hi, uniqExact(v) AS distinct_values';
+    'count(v) AS present, min(v) AS lo, max(v) AS hi, uniqExact(v) AS distinct_values, ' +
+    'countIf(u > 9007199254740992) AS large, sumIf(v, id < 4 OR (k = 2 AND id > 5)) AS selected, ' +
+    'minIf(v, id > 2) AS lower, maxIf(v, id < 6) AS upper, avgIf(v, k != 0) AS mean';
   async function compare(filter, grouped, settings = '') {
     const sql = 'SELECT ' + (grouped ? 'k, ' : '') + projection + ' FROM t WHERE (' + filter + ')';
     const suffix = (grouped ? ' GROUP BY k ORDER BY k' : '') + settings;
@@ -262,7 +311,8 @@ test('mixed aggregates preserve floating point order, decimal totals and string 
   for (const grouped of [false, true]) {
     const sql = 'SELECT ' + (grouped ? 'k, ' : '') +
       'sum(x), avg(x), sum(y), avg(y), count(y), min(y), max(y), sum(d), avg(d), ' +
-      'min(label), max(label), count(label), uniqExact(label) FROM t WHERE id >= 0';
+      'min(label), max(label), count(label), uniqExact(label), countIf(k), sumIf(x, k), ' +
+      'avgIf(y, id > 4), minIf(label, k = 1), maxIf(d, k = 2) FROM t WHERE id >= 0';
     const suffix = grouped ? ' GROUP BY k ORDER BY k' : '';
     const actual = await engine.execute(sql + suffix);
     const reference = await engine.execute(sql + ' AND id % 1 = 0' + suffix);

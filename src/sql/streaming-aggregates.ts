@@ -7,7 +7,7 @@ import { ByteKeyStates, FloatTotal } from '../storage/float-total.js';
 import { decimalToFloat64, wideIntegerToFloat64 } from '../storage/integer-to-float.js';
 import type { DataType } from '../storage/types.js';
 import type { Expression } from './ast.js';
-import type { Evaluator, ExpressionRow } from './compiled-expressions.js';
+import { bindIntegerPredicate, type Evaluator, type ExpressionRow } from './compiled-expressions.js';
 
 type AggregateCall = Extract<Expression, { kind: 'function' }>;
 
@@ -53,8 +53,8 @@ export interface StreamingAggregation {
 const PENDING = Symbol('pending');
 // Avoid a Map per row when the leading columns are nearly unique.
 const MAX_GROUP_PREFIXES = 4096;
-// Conditional calls also have accumulators, but reading their first argument would skip the condition.
 const COLUMN_AGGREGATES = new Set(['count', 'sum', 'avg', 'min', 'max', 'uniqexact']);
+const CONDITIONAL_AGGREGATES = new Set(['countif', 'sumif', 'avgif', 'minif', 'maxif']);
 
 /** Totals are kept as numbers for as long as every integer in between is exact. */
 const EXACT_LIMIT = 2 ** 52;
@@ -106,6 +106,18 @@ export function createStreamingAggregation(
         const [arg] = call.arguments;
         if (call.name === 'count' && (arg === undefined || arg.kind === 'star')) {
           inputs.push((group) => add(group, 1));
+        } else if (CONDITIONAL_AGGREGATES.has(call.name)) {
+          const matches = bindCondition(call.arguments.at(-1)!, context, columns);
+          if (!matches) return undefined;
+          if (call.name === 'countif') {
+            inputs.push((group, index) => { if (matches(index)) add(group, 1); });
+          } else {
+            if (arg?.kind !== 'identifier') return undefined;
+            const values = columns.get(arg.name);
+            if (values === undefined) return undefined;
+            // A rejected row still occupies a lane in floating-point sums and averages.
+            inputs.push((group, index) => add(group, matches(index) ? values[index] : null));
+          }
         } else {
           if (!COLUMN_AGGREGATES.has(call.name) || arg?.kind !== 'identifier') return undefined;
           const values = columns.get(arg.name);
@@ -218,6 +230,14 @@ export function aggregateArgument(type: DataType | undefined): AggregateArgument
   return undefined;
 }
 
+function bindCondition(
+  condition: Expression, context: StreamingContext, columns: ReadonlyMap<string, readonly unknown[]>,
+): ((index: number) => boolean) | undefined {
+  if (condition.kind !== 'identifier') return bindIntegerPredicate(condition, (column) => context.typeOf(column), columns);
+  const flags = columns.get(condition.name);
+  return flags && ((index) => isTrue(flags[index]));
+}
+
 function isTrue(value: unknown): boolean {
   if (typeof value === 'number') return value !== 0;
   if (typeof value === 'boolean') return value;
@@ -257,7 +277,7 @@ function createAccumulator(call: AggregateCall, context: StreamingContext, order
     const evaluate = context.evaluator(args[0]!);
     return countAccumulator((row, rows) => evaluate(row, rows) !== null);
   }
-  const conditional = name === 'countif' || name === 'sumif' || name === 'avgif' || name === 'minif' || name === 'maxif';
+  const conditional = CONDITIONAL_AGGREGATES.has(name);
   let condition: Evaluator | undefined;
   if (conditional) {
     const expression = args.at(-1);

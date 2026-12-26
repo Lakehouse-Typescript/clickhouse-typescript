@@ -36,6 +36,14 @@ try {
     assert.deepEqual(filtered.rows, [{
       n: blocks * BigInt(amounts.length), total: blocks * amounts.reduce((sum, amount) => sum + amount, 0n),
     }]);
+    const conditional = await measure(phase + ' conditional aggregates', () => engine.execute(
+      'SELECT countIf(amount >= 50) AS n, sumIf(amount, amount >= 50) AS total, ' +
+      'minIf(id, amount >= 50) AS lo, maxIf(id, amount >= 50) AS hi, avgIf(amount, amount >= 50) AS mean FROM orders',
+    ));
+    const [{ n, total }] = filtered.rows;
+    assert.deepEqual(conditional.rows, [{
+      n, total, lo: amounts[0], hi: BigInt(size - 1), mean: Number(total) / Number(n),
+    }]);
     const grouped = await measure(phase + ' grouped', () => engine.execute(
       'SELECT amount, count() AS n, sum(id) AS total FROM orders WHERE amount >= 50 GROUP BY amount ORDER BY amount',
     ));

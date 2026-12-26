@@ -1141,8 +1141,14 @@ has a corresponding `SYSTEM` privilege, including `SYSTEM SYNC REPLICA`.
 
 For queries such as `SELECT region, channel, sum(amount) FROM events GROUP BY region, channel`,
 MergeTree can read grouping keys and aggregate inputs directly from columns.
-This builds one row per group, including groups with NULL keys. Expressions
-that need row evaluation still use the row evaluator.
+This builds one row per group, including groups with NULL keys.
+
+`countIf`, `sumIf`, `avgIf`, `minIf`, and `maxIf` can also read directly from
+columns. For example, `SELECT region, sumIf(amount, status = 200) FROM events GROUP BY region`
+keeps every region even if none of its rows match. Conditions can use a
+`Bool` or `UInt8` flag, including nullable flags, or compare non-null integer
+columns with integer literals using `AND` and `OR`. Other expressions use the
+row evaluator.
 
 After `npm run build`, run `node scripts/benchmark-group-by.mjs 500000` to
 compare results with row evaluation and time five runs after two warmups.

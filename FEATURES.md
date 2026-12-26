@@ -1,4 +1,6 @@
-# ClickHouse features
+# ClickHouse TypeScript features
+
+[Quick start](README.md#quick-start) · [clickhouse-typescript](README.md)
 
 ## Store analytical data
 

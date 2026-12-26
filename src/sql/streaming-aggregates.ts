@@ -31,6 +31,11 @@ interface Accumulator {
   result(group: number): unknown;
 }
 
+/** Row expressions and bound columns feed the same state in the same order. */
+function valueAccumulator(evaluate: Evaluator, state: Required<Omit<Accumulator, 'add'>>): Accumulator {
+  return { ...state, add: (group, row, rows) => state.addValue(group, evaluate(row, rows)) };
+}
+
 export interface StreamedGroup {
   readonly firstRow: ExpressionRow | undefined;
   /** The result of an aggregate function. It is calculated when it is asked for, because `toTypeName` never does. */
@@ -46,6 +51,8 @@ export interface StreamingAggregation {
 }
 
 const PENDING = Symbol('pending');
+// Conditional calls also have accumulators, but reading their first argument would skip the condition.
+const COLUMN_AGGREGATES = new Set(['count', 'sum', 'avg', 'min', 'max', 'uniqexact']);
 
 /** Totals are kept as numbers for as long as every integer in between is exact. */
 const EXACT_LIMIT = 2 ** 52;
@@ -93,9 +100,9 @@ export function createStreamingAggregation(
         if (add === undefined) return undefined;
         const [arg] = call.arguments;
         if (call.name === 'count' && (arg === undefined || arg.kind === 'star')) {
-          inputs.push((group) => add(group, undefined));
+          inputs.push((group) => add(group, 1));
         } else {
-          if ((call.name !== 'sum' && call.name !== 'avg') || arg?.kind !== 'identifier') return undefined;
+          if (!COLUMN_AGGREGATES.has(call.name) || arg?.kind !== 'identifier') return undefined;
           const values = columns.get(arg.name);
           if (values === undefined) return undefined;
           inputs.push((group, index) => add(group, values[index]));
@@ -277,7 +284,7 @@ function countAccumulator(matches: (row: ExpressionRow, rows: readonly Expressio
   const counts: number[] = [];
   return {
     start: () => { counts.push(0); },
-    addValue: (group) => { counts[group]! += 1; },
+    addValue: (group, value) => { if (value !== null) counts[group]! += 1; },
     add: (group, row, rows) => { if (matches(row, rows)) counts[group]! += 1; },
     result: (group) => BigInt(counts[group]!),
   };
@@ -325,31 +332,27 @@ function integerTotals(plain: string): IntegerTotals {
 function integerSum(value: Evaluator, plain: string, nullable: boolean): Accumulator {
   const totals = integerTotals(plain);
   const seen: boolean[] = [];
-  const addValue = (group: number, item: unknown): void => { if (totals.add(group, item)) seen[group] = true; };
-  return {
+  return valueAccumulator(value, {
     start: () => {
       totals.start();
       seen.push(false);
     },
-    addValue,
-    add: (group, row, rows) => addValue(group, value(row, rows)),
+    addValue: (group, item) => { if (totals.add(group, item)) seen[group] = true; },
     result: (group) => nullable && !seen[group] ? null : totals.total(group),
-  };
+  });
 }
 
 function integerAverage(value: Evaluator, plain: string, nullable: boolean): Accumulator {
   const totals = integerTotals(plain);
   const counts: number[] = [];
-  const addValue = (group: number, item: unknown): void => { if (totals.add(group, item)) counts[group]! += 1; };
-  return {
+  return valueAccumulator(value, {
     start: () => {
       totals.start();
       counts.push(0);
     },
-    addValue,
-    add: (group, row, rows) => addValue(group, value(row, rows)),
+    addValue: (group, item) => { if (totals.add(group, item)) counts[group]! += 1; },
     result: (group) => counts[group] === 0 ? nullable ? null : NaN : Number(totals.total(group)) / counts[group]!,
-  };
+  });
 }
 
 interface FloatTotals {
@@ -384,18 +387,17 @@ function floatAccumulator(
 ): Accumulator {
   const totals = floatTotals(order);
   const counts: number[] = [];
-  return {
+  return valueAccumulator(value, {
     start: () => {
       totals.start();
       counts.push(0);
     },
-    add: (group, row, rows) => {
-      const number = value(row, rows);
+    addValue: (group, number) => {
       totals.add(group, number === null ? 0 : Number(number));
       if (number !== null) counts[group]! += 1;
     },
     result: (group) => result(totals.total(group), counts[group]!),
-  };
+  });
 }
 
 function floatSum(value: Evaluator, nullable: boolean, order: AdditionOrder): Accumulator {
@@ -415,19 +417,18 @@ function wideTotals(type: DataType): { readonly layout: AggregateIntegerLayout; 
 
 function wideAccumulator(value: Evaluator, type: DataType, result: (total: bigint, count: number) => unknown): Accumulator {
   const { layout, totals, counts } = wideTotals(type);
-  return {
+  return valueAccumulator(value, {
     start: () => {
       totals.push(0n);
       counts.push(0);
     },
-    add: (group, row, rows) => {
-      const number = value(row, rows);
+    addValue: (group, number) => {
       if (number === null) return;
       totals[group]! += aggregateIntegerValue(number);
       counts[group]! += 1;
     },
     result: (group) => result(wrapAggregateInteger(totals[group]!, layout), counts[group]!),
-  };
+  });
 }
 
 function wideSum(value: Evaluator, type: DataType, nullable: boolean): Accumulator {
@@ -451,8 +452,10 @@ export function aggregateComparison(
   type: DataType, kind: AggregateKind, direction: 1 | -1, context: StreamingContext,
 ): (value: unknown, best: unknown) => boolean {
   return (value, best) => {
-    if (kind !== 'float' && (typeof value === 'number' && typeof best === 'number' ||
-        typeof value === 'bigint' && typeof best === 'bigint')) return direction === 1 ? value < best : value > best;
+    // Only NaN needs the direction-aware ordering for floating point values.
+    if (typeof value === 'number' && typeof best === 'number' &&
+        (kind !== 'float' || !Number.isNaN(value) && !Number.isNaN(best))) return direction === 1 ? value < best : value > best;
+    if (typeof value === 'bigint' && typeof best === 'bigint') return direction === 1 ? value < best : value > best;
     if (typeof value === 'string' && typeof best === 'string' &&
         !SURROGATE_OR_ABOVE.test(value) && !SURROGATE_OR_ABOVE.test(best)) return direction === 1 ? value < best : value > best;
     const compared = context.compare(type, value, best, direction);
@@ -466,14 +469,13 @@ function extreme(
   const best: unknown[] = [null];
   best.pop();
   const wins = aggregateComparison(type, kind, direction, context);
-  return {
+  return valueAccumulator(value, {
     start: () => { best.push(null); },
-    add: (group, row, rows) => {
-      const candidate = value(row, rows);
+    addValue: (group, candidate) => {
       if (candidate !== null && (best[group] === null || wins(candidate, best[group]))) best[group] = candidate;
     },
     result: (group) => best[group] ?? (nullable ? null : context.defaultValue(type)),
-  };
+  });
 }
 
 /** Values of at most eight bytes, which ClickHouse keeps in one state per lane when the key of a group is one byte. */
@@ -508,16 +510,15 @@ function anyValue(value: Evaluator, type: DataType, nullable: boolean, last: boo
 
 function distinct(value: Evaluator): Accumulator {
   const sets: Set<unknown>[] = [];
-  return {
+  return valueAccumulator(value, {
     start: () => { sets.push(new Set()); },
-    add: (group, row, rows) => {
-      const item = value(row, rows);
+    addValue: (group, item) => {
       if (item === null) return;
       // Bytes that are not text can never equal a string, so their own spelling keeps them apart.
       sets[group]!.add(item instanceof Uint8Array ? `\0bytes:${Buffer.from(item).toString('hex')}` : item);
     },
     result: (group) => BigInt(sets[group]!.size),
-  };
+  });
 }
 
 function argumentAccumulator(call: AggregateCall, context: StreamingContext): Accumulator | undefined {

@@ -33,10 +33,17 @@ test('special floats survive inserts, merges, reopening and binary formats', asy
     await engine.execute('OPTIMIZE TABLE floats FINAL');
     const reopened = new MergeTreeStore(root);
     await reopened.open();
-    const result = await new ClickHouseEngine(reopened).execute(select);
+    const reader = new ClickHouseEngine(reopened);
+    const result = await reader.execute(select);
     assert.deepEqual(result.rows.map((row) => row.v), values);
     assert.deepEqual(result.rows.map((row) => row.w), [NaN, Infinity, -Infinity, -0, 0.1, Infinity]);
     assert.deepEqual(result.rows[0].items, [NaN, null]);
+    assert.deepEqual((await reader.execute(
+      'SELECT min(v) AS lo, max(w) AS hi, count(w) AS n FROM floats WHERE id < 4',
+    )).rows, [{ lo: -Infinity, hi: Infinity, n: 4n }]);
+    assert.deepEqual((await reader.execute(
+      'SELECT min(w) AS lo, max(v) AS hi FROM floats WHERE id = 0 OR id = 3',
+    )).rows, [{ lo: -0, hi: -0 }]);
     const native = await decodeNativeBlocks(encodeNativeBlock(result), 0);
     assert.deepEqual(native[0].rows, result.rows);
     const binary = encodeRowBinary(result, 'RowBinary');

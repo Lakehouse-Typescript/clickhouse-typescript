@@ -42,6 +42,13 @@ try {
     assert.deepEqual(grouped.rows, amounts.map((amount) => ({
       amount, n: blocks, total: blocks * amount + 50n * blocks * (blocks - 1n),
     })));
+    const mixed = await measure(phase + ' mixed aggregates', () => engine.execute(
+      'SELECT amount, count(id) AS n, min(id) AS lo, max(id) AS hi, avg(id) AS mean ' +
+      'FROM orders WHERE amount >= 50 GROUP BY amount ORDER BY amount',
+    ));
+    assert.deepEqual(mixed.rows, amounts.map((amount) => ({
+      amount, n: blocks, lo: amount, hi: amount + 100n * (blocks - 1n), mean: Number(amount + 50n * (blocks - 1n)),
+    })));
   }
 } finally {
   await rm(root, { recursive: true, force: true });

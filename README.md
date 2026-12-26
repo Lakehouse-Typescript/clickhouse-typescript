@@ -1154,8 +1154,12 @@ GROUP BY product_id;
 ```
 
 `countIf`, `sumIf`, `avgIf`, `minIf`, `maxIf`, `argMinIf`, `argMaxIf`, and
-single-column `uniqExactIf` can also read directly from columns. This query
-keeps every region and counts only channels with a positive sale.
+`uniqExactIf` can also read directly from columns. For multiple arguments,
+`uniqExact` and `uniqExactIf` can count distinct combinations of numeric,
+date, time, Boolean and String columns without retaining every input row.
+A NULL in any of those columns skips the combination.
+
+This query keeps every region and counts only channels with a positive sale.
 
 ```sql
 SELECT region, argMaxIf(amount, id, amount > 0) AS latest_sale,

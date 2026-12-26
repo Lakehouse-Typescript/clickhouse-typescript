@@ -1,6 +1,7 @@
 import {
   aggregateIntegerLayout, aggregateIntegerValue, wrapAggregateInteger, type AggregateIntegerLayout,
 } from '../storage/aggregate-sum.js';
+import { decodeByteString } from '../storage/byte-string.js';
 import { decimalTypeInfo } from '../storage/decimal.js';
 import { createFloatBitArray } from '../storage/float-bits.js';
 import { ByteKeyStates, FloatTotal } from '../storage/float-total.js';
@@ -29,6 +30,8 @@ interface Accumulator {
   add(group: number, row: ExpressionRow, rows: readonly ExpressionRow[]): void;
   addValue?(group: number, value: unknown): void;
   addPair?(group: number, argument: unknown, by: unknown): void;
+  /** A reusable scratch tuple. The accumulator may normalize its entries in place. */
+  addTuple?(group: number, values: unknown[]): void;
   result(group: number): unknown;
 }
 
@@ -104,11 +107,28 @@ export function createStreamingAggregation(
       }
       const inputs: Array<(group: number, index: number) => void> = [];
       for (const [i, call] of calls.entries()) {
-        const { addValue: add, addPair } = accumulators[i]!;
+        const { addValue: add, addPair, addTuple } = accumulators[i]!;
         const [arg, by] = call.arguments;
         const conditional = CONDITIONAL_AGGREGATES.has(call.name);
         const matches = conditional ? bindCondition(call.arguments.at(-1)!, context, columns) : undefined;
         if (conditional && !matches) return undefined;
+        if (addTuple !== undefined) {
+          const sources: (readonly unknown[])[] = [];
+          const args = conditional ? call.arguments.slice(0, -1) : call.arguments;
+          for (const argument of args) {
+            if (argument.kind !== 'identifier') return undefined;
+            const column = columns.get(argument.name);
+            if (column === undefined) return undefined;
+            sources.push(column);
+          }
+          const tuple = createFloatBitArray<unknown>();
+          inputs.push((group, index) => {
+            if (matches && !matches(index)) return;
+            for (let j = 0; j < sources.length; j += 1) tuple[j] = sources[j]![index];
+            addTuple(group, tuple);
+          });
+          continue;
+        }
         if (addPair !== undefined) {
           if (arg?.kind !== 'identifier' || by?.kind !== 'identifier') return undefined;
           const values = columns.get(arg.name);
@@ -309,6 +329,9 @@ function createAccumulator(call: AggregateCall, context: StreamingContext, order
   if (base === 'argmin' || base === 'argmax') {
     if (inputCount !== 2) return undefined;
     return argumentAccumulator(args[0]!, args[1]!, context, base === 'argmin' ? 1 : -1, condition);
+  }
+  if (base === 'uniqexact' && inputCount > 1) {
+    return distinctTuples(args.slice(0, inputCount), context, condition);
   }
   if (inputCount !== 1) return undefined;
   const argument = args[0]!;
@@ -564,6 +587,39 @@ function anyValue(value: Evaluator, type: DataType, nullable: boolean, last: boo
       addValue(group, value(row, rows));
     },
     result: (group) => chosen[group] ?? (nullable ? null : context.defaultValue(type)),
+  };
+}
+
+/** Use the GROUP BY key for scalar columns whose stored values identify an exact tuple. */
+function distinctTuples(
+  args: readonly Expression[], context: StreamingContext, condition?: Evaluator,
+): Accumulator | undefined {
+  for (const arg of args) {
+    if (arg.kind !== 'identifier') return undefined;
+    const info = aggregateArgument(context.typeOf(arg));
+    if (!info || info.kind === 'id' || info.kind === 'other' && info.plain !== 'Bool') return undefined;
+  }
+  const read = args.map((arg) => context.evaluator(arg));
+  const tuple = createFloatBitArray<unknown>();
+  const sets: Set<string>[] = [];
+  const addTuple = (group: number, values: unknown[]) => {
+    for (let i = 0; i < values.length; i += 1) {
+      const value = values[i];
+      if (value === null) return;
+      // Native input can carry the same String as UTF-8 bytes or text.
+      if (value instanceof Uint8Array) values[i] = decodeByteString(value);
+    }
+    sets[group]!.add(context.keyOf(values));
+  };
+  return {
+    start: () => { sets.push(new Set()); },
+    addTuple,
+    add: (group, row, rows) => {
+      if (condition && !isTrue(condition(row, rows))) return;
+      for (let i = 0; i < read.length; i += 1) tuple[i] = read[i]!(row, rows);
+      addTuple(group, tuple);
+    },
+    result: (group) => BigInt(sets[group]!.size),
   };
 }
 

@@ -202,6 +202,10 @@ test('column grouping distinguishes signed zeros, NaN payloads and byte strings 
   assert.deepEqual(await groups('k'), [[1, 3n], [2, 1n], [3, 1n], [4, 1n]]);
   assert.deepEqual(await groups('label'), [[1, 3n], [3, 2n], [6, 1n]]);
   assert.deepEqual(await groups('k, label'), [[1, 2n], [2, 1n], [3, 1n], [4, 1n], [6, 1n]]);
+  const sql = 'SELECT uniqExact(k, label) AS n, uniqExactIf(k, label, id < 6) AS filtered FROM t';
+  for (const suffix of ['', ' SETTINGS rows_before_aggregation=1']) {
+    assert.deepEqual((await engine.execute(sql + suffix)).rows, [{ n: 5n, filtered: 4n }]);
+  }
 });
 
 test('uniqExact keeps binary strings separate from text that spells their internal key', async (t) => {
@@ -220,6 +224,80 @@ test('uniqExact keeps binary strings separate from text that spells their intern
     assert.deepEqual((await engine.execute(sql)).rows, [{ k: 1, n: 2n }, { k: 2, n: 1n }]);
   }
   assert.deepEqual((await engine.execute('SELECT uniqExact(s) AS n FROM t')).rows, [{ n: 2n }]);
+});
+
+test('multi-column distinct counts share state across blocks and row evaluation', () => {
+  const [k, a, b, flag] = ['k', 'a', 'b', 'flag'].map((name) => ({ kind: 'identifier', name }));
+  const types = { k: 'UInt32', a: 'Nullable(String)', b: 'Nullable(String)', flag: 'Nullable(UInt8)' };
+  const calls = [
+    { kind: 'function', name: 'uniqexact', arguments: [a, b] },
+    { kind: 'function', name: 'uniqexactif', arguments: [a, b, k, flag] },
+  ];
+  const stream = createStreamingAggregation([k], calls, {
+    typeOf: ({ name }) => types[name],
+    evaluator: ({ name }) => (row) => row[name],
+    keyOf: (values) => JSON.stringify(values),
+  });
+  const built = [];
+  function scan(keys, left, right, flags) {
+    const add = stream.bindColumns(new Map([['k', keys], ['a', left], ['b', right], ['flag', flags]]), (i) => {
+      built.push(keys[i]);
+      return { k: keys[i] };
+    });
+    assert.equal(typeof add, 'function');
+    keys.forEach((_, i) => add(i));
+  }
+  scan([1, 2, 1], ['a', 'a', 'a:'], [':b', ':b', 'b'], [1, null, 0]);
+  assert.equal(stream.bindColumns(new Map([['k', [1]], ['a', ['a']], ['flag', [1]]]), assert.fail), undefined);
+  stream.add({ k: 1, a: 'a', b: ':b', flag: 1 });
+  stream.add({ k: 1, a: 'x', b: '', flag: 2 });
+  scan([1, 1, 2, 3], ['x', 'a', null, null], ['', null, 'b', null], [1, 1, 1, 1]);
+  assert.deepEqual(built, [1, 2, 3]);
+  assert.deepEqual(stream.finish().map(({ value }) => [value(0), value(1)]), [[3n, 2n], [1n, 0n], [0n, 0n]]);
+});
+
+test('MergeTree distinct tuples match full groups across parts, filters and deletes', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'block-distinct-tuples-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new MergeTreeStore(root, { mergeAfterParts: 100 });
+  await store.open();
+  const engine = new ClickHouseEngine(store);
+  await engine.execute('CREATE TABLE t (id UInt32, k UInt8, a Nullable(String), b LowCardinality(String), ' +
+    'n Nullable(UInt64), flag Nullable(Bool)) ENGINE=MergeTree ORDER BY id SETTINGS index_granularity=2');
+  async function compare(grouped, condition) {
+    const sql = 'SELECT ' + (grouped ? 'k, ' : '') +
+      'uniqExact(a, b) AS pairs, uniqExact(a, b, n) AS triples, ' +
+      `uniqExactIf(a, b, n, ${condition}) AS selected, count() AS total FROM t WHERE id > 0` +
+      (grouped ? ' GROUP BY k ORDER BY k' : '');
+    const actual = await engine.execute(sql);
+    const reference = await engine.execute(sql + ' SETTINGS rows_before_aggregation=1');
+    assert.deepEqual(actual.rows, reference.rows, sql);
+    assert.deepEqual(actual.columnTypes, reference.columnTypes);
+    assert.deepEqual(actual.statistics, reference.statistics);
+    return actual.rows;
+  }
+  assert.deepEqual(await compare(false, 'flag'), [{ pairs: 0n, triples: 0n, selected: 0n, total: 0n }]);
+  const high = 2n ** 53n;
+  const row = { id: 1, k: 1, a: Buffer.of(255), b: '', n: high, flag: true };
+  await engine.executeNativeInsert('INSERT INTO t FORMAT Native', [
+    row, { ...row, id: 2, n: high + 1n }, { ...row, id: 3, a: 'a:', b: 'b', flag: null },
+    { ...row, id: 4, k: 2, a: null },
+  ]);
+  await engine.executeNativeInsert('INSERT INTO t FORMAT Native', [
+    { ...row, id: 5, a: Buffer.of(255) }, { ...row, id: 6, a: 'a', b: ':b', flag: false },
+    { ...row, id: 7, a: '\0bytes:ff', n: null }, { ...row, id: 8, k: 2, flag: false },
+  ]);
+  assert.deepEqual(await compare(true, 'flag'), [
+    { k: 1, pairs: 4n, triples: 4n, selected: 2n, total: 6n },
+    { k: 2, pairs: 1n, triples: 1n, selected: 0n, total: 2n },
+  ]);
+  await compare(false, 'id > 1 AND id < 7');
+  await compare(true, 'id % 2 = 0');
+  await assert.rejects(engine.execute(
+    'SELECT uniqExactIf(a, intDiv(1, id - 1), flag) FROM t',
+  ), /Division by zero/);
+  await engine.execute('DELETE FROM t WHERE id IN (2, 3, 8)');
+  assert.deepEqual(await compare(false, 'flag'), [{ pairs: 3n, triples: 2n, selected: 1n, total: 5n }]);
 });
 
 test('conditional aggregates bind flags and comparisons without dropping unmatched groups', () => {

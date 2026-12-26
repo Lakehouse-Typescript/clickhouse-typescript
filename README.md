@@ -1154,10 +1154,14 @@ GROUP BY product_id;
 ```
 
 `countIf`, `sumIf`, `avgIf`, `minIf`, `maxIf`, `argMinIf`, `argMaxIf`, and
-`uniqExactIf` can also read directly from columns. For multiple arguments,
+`uniqExactIf` can also read directly from columns. For a single `Float32` or
+`Float64` column, exact counts distinguish positive and negative zero and
+use the NaN bits stored at the column's precision. For multiple arguments,
 `uniqExact` and `uniqExactIf` can count distinct combinations of numeric,
 date, time, Boolean and String columns without retaining every input row.
-A NULL in any of those columns skips the combination.
+A NULL in any of those columns skips the combination. Repeated combinations
+can share a lookup by their leading columns. Exact counts still need memory
+proportional to the number of distinct values.
 
 `count(DISTINCT x)` and `countIf(DISTINCT x, flag)` use `uniqExact` and
 `uniqExactIf` by default. If two rows have the same `x` and flags 1 and 2,
@@ -1337,7 +1341,11 @@ SELECT id, client, forwarded,
 FROM ip_events;
 ```
 
-### Fixed-width byte strings
+### Strings and fixed-width byte strings
+
+For `String` columns, native inserts of UTF-8 bytes and the equivalent text
+produce the same value in Memory and MergeTree tables. TypeScript returns
+valid UTF-8 as text and preserves invalid UTF-8 as a byte buffer.
 
 `FixedString(N)` stores exactly N bytes. Short values are padded with trailing
 zero bytes, and values wider than N bytes are rejected. Text-format output keeps

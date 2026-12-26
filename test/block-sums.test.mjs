@@ -203,9 +203,10 @@ test('column grouping distinguishes signed zeros, NaN payloads and byte strings 
   assert.deepEqual(await groups('k'), [[1, 3n], [2, 1n], [3, 1n], [4, 1n]]);
   assert.deepEqual(await groups('label'), [[1, 3n], [3, 2n], [6, 1n]]);
   assert.deepEqual(await groups('k, label'), [[1, 2n], [2, 1n], [3, 1n], [4, 1n], [6, 1n]]);
-  const sql = 'SELECT uniqExact(k, label) AS n, uniqExactIf(k, label, id < 6) AS filtered FROM t';
+  const sql = 'SELECT uniqExact(k, label) AS n, uniqExactIf(k, label, id < 6) AS filtered, ' +
+    'count(DISTINCT k) AS floats, uniqExactIf(k, id < 4) AS selected FROM t';
   for (const suffix of ['', ' SETTINGS rows_before_aggregation=1']) {
-    assert.deepEqual((await engine.execute(sql + suffix)).rows, [{ n: 5n, filtered: 4n }]);
+    assert.deepEqual((await engine.execute(sql + suffix)).rows, [{ n: 5n, filtered: 4n, floats: 4n, selected: 3n }]);
   }
 });
 
@@ -225,6 +226,66 @@ test('uniqExact keeps binary strings separate from text that spells their intern
     assert.deepEqual((await engine.execute(sql)).rows, [{ k: 1, n: 2n }, { k: 2, n: 1n }]);
   }
   assert.deepEqual((await engine.execute('SELECT uniqExact(s) AS n FROM t')).rows, [{ n: 2n }]);
+});
+
+test('Memory and MergeTree count native strings and Float32 values by their stored bytes', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'block-native-keys-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new MergeTreeStore(root);
+  await store.open();
+  const engine = new ClickHouseEngine(store);
+  const nan = (payload) => {
+    const bytes = Buffer.alloc(8);
+    bytes.writeBigUInt64LE(0x7ff8000000000000n + payload);
+    return bytes.readDoubleLE();
+  };
+  // Only the third NaN has a different payload after narrowing to Float32.
+  const rows = ['東京', Buffer.from('東京'), Buffer.of(255), Buffer.of(255), null].map((s, i) => {
+    const x = nan([1n, 2n, 1n << 29n, 1n, 2n][i]);
+    return { id: i, s, x, y: x, flag: i === 3 ? 0 : 1 };
+  });
+  for (const [table, storage] of [['mem', 'Memory'], ['mt', 'MergeTree ORDER BY id']]) {
+    await engine.execute(`CREATE TABLE ${table} (id UInt32, s Nullable(String), x Float32, y Float64, flag UInt8) ENGINE=${storage}`);
+    await engine.executeNativeInsert(`INSERT INTO ${table} FORMAT Native`, rows);
+    for (const suffix of ['', ' SETTINGS rows_before_aggregation=1']) {
+      const counts = await engine.execute('SELECT uniqExact(s) AS strings, countIf(DISTINCT s,flag) AS selected, ' +
+        'uniqExact(x) AS narrow, uniqExact(y) AS wide, uniqExactIf(x,flag,flag) AS pairs FROM ' + table + suffix);
+      assert.deepEqual(counts.rows, [{ strings: 2n, selected: 2n, narrow: 2n, wide: 3n, pairs: 2n }], table + suffix);
+      const sizes = async (key) => (await engine.execute(
+        `SELECT count() AS n FROM ${table} GROUP BY ${key} ORDER BY n` + suffix,
+      )).rows.map(({ n }) => n);
+      assert.deepEqual(await sizes('s'), [1n, 2n, 2n]);
+      assert.deepEqual(await sizes('x'), [1n, 4n]);
+    }
+  }
+});
+
+test('float distinct counts bind columns and share exact keys with row evaluation', () => {
+  const [k, x, flag] = ['k', 'x', 'flag'].map((name) => ({ kind: 'identifier', name }));
+  const types = { k: 'UInt32', x: 'Nullable(Float64)', flag: 'Nullable(UInt8)' };
+  const calls = [
+    { kind: 'function', name: 'uniqexact', arguments: [x] },
+    { kind: 'function', name: 'uniqexactif', arguments: [x, flag] },
+  ];
+  const stream = createStreamingAggregation([k], calls, {
+    typeOf: ({ name }) => types[name],
+    evaluator: ({ name }) => (row) => row[name],
+  });
+  const built = [];
+  const keys = [1, 1, 1, 1, 1, 1, 2, 3];
+  const values = [0, -0, NaN, Infinity, -Infinity, null, null, 1];
+  const flags = [1, 2, 1, null, 0, 1, 1, 0];
+  const add = stream.bindColumns(new Map([['k', keys], ['x', values], ['flag', flags]]), (i) => {
+    built.push(keys[i]);
+    return { k: keys[i] };
+  });
+  assert.equal(typeof add, 'function');
+  keys.forEach((_, i) => add(i));
+  stream.add({ k: 1, x: NaN, flag: 1 });
+  stream.add({ k: 1, x: Infinity, flag: 1 });
+  keys.forEach((_, i) => add(i));
+  assert.deepEqual(built, [1, 2, 3]);
+  assert.deepEqual(stream.finish().map(({ value }) => [value(0), value(1)]), [[5n, 4n], [0n, 0n], [1n, 0n]]);
 });
 
 test('multi-column distinct counts share state across blocks and row evaluation', () => {
@@ -255,6 +316,28 @@ test('multi-column distinct counts share state across blocks and row evaluation'
   scan([1, 1, 2, 3], ['x', 'a', null, null], ['', null, 'b', null], [1, 1, 1, 1]);
   assert.deepEqual(built, [1, 2, 3]);
   assert.deepEqual(stream.finish().map(({ value }) => [value(0), value(1)]), [[3n, 2n], [1n, 0n], [0n, 0n]]);
+});
+
+test('distinct tuples reuse prefixes and keep counting after the prefix limit', () => {
+  const [k, a, b, c] = ['k', 'a', 'b', 'c'].map((name) => ({ kind: 'identifier', name }));
+  let encoded = 0;
+  const stream = createStreamingAggregation([k], [{ kind: 'function', name: 'uniqexact', arguments: [a, b, c] }], {
+    typeOf: () => 'UInt32',
+    evaluator: ({ name }) => (row) => row[name],
+    keyOf: (values) => { encoded += 1; return JSON.stringify(values); },
+  });
+  const ids = Array.from({ length: 5000 }, (_, i) => i);
+  const keys = ids.map((i) => i % 2);
+  const add = stream.bindColumns(new Map([['k', keys], ['a', ids], ['b', ids], ['c', ids]]), (i) => ({ k: keys[i] }));
+  for (let i = 0; i < 100; i += 1) add(i);
+  assert.equal(encoded, 0);
+  for (const i of ids) add(i);
+  assert.ok(encoded > 0);
+  for (const i of ids) stream.add({ k: keys[i], a: i, b: i, c: i });
+  stream.add({ k: 0, a: 0, b: 0, c: 1 });
+  stream.add({ k: 1, a: 0, b: 0, c: 0 });
+  stream.add({ k: 2, a: 0, b: 0, c: 0 });
+  assert.deepEqual(stream.finish().map(({ value }) => value(0)), [2501n, 2501n, 1n]);
 });
 
 test('MergeTree distinct tuples match full groups across parts, filters and deletes', async (t) => {

@@ -7,9 +7,10 @@ import type { TableDescription, TableSetting } from './table-description.js';
 import type { GroupedTtl } from './ttl-groups.js';
 import { decimalToScaledInteger, decimalTypeInfo, formatDecimalValue } from './decimal.js';
 import { decodeBoolByte, encodeBoolByte } from './bool-byte.js';
+import { decodeByteString } from './byte-string.js';
 import { formatFloatText, parseFloatText } from './float-text.js';
 import { roundBFloat16 } from './bfloat16.js';
-import { mapPreservingFloatBits, pairPreservingFloatBits } from './float-bits.js';
+import { mapPreservingFloatBits, pairPreservingFloatBits, roundFloat32PreservingNaN } from './float-bits.js';
 import { parseDateTimeStringWithOperations, type DateTimeInputMode } from './date-time-conversion.js';
 import type { DecimalBaseDataType } from './decimal.js';
 import { normalizeAddressValue } from './address-types.js';
@@ -2119,7 +2120,7 @@ export function normalizeValue(type: DataType, value: unknown): ColumnValue {
 
   if (baseType === 'String') {
     if (typeof value === 'string') return value;
-    if (value instanceof Uint8Array) return Buffer.from(value);
+    if (value instanceof Uint8Array) return decodeByteString(value);
     throw new Error(`Expected String or bytes, received ${typeof value}`);
   }
 
@@ -2150,7 +2151,7 @@ export function normalizeValue(type: DataType, value: unknown): ColumnValue {
     const number = typeof value === 'string' ? parseFloatText(value) : value;
     if (typeof number !== 'number') throw new Error(`Expected ${type}, received ${String(value)}`);
     if (baseType === 'BFloat16') return roundBFloat16(number);
-    return baseType === 'Float32' && !Number.isNaN(number) ? Math.fround(number) : number;
+    return baseType === 'Float32' ? roundFloat32PreservingNaN(number) : number;
   }
 
   if (typeof value !== 'number' || !Number.isFinite(value)) {

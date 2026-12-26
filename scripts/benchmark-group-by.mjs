@@ -13,13 +13,13 @@ try {
   const store = new MergeTreeStore(root, { mergeAfterParts: 100 });
   await store.open();
   const engine = new ClickHouseEngine(store);
-  await engine.execute('CREATE TABLE events (id UInt32, region Nullable(String), bucket UInt32, channel String, amount Int32) ' +
-    'ENGINE=MergeTree ORDER BY id');
+  await engine.execute('CREATE TABLE events (id UInt32, region Nullable(String), bucket UInt32, channel String, ' +
+    'amount Int32, price Float64) ENGINE=MergeTree ORDER BY id');
   for (let start = 0; start < size; start += 50_000) {
     const rows = Array.from({ length: Math.min(50_000, size - start) }, (_, i) => {
       const id = start + i;
       return { id, region: id % 7 === 0 ? null : 'region' + id % 12, bucket: id % 17,
-        channel: channels[id % channels.length], amount: id % 123 - 61 };
+        channel: channels[id % channels.length], amount: id % 123 - 61, price: (id % 4096) / 4 };
     });
     await engine.executeNativeInsert('INSERT INTO events FORMAT Native', rows);
   }
@@ -50,6 +50,8 @@ try {
     'uniqExactIf(channel, amount > 0) AS channels', 'positive amounts by region, bucket');
   await benchmark('bucket', 'uniqExact(region, channel) AS pairs, uniqExactIf(region, channel, amount > 0) AS positive',
     'distinct region and channel pairs by bucket');
+  await benchmark('bucket', 'uniqExact(price) AS prices, uniqExactIf(price, amount > 0) AS positive',
+    'distinct prices by bucket');
   await benchmark('bucket', 'count(DISTINCT region) AS regions, countIf(DISTINCT channel, amount > 0) AS positive',
     'distinct regions and positive sale channels by bucket');
   await benchmark('bucket', 'sum(amount) AS total', 'web sales by bucket',

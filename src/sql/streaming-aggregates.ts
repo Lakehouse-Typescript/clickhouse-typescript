@@ -3,7 +3,7 @@ import {
 } from '../storage/aggregate-sum.js';
 import { decodeByteString } from '../storage/byte-string.js';
 import { decimalTypeInfo } from '../storage/decimal.js';
-import { createFloatBitArray } from '../storage/float-bits.js';
+import { createFloatBitArray, floatBitsKey } from '../storage/float-bits.js';
 import { ByteKeyStates, FloatTotal } from '../storage/float-total.js';
 import { decimalToFloat64, wideIntegerToFloat64 } from '../storage/integer-to-float.js';
 import type { DataType } from '../storage/types.js';
@@ -197,15 +197,11 @@ export function createStreamingAggregation(
   };
 }
 
-/**
- * Rows and column blocks use the same index. Follow one map per shared prefix so that repeated
- * tuples need no string encoding. The last map stores group numbers. Earlier maps store indexes
- * into the list of maps. Once full, keep existing paths and encode all other tuples.
- */
+/** Rows and column blocks use the same index. */
 function groupFinder(
   root: Map<unknown, number>, context: StreamingContext, start: () => number,
 ): (values: readonly unknown[]) => number {
-  const prefixes = [root];
+  const prefixes: Map<unknown, number>[] = [];
   const encoded = new Map<string, number>();
   const find = <Key>(groups: Map<Key, number>, key: Key): number => {
     let group = groups.get(key);
@@ -214,22 +210,32 @@ function groupFinder(
   };
   return (values) => {
     if (values.length === 0) return 0;
-    let groups = prefixes[0]!;
-    for (let i = 0; i < values.length; i += 1) {
-      const value = values[i];
-      if (!isPlainKey(value)) break;
-      if (i === values.length - 1) return find(groups, value);
-      let next = groups.get(value);
-      if (next === undefined) {
-        if (prefixes.length >= MAX_GROUP_PREFIXES) break;
-        next = prefixes.length;
-        groups.set(value, next);
-        prefixes.push(new Map());
-      }
-      groups = prefixes[next]!;
-    }
-    return find(encoded, context.keyOf(values));
+    const leaf = tupleLeaf(root, prefixes, values);
+    return leaf ? find(leaf, values[values.length - 1]) : find(encoded, context.keyOf(values));
   };
+}
+
+/**
+ * Follow one map per shared prefix so repeated tuples need no string encoding. Earlier maps
+ * store indexes into the list of maps. Once full, keep existing paths and encode other tuples.
+ */
+function tupleLeaf(
+  root: Map<unknown, number>, prefixes: Map<unknown, number>[], values: readonly unknown[],
+): Map<unknown, number> | undefined {
+  let node = root;
+  for (let i = 0; i < values.length - 1; i += 1) {
+    const value = values[i];
+    if (!isPlainKey(value)) return undefined;
+    let next = node.get(value);
+    if (next === undefined) {
+      if (prefixes.length >= MAX_GROUP_PREFIXES) return undefined;
+      next = prefixes.length;
+      node.set(value, next);
+      prefixes.push(new Map());
+    }
+    node = prefixes[next]!;
+  }
+  return isPlainKey(values[values.length - 1]) ? node : undefined;
 }
 
 /** Map compares bytes by identity and merges distinct NaN payloads and signed zeros. */
@@ -347,7 +353,10 @@ function createAccumulator(call: AggregateCall, context: StreamingContext, order
       return info.kind === 'id' || info.kind === 'other' ? undefined : extreme(value, type, info.kind, info.nullable, base === 'min' ? 1 : -1, context);
     case 'any': case 'anylast': return order === 'byteKey' && !info.nullable && !conditional && isSmallValue(info)
       ? anyOfLanes(value, base === 'anylast') : anyValue(value, type, info.nullable, base === 'anylast', context);
-    case 'uniqexact': return info.kind === 'float' || info.kind === 'other' ? undefined : distinct(value);
+    case 'uniqexact':
+      if (info.kind === 'float') return argument.kind === 'identifier'
+        ? distinct(value, info.plain === 'Float32' ? 32 : 64) : undefined;
+      return info.kind === 'other' ? undefined : distinct(value);
     default: return undefined;
   }
 }
@@ -594,7 +603,11 @@ function distinctTuples(
   }
   const read = args.map((arg) => context.evaluator(arg));
   const tuple = createFloatBitArray<unknown>();
-  const sets: Set<string>[] = [];
+  // Share the prefix budget across all groups, keeping the encoded fallback separate.
+  const prefixes: Map<unknown, number>[] = [];
+  const roots: Map<unknown, number>[] = [];
+  const counts: number[] = [];
+  const encoded: Set<string>[] = [];
   const addTuple = (group: number, values: unknown[]) => {
     for (let i = 0; i < values.length; i += 1) {
       const value = values[i];
@@ -602,21 +615,32 @@ function distinctTuples(
       // Native input can carry the same String as UTF-8 bytes or text.
       if (value instanceof Uint8Array) values[i] = decodeByteString(value);
     }
-    sets[group]!.add(context.keyOf(values));
+    let root = roots[group];
+    if (!root && prefixes.length < MAX_GROUP_PREFIXES) roots[group] = root = new Map();
+    const leaf = root && tupleLeaf(root, prefixes, values);
+    if (!leaf) {
+      (encoded[group] ??= new Set()).add(context.keyOf(values));
+      return;
+    }
+    const key = values[values.length - 1];
+    if (!leaf.has(key)) {
+      leaf.set(key, counts[group]!);
+      counts[group]! += 1;
+    }
   };
   return {
-    start: () => { sets.push(new Set()); },
+    start: () => { counts.push(0); },
     addTuple,
     add: (group, row, rows) => {
       if (condition && !isTrue(condition(row, rows))) return;
       for (let i = 0; i < read.length; i += 1) tuple[i] = read[i]!(row, rows);
       addTuple(group, tuple);
     },
-    result: (group) => BigInt(sets[group]!.size),
+    result: (group) => BigInt(counts[group]! + (encoded[group]?.size ?? 0)),
   };
 }
 
-function distinct(value: Evaluator): Accumulator {
+function distinct(value: Evaluator, floatWidth?: 32 | 64): Accumulator {
   const sets: Set<unknown>[] = [];
   // A String can contain any text prefix, including one used to tag encoded bytes.
   const binary: Set<string>[] = [];
@@ -625,10 +649,18 @@ function distinct(value: Evaluator): Accumulator {
     addValue: (group, item) => {
       if (item === null) return;
       if (item instanceof Uint8Array) {
-        (binary[group] ??= new Set()).add(Buffer.from(item).toString('hex'));
-      } else {
-        sets[group]!.add(item);
+        const decoded = decodeByteString(item);
+        if (typeof decoded !== 'string') {
+          (binary[group] ??= new Set()).add(decoded.toString('hex'));
+          return;
+        }
+        item = decoded;
       }
+      // Set merges signed zeros and all NaNs. Only these keys need a bit representation.
+      if (floatWidth && typeof item === 'number' && (Object.is(item, -0) || Number.isNaN(item))) {
+        item = floatBitsKey(item, floatWidth);
+      }
+      sets[group]!.add(item);
     },
     result: (group) => BigInt(sets[group]!.size + (binary[group]?.size ?? 0)),
   });

@@ -269,6 +269,83 @@ test('conditional aggregates handle nullable flags and fall back for computed in
   )).rows, [{ n: 2n, s: 5n, shifted: 7n, even: 6n }]);
 });
 
+test('filtered selection and distinct counts share state across blocks and row fallback', () => {
+  const [k, v, score, flag] = ['k', 'v', 'score', 'flag'].map((name) => ({ kind: 'identifier', name }));
+  const calls = [
+    ...['argminif', 'argmaxif'].map((name) => ({ kind: 'function', name, arguments: [v, score, flag] })),
+    { kind: 'function', name: 'uniqexactif', arguments: [v, flag] },
+  ];
+  const types = { k: 'UInt32', v: 'Nullable(String)', score: 'Nullable(UInt64)', flag: 'Nullable(UInt8)' };
+  const stream = createStreamingAggregation([k], calls, {
+    typeOf: ({ name }) => types[name],
+    evaluator: ({ name }) => (row) => row[name],
+  });
+  const built = [];
+  function scan(keys, values, scores, flags) {
+    const columns = new Map([['k', keys], ['v', values], ['score', scores], ['flag', flags]]);
+    const add = stream.bindColumns(columns, (i) => {
+      built.push(keys[i]);
+      return { k: keys[i] };
+    });
+    assert.equal(typeof add, 'function');
+    keys.forEach((_, i) => add(i));
+  }
+  const high = 2n ** 53n;
+  scan([1, 2, 1], ['a', 'ignored', 'b'], [high, 1n, high + 1n], [1, 0, 2]);
+  assert.equal(stream.bindColumns(new Map([['k', [1]], ['v', ['x']], ['score', [1n]]]), assert.fail), undefined);
+  stream.add({ k: 1, v: 'low', score: 0n, flag: 1 });
+  stream.add({ k: 1, v: 'ignored', score: high + 2n, flag: null });
+  scan([1, 1, 1, 2], [null, 'tie', 'a', 'ignored'], [high + 2n, high + 1n, null, 2n], [1, 1, 1, null]);
+  assert.deepEqual(built, [1, 2]);
+  assert.deepEqual(stream.finish().map(({ value }) => calls.map((_, i) => value(i))), [
+    ['low', 'b', 4n], [null, null, 0n],
+  ]);
+});
+
+test('MergeTree argMinIf, argMaxIf and uniqExactIf match full groups across parts and deletes', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'block-filtered-selection-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new MergeTreeStore(root, { mergeAfterParts: 100 });
+  await store.open();
+  const engine = new ClickHouseEngine(store);
+  await engine.execute('CREATE TABLE t (id UInt32, k UInt8, v Nullable(String), score Nullable(UInt64), ' +
+    'flag Nullable(UInt8)) ENGINE=MergeTree ORDER BY id SETTINGS index_granularity=2');
+  async function compare(grouped, condition) {
+    const sql = 'SELECT ' + (grouped ? 'k, ' : '') +
+      `argMinIf(v, score, ${condition}) AS lo, argMaxIf(v, score, ${condition}) AS hi, ` +
+      `uniqExactIf(v, ${condition}) AS n, argMaxIf(id, id, ${condition}) AS latest FROM t WHERE id > 0` +
+      (grouped ? ' GROUP BY k ORDER BY k' : '');
+    const actual = await engine.execute(sql);
+    // Requesting row counts before aggregation disables the streaming accumulators.
+    const reference = await engine.execute(sql + ' SETTINGS rows_before_aggregation=1');
+    assert.deepEqual(actual.rows, reference.rows, sql);
+    assert.deepEqual(actual.columnTypes, reference.columnTypes);
+    assert.deepEqual(actual.statistics, reference.statistics);
+    return actual.rows;
+  }
+  assert.deepEqual(await compare(false, 'flag'), [{ lo: null, hi: null, n: 0n, latest: 0 }]);
+  await engine.execute("INSERT INTO t VALUES (1,1,'a',9007199254740992,1),(2,1,'b',9007199254740993,2)," +
+    "(3,1,'c',9007199254740995,NULL),(4,2,'x',1,0),(5,3,NULL,1,1)");
+  await engine.execute("INSERT INTO t VALUES (6,1,'d',9007199254740993,1),(7,1,'a',NULL,1)," +
+    "(8,1,NULL,9007199254740994,1),(9,3,'y',NULL,1)");
+  assert.deepEqual(await compare(true, 'flag'), [
+    { k: 1, lo: 'a', hi: 'b', n: 3n, latest: 8 },
+    { k: 2, lo: null, hi: null, n: 0n, latest: 0 },
+    { k: 3, lo: null, hi: null, n: 1n, latest: 9 },
+  ]);
+  await compare(false, 'id > 2 AND (k = 1 OR id < 6)');
+  await compare(true, 'id % 2 = 0');
+  assert.deepEqual((await engine.execute(
+    'SELECT uniqExactIf(v, flag) AS n, uniqExactIf(v, id, flag) AS tuples FROM t',
+  )).rows, [{ n: 4n, tuples: 5n }]);
+  // The second score loses, but its selected argument still has to be evaluated.
+  await assert.rejects(engine.execute(
+    'SELECT argMaxIf(intDiv(1, 2 - id), 10 - id, flag) FROM t WHERE id < 3',
+  ), /Division by zero/);
+  await engine.execute('DELETE FROM t WHERE id IN (2, 3, 8)');
+  assert.deepEqual((await compare(true, 'flag'))[0], { k: 1, lo: 'a', hi: 'd', n: 2n, latest: 7 });
+});
+
 test('MergeTree integer sums match row evaluation across parts, overflow and deletion masks', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'block-sums-'));
   t.after(() => rm(root, { recursive: true, force: true }));

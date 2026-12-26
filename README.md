@@ -1153,10 +1153,18 @@ FROM prices
 GROUP BY product_id;
 ```
 
-`countIf`, `sumIf`, `avgIf`, `minIf`, and `maxIf` can also read directly from
-columns. For example, `SELECT region, sumIf(amount, status = 200) FROM events GROUP BY region`
-keeps every region even if none of its rows match. Conditions can use a
-`Bool` or `UInt8` flag, including nullable flags, or compare non-null integer
+`countIf`, `sumIf`, `avgIf`, `minIf`, `maxIf`, `argMinIf`, `argMaxIf`, and
+single-column `uniqExactIf` can also read directly from columns. This query
+keeps every region and counts only channels with a positive sale.
+
+```sql
+SELECT region, argMaxIf(amount, id, amount > 0) AS latest_sale,
+       uniqExactIf(channel, amount > 0) AS channels
+FROM events
+GROUP BY region;
+```
+
+Conditions can use a `Bool` or `UInt8` flag, including nullable flags, or compare non-null integer
 columns with integer literals using `AND` and `OR`. Other expressions use the
 row evaluator.
 

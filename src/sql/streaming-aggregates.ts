@@ -55,7 +55,9 @@ const PENDING = Symbol('pending');
 // Avoid a Map per row when the leading columns are nearly unique.
 const MAX_GROUP_PREFIXES = 4096;
 const COLUMN_AGGREGATES = new Set(['count', 'sum', 'avg', 'min', 'max', 'uniqexact', 'any', 'anylast']);
-const CONDITIONAL_AGGREGATES = new Set(['countif', 'sumif', 'avgif', 'minif', 'maxif']);
+const CONDITIONAL_AGGREGATES = new Set([
+  'countif', 'sumif', 'avgif', 'minif', 'maxif', 'argminif', 'argmaxif', 'uniqexactif',
+]);
 
 /** Totals are kept as numbers for as long as every integer in between is exact. */
 const EXACT_LIMIT = 2 ** 52;
@@ -104,20 +106,23 @@ export function createStreamingAggregation(
       for (const [i, call] of calls.entries()) {
         const { addValue: add, addPair } = accumulators[i]!;
         const [arg, by] = call.arguments;
+        const conditional = CONDITIONAL_AGGREGATES.has(call.name);
+        const matches = conditional ? bindCondition(call.arguments.at(-1)!, context, columns) : undefined;
+        if (conditional && !matches) return undefined;
         if (addPair !== undefined) {
           if (arg?.kind !== 'identifier' || by?.kind !== 'identifier') return undefined;
           const values = columns.get(arg.name);
           const scores = columns.get(by.name);
           if (values === undefined || scores === undefined) return undefined;
-          inputs.push((group, index) => addPair(group, values[index], scores[index]));
+          inputs.push(matches
+            ? (group, index) => { if (matches(index)) addPair(group, values[index], scores[index]); }
+            : (group, index) => addPair(group, values[index], scores[index]));
           continue;
         }
         if (add === undefined) return undefined;
         if (call.name === 'count' && (arg === undefined || arg.kind === 'star')) {
           inputs.push((group) => add(group, 1));
-        } else if (CONDITIONAL_AGGREGATES.has(call.name)) {
-          const matches = bindCondition(call.arguments.at(-1)!, context, columns);
-          if (!matches) return undefined;
+        } else if (matches) {
           if (call.name === 'countif') {
             inputs.push((group, index) => { if (matches(index)) add(group, 1); });
           } else {
@@ -300,10 +305,14 @@ function createAccumulator(call: AggregateCall, context: StreamingContext, order
     }
   }
   const base = conditional ? name.slice(0, -2) : name;
-  if (args.length !== (conditional ? 2 : 1)) {
-    return (base === 'argmin' || base === 'argmax') && args.length === 2 ? argumentAccumulator(call, context) : undefined;
+  const inputCount = args.length - (conditional ? 1 : 0);
+  if (base === 'argmin' || base === 'argmax') {
+    if (inputCount !== 2) return undefined;
+    return argumentAccumulator(args[0]!, args[1]!, context, base === 'argmin' ? 1 : -1, condition);
   }
+  if (inputCount !== 1) return undefined;
   const argument = args[0]!;
+  if (name === 'uniqexactif' && argument.kind !== 'identifier') return undefined;
   const type = context.typeOf(argument);
   const info = aggregateArgument(type);
   if (type === undefined || info === undefined || argument.kind === 'star') return undefined;
@@ -576,8 +585,11 @@ function distinct(value: Evaluator): Accumulator {
   });
 }
 
-function argumentAccumulator(call: AggregateCall, context: StreamingContext): Accumulator | undefined {
-  const [argument, by] = call.arguments as [Expression, Expression];
+function argumentAccumulator(
+  argument: Expression, by: Expression, context: StreamingContext, direction: 1 | -1, condition?: Evaluator,
+): Accumulator | undefined {
+  // The full evaluator runs computed inputs even when a selected score cannot win.
+  if (condition && (argument.kind !== 'identifier' || by.kind !== 'identifier')) return undefined;
   const argumentType = context.typeOf(argument);
   const byType = context.typeOf(by);
   const argumentInfo = aggregateArgument(argumentType);
@@ -586,7 +598,7 @@ function argumentAccumulator(call: AggregateCall, context: StreamingContext): Ac
       byInfo.kind === 'id' || byInfo.kind === 'other') return undefined;
   const readArgument = context.evaluator(argument);
   const readBy = context.evaluator(by);
-  const wins = aggregateComparison(byType, byInfo.kind, call.name === 'argmin' ? 1 : -1, context);
+  const wins = aggregateComparison(byType, byInfo.kind, direction, context);
   const nullable = argumentInfo.nullable || byInfo.nullable;
   const best: unknown[] = [null];
   const chosen: unknown[] = [null];
@@ -607,6 +619,7 @@ function argumentAccumulator(call: AggregateCall, context: StreamingContext): Ac
       if (improves(group, value)) choose(group, item, value);
     },
     add: (group, row, rows) => {
+      if (condition && !isTrue(condition(row, rows))) return;
       const value = readBy(row, rows);
       if (improves(group, value)) choose(group, readArgument(row, rows), value);
     },

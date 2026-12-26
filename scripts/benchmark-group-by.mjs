@@ -45,6 +45,9 @@ try {
   await benchmark('bucket', 'argMax(amount, id) AS latest', 'latest amount by bucket');
   await benchmark('region, bucket', 'argMin(amount, id) AS earliest, argMax(amount, id) AS latest, ' +
     'any(channel) AS a, anyLast(channel) AS b', 'value selection by region, bucket');
+  await benchmark('bucket', 'argMaxIf(amount, id, amount >= 0) AS latest', 'latest non-negative amount by bucket');
+  await benchmark('region, bucket', 'argMinIf(amount, id, amount > 0) AS earliest, argMaxIf(amount, id, amount > 0) AS latest, ' +
+    'uniqExactIf(channel, amount > 0) AS channels', 'positive amounts by region, bucket');
 } finally {
   await rm(root, { recursive: true, force: true });
 }

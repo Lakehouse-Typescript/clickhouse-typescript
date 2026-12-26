@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { describeError, errorText } from '../error-classification.js';
-import { ZooKeeperClient, type ZooKeeperEndpoint } from '../protocol/zookeeper.js';
+import { ZOOKEEPER_NO_NODE, ZooKeeperClient, zookeeperErrorCode, type ZooKeeperEndpoint } from '../protocol/zookeeper.js';
 import { parseNativeQueryParameter, quoteNativeQueryParameter } from '../protocol/native-query-parameters.js';
 import { tokenize } from '../sql/lexer.js';
 import type { RemoteClusterRegistry } from './clusters.js';
@@ -445,7 +445,16 @@ export class DistributedDdlQueue {
   /** Creates the node that shows that this server is there. One from before a restart would end with its old session. */
   private async claim(path: string): Promise<boolean> {
     if (await this.keeper.tryCreateEphemeral(path, Buffer.from(this.serverId))) return true;
-    const { data, stat } = await this.keeper.getData(path);
+    // The owner can publish its result and release the lock before we read it.
+    // Let the caller check for completion again before trying to claim the node.
+    let node;
+    try {
+      node = await this.keeper.getData(path);
+    } catch (error) {
+      if (zookeeperErrorCode(error) === ZOOKEEPER_NO_NODE) return false;
+      throw error;
+    }
+    const { data, stat } = node;
     if (data.toString() !== this.serverId) return false;
     if (stat.ephemeralOwner === this.keeper.sessionId) return true;
     await this.keeper.delete(path, stat.version);

@@ -10,6 +10,7 @@ import test from 'node:test';
 import { ClickHouseEngine, MergeTreeStore, RemoteClusterRegistry, ZooKeeperClient, loadClickHouseConfiguration } from '../dist/index.js';
 import { ddlHostId, DistributedDdlQueue } from '../dist/distributed/ddl-queue.js';
 import { queryNativeRemote } from '../dist/protocol/native-client.js';
+import { KeeperServer } from './helpers/keeper-server.mjs';
 
 async function freePort() {
   const server = createServer().listen(0, '127.0.0.1');
@@ -65,6 +66,43 @@ test('distributed DDL configuration reads worker identity and retention settings
     });
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('a replica reads the shared DDL result when the winner releases the lock before the owner lookup', async () => {
+  const keeper = await new KeeperServer().start();
+  const winner = new ZooKeeperClient([keeper.endpoint]);
+  const host = replica(9000);
+  const clusters = new RemoteClusterRegistry([
+    { name: 'both', shards: [{ weight: 1, internalReplication: false, replicas: [host, replica(9001)] }] },
+  ]);
+  let executions = 0;
+  let caughtUp = 0;
+  const queue = new DistributedDdlQueue({
+    endpoints: [keeper.endpoint], clusters, initiator: host, isLocal: async (_, port) => port === host.port,
+    execute: async () => { executions++; },
+    sharedTable: async () => ({ path: '/tables/t', catchUp: async () => { caughtUp++; } }),
+  });
+  try {
+    const claim = queue.keeper.tryCreateEphemeral.bind(queue.keeper);
+    queue.keeper.tryCreateEphemeral = async (path, data) => {
+      if (!path.endsWith('/lock')) return claim(path, data);
+      await winner.createEphemeral(path, Buffer.from('other'));
+      const acquired = await claim(path, data);
+      await winner.transaction([
+        { kind: 'delete', path },
+        { kind: 'create', path: path.replace(/\/lock$/, '/executed'), data: Buffer.from('0\n') },
+      ]);
+      return acquired;
+    };
+    const entry = await queue.enqueue('ALTER TABLE t ON CLUSTER both DROP PARTITION 1', [host], '');
+    assert.equal(await queue.waitForHost(entry, host, AbortSignal.timeout(10_000), false, [host]), true);
+    assert.equal(caughtUp, 1);
+    assert.equal(executions, 0);
+  } finally {
+    await queue.close();
+    winner.close();
+    await keeper.stop();
   }
 });
 

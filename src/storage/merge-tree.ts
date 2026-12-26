@@ -4265,6 +4265,8 @@ export class MergeTreeStore {
           };
         }
         const missingColumns = selected.filter((name) => !part.columns.includes(storageNames.get(name) ?? name));
+        const direct = missingColumns.length === 0 && virtualContext === undefined &&
+          selected.every((name) => definitions.get(name)?.defaultKind !== 'ALIAS');
 
         const granuleCount = Math.ceil(part.rows / metadata.indexGranularity);
         const selectedGranules = await this.selectPartGranules(
@@ -4347,9 +4349,15 @@ export class MergeTreeStore {
                   : 'clickhouse';
               return decodeColumn(definition.type, data, rowCount, nullMap, definition.codec, storageFormat);
             };
-            let rowIndexes = Array.from({ length: rowCount }, (_unused, index) => index)
-              .filter((rowIndex) => includeDeleted || !isRowMasked(deleteMask, rowStart + rowIndex));
-            if (rowIndexes.length === 0) {
+            // An absent selection means the whole granule. Most scans never need a row index.
+            let rowIndexes: number[] | undefined;
+            if (!includeDeleted && deleteMask !== undefined) {
+              rowIndexes = [];
+              for (let i = 0; i < rowCount; i += 1) {
+                if (!isRowMasked(deleteMask, rowStart + i)) rowIndexes.push(i);
+              }
+            }
+            if (rowIndexes?.length === 0) {
               onScan?.(rowCount, bytesRead);
               continue;
             }
@@ -4363,7 +4371,7 @@ export class MergeTreeStore {
               for (const name of earlyReadColumns) {
                 earlyColumns.set(name, await readGranuleColumn(name));
               }
-              rowIndexes = rowIndexes.filter((rowIndex) => {
+              rowIndexes = (rowIndexes ?? consecutiveOffsets(0, rowCount)).filter((rowIndex) => {
                 const row: Record<string, ColumnValue> = {};
                 for (const [name, values] of earlyColumns) {
                   const value = values[rowIndex];
@@ -4393,33 +4401,33 @@ export class MergeTreeStore {
               if (decoded.has(name)) continue;
               decoded.set(name, await readGranuleColumn(name));
             }
-            const outputColumns = [...new Set([
-              ...requested,
-              ...(earlyReadFilter?.columns ?? []),
-            ])];
             // Without computed columns the decoded columns are the answer, except for rows that were deleted or filtered.
-            if (missingColumns.length === 0 && virtualContext === undefined &&
-                selected.every((name) => definitions.get(name)?.defaultKind !== 'ALIAS')) {
-              const all = rowIndexes.length === rowCount;
-              const output = new Map<string, readonly ColumnValue[]>(outputColumns.map((name) => {
+            if (direct) {
+              const selection = rowIndexes?.length === rowCount ? undefined : rowIndexes;
+              const output = new Map<string, readonly ColumnValue[]>(outputNames.map((name) => {
                 const values = decoded.get(name);
                 if (values?.length !== rowCount) {
                   throw new Error(`Part ${part.name} granule ${granule} is missing rows of ${name}`);
                 }
-                return [name, all ? values : mapPreservingFloatBits(rowIndexes, (rowIndex) => values[rowIndex]!)];
+                return [name, selection === undefined ? values : mapPreservingFloatBits(selection, (rowIndex) => values[rowIndex]!)];
               }));
               onScan?.(rowCount, bytesRead);
               await control.rest();
+              // DELETE needs physical offsets, but ordinary SELECTs only consume the columns.
+              let offsets: number[] | undefined;
               yield {
                 part: partName,
                 partitionId: part.partitionId,
                 granule,
-                rowCount: rowIndexes.length,
-                rowOffsets: rowIndexes.map((rowIndex) => rowStart + rowIndex),
+                rowCount: selection?.length ?? rowCount,
+                get rowOffsets() {
+                  return offsets ??= selection === undefined ? consecutiveOffsets(rowStart, rowCount) : selection.map((i) => rowStart + i);
+                },
                 columns: output,
               };
               continue;
             }
+            rowIndexes ??= consecutiveOffsets(0, rowCount);
             const outputRows = rowIndexes.map((rowIndex) => {
               const row: Record<string, ColumnValue> = {};
               for (const name of selected) {
@@ -4437,7 +4445,7 @@ export class MergeTreeStore {
               }
               return row;
             });
-            const output = new Map<string, readonly ColumnValue[]>(outputColumns.map((name) => [
+            const output = new Map<string, readonly ColumnValue[]>(outputNames.map((name) => [
               name,
               mapPreservingFloatBits(outputRows, (row) => {
                 const value = row[name];
@@ -9178,6 +9186,12 @@ async function readPartDeleteMask(
     throw new Error(`Part ${part.name} has an invalid delete mask`);
   }
   return mask;
+}
+
+function consecutiveOffsets(start: number, count: number): number[] {
+  const offsets = new Array<number>(count);
+  for (let i = 0; i < count; i += 1) offsets[i] = start + i;
+  return offsets;
 }
 
 function isRowMasked(mask: Buffer | undefined, rowOffset: number): boolean {

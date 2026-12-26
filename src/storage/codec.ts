@@ -234,13 +234,6 @@ const NUMBER_READERS: Partial<Record<BaseDataType, (data: Buffer, offset: number
   Float64: (data, offset) => data.readDoubleLE(offset),
 };
 
-const BIGINT_READERS: Partial<Record<BaseDataType, (data: Buffer, offset: number) => bigint>> = {
-  UInt64: (data, offset) => data.readBigUInt64LE(offset),
-  Int64: (data, offset) => data.readBigInt64LE(offset),
-  DateTime64: (data, offset) => data.readBigInt64LE(offset),
-  Time64: (data, offset) => data.readBigInt64LE(offset),
-};
-
 function encodeStrings(values: readonly ColumnValue[], native: boolean): Buffer {
   const lengths = new Array<number>(values.length);
   let size = 0;
@@ -308,14 +301,24 @@ export function decodeColumn(
   const valueType = nullable ? storedType.slice('Nullable('.length, -1) as DataType : storedType;
   const base = isScalarDataType(valueType) ? baseDataType(valueType) : undefined;
   const width = base === undefined ? undefined : FIXED_WIDTH[base];
-  const read = base === undefined ? undefined : NUMBER_READERS[base] ?? BIGINT_READERS[base];
-  if (width !== undefined && read !== undefined) {
+  const read = base === undefined ? undefined : NUMBER_READERS[base];
+  const bigint = base === 'UInt64' || base === 'Int64' || base === 'DateTime64' || base === 'Time64';
+  if (width !== undefined && (read !== undefined || bigint)) {
     if (decodedData.byteLength < rows * width) throw new Error('Column data ended before the value was complete');
     if (decodedData.byteLength > rows * width) {
       throw new Error(`Column data has ${decodedData.byteLength - rows * width} trailing bytes`);
     }
     // Arrays of doubles lose the payload bits of NaN, so the array starts out with generic elements.
     const result = new Array<ColumnValue>(rows).fill(null);
+    if (read === undefined) {
+      // Native granules need not be aligned. Keep the buffer's byte offset and explicit little-endian order.
+      const view = new DataView(decodedData.buffer, decodedData.byteOffset, decodedData.byteLength);
+      for (let row = 0; row < rows; row += 1) {
+        if (nullMap !== undefined && nullMap[row] !== 0) continue;
+        result[row] = base === 'UInt64' ? view.getBigUint64(row * 8, true) : view.getBigInt64(row * 8, true);
+      }
+      return result;
+    }
     for (let row = 0; row < rows; row += 1) {
       if (nullMap === undefined || nullMap[row] === 0) result[row] = read(decodedData, row * width);
     }

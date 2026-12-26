@@ -448,7 +448,7 @@ import { DistributedDdlQueue, type SharedTable } from '../distributed/ddl-queue.
 import type { NativeRemoteResult } from '../protocol/native-client.js';
 import { memoizeByText } from '../storage/memoize.js';
 import { storedValueTest } from '../storage/stored-values.js';
-import { compileExpression, type CompileContext, type Evaluator } from './compiled-expressions.js';
+import { compileExpression, integerColumnFilter, type CompileContext, type Evaluator } from './compiled-expressions.js';
 import { averageOfTotal, createStreamingAggregation, type StreamingAggregation, type StreamingContext } from './streaming-aggregates.js';
 import { createFrameAggregate } from './window-aggregates.js';
 import { checkAggregateArgumentType } from './aggregate-argument-types.js';
@@ -8250,6 +8250,8 @@ export class ClickHouseEngine {
       }
     } else {
       const source = sources[0]!;
+      const columnStream = !hasArrayJoin && sources.length === 1 && source.engine === 'MergeTree' &&
+        !source.final && source.sample === undefined && !expressionSettings.getStore()?.trackSourceRows ? aggregation?.stream : undefined;
       if (simpleGlobalAggregates && !hidesEmptyResult && !countsGroupedRows && sources.length === 1 && source.engine === 'MergeTree' &&
           !source.final && source.sample === undefined && statement.where === undefined &&
           statement.prewhere === undefined && statement.limit === undefined && statement.offset === undefined) {
@@ -8317,11 +8319,7 @@ export class ClickHouseEngine {
           const names = [...block.columns.keys()];
           const values = [...block.columns.values()];
           const shape = sourceRowShape(source, names);
-          for (let rowIndex = 0; rowIndex < block.rowCount; rowIndex += 1) {
-            if (control.tick()) {
-              await control.pause();
-              if (control.shouldStop()) break scanLoop;
-            }
+          const rowAt = (rowIndex: number) => {
             const materialized = shape.create();
             for (let index = 0; index < names.length; index += 1) {
               const value = values[index]![rowIndex];
@@ -8330,6 +8328,20 @@ export class ClickHouseEngine {
               }
               materialized[names[index]!] = value;
             }
+            return materialized;
+          };
+          const filter = columnStream && statement.where ? integerColumnFilter(statement.where, baseSourceTypes, block.columns) : undefined;
+          const add = !statement.where || filter ? columnStream?.bindColumns(block.columns, rowAt) : undefined;
+          for (let rowIndex = 0; rowIndex < block.rowCount; rowIndex += 1) {
+            if (control.tick()) {
+              await control.pause();
+              if (control.shouldStop()) break scanLoop;
+            }
+            if (add !== undefined) {
+              if (!filter || filter(rowIndex)) add(rowIndex);
+              continue;
+            }
+            const materialized = rowAt(rowIndex);
             if (!matchesSample(source.sample, materialized)) continue;
             markRangeSourceRow(materialized);
             if (hasArrayJoin || statement.where === undefined || truthy(evaluate(statement.where, materialized, [materialized], baseSourceTypes))) {

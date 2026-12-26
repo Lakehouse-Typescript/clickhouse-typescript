@@ -27,6 +27,7 @@ export interface StreamingContext {
 interface Accumulator {
   start(): void;
   add(group: number, row: ExpressionRow, rows: readonly ExpressionRow[]): void;
+  addValue?(group: number, value: unknown): void;
   result(group: number): unknown;
 }
 
@@ -38,6 +39,9 @@ export interface StreamedGroup {
 
 export interface StreamingAggregation {
   add(row: ExpressionRow): void;
+  /** Bind simple aggregates to column arrays. Only the first row of each group needs a row object. */
+  bindColumns(columns: ReadonlyMap<string, readonly unknown[]>, rowAt: (index: number) => ExpressionRow):
+    ((index: number) => void) | undefined;
   finish(): readonly StreamedGroup[];
 }
 
@@ -70,9 +74,44 @@ export function createStreamingAggregation(
     for (const accumulator of accumulators) accumulator.start();
     return firstRows.length - 1;
   };
-  const groupOf = groupFinder(keys, context, start);
+  const scalars = new Map<unknown, number>();
+  const groupOf = groupFinder(keys, context, start, scalars);
   if (keys.length === 0) start(undefined);
   return {
+    bindColumns(columns, rowAt) {
+      const key = keys[0];
+      if (keys.length > 1 || groupRows !== undefined) return undefined;
+      let groupKeys: readonly unknown[] | undefined;
+      if (key !== undefined) {
+        if (key.kind !== 'identifier' || !/^U?Int(8|16|32|64)$/.test(context.typeOf(key) ?? '')) return undefined;
+        groupKeys = columns.get(key.name);
+        if (groupKeys === undefined) return undefined;
+      }
+      const inputs: Array<(group: number, index: number) => void> = [];
+      for (const [i, call] of calls.entries()) {
+        const add = accumulators[i]!.addValue;
+        if (add === undefined) return undefined;
+        const [arg] = call.arguments;
+        if (call.name === 'count' && (arg === undefined || arg.kind === 'star')) {
+          inputs.push((group) => add(group, undefined));
+        } else {
+          if ((call.name !== 'sum' && call.name !== 'avg') || arg?.kind !== 'identifier') return undefined;
+          const values = columns.get(arg.name);
+          if (values === undefined) return undefined;
+          inputs.push((group, index) => add(group, values[index]));
+        }
+      }
+      return (index) => {
+        let group = 0;
+        if (groupKeys !== undefined) {
+          const value = groupKeys[index];
+          const found = scalars.get(value);
+          if (found === undefined) scalars.set(value, group = start(rowAt(index)));
+          else group = found;
+        } else if (firstRows[0] === undefined) firstRows[0] = rowAt(index);
+        for (let i = 0; i < inputs.length; i += 1) inputs[i]!(group, index);
+      };
+    },
     add(row) {
       const rows = [row];
       const group = groupOf(row, rows);
@@ -93,10 +132,10 @@ export function createStreamingAggregation(
 
 function groupFinder(
   keys: readonly Expression[], context: StreamingContext, start: (row: ExpressionRow) => number,
+  scalars: Map<unknown, number>,
 ): (row: ExpressionRow, rows: readonly ExpressionRow[]) => number {
   if (keys.length === 0) return () => 0;
   const evaluators = keys.map((key) => context.evaluator(key));
-  const scalars = new Map<unknown, number>();
   const others = new Map<string, number>();
   const find = <Key>(groups: Map<Key, number>, key: Key, row: ExpressionRow): number => {
     let group = groups.get(key);
@@ -238,6 +277,7 @@ function countAccumulator(matches: (row: ExpressionRow, rows: readonly Expressio
   const counts: number[] = [];
   return {
     start: () => { counts.push(0); },
+    addValue: (group) => { counts[group]! += 1; },
     add: (group, row, rows) => { if (matches(row, rows)) counts[group]! += 1; },
     result: (group) => BigInt(counts[group]!),
   };
@@ -285,12 +325,14 @@ function integerTotals(plain: string): IntegerTotals {
 function integerSum(value: Evaluator, plain: string, nullable: boolean): Accumulator {
   const totals = integerTotals(plain);
   const seen: boolean[] = [];
+  const addValue = (group: number, item: unknown): void => { if (totals.add(group, item)) seen[group] = true; };
   return {
     start: () => {
       totals.start();
       seen.push(false);
     },
-    add: (group, row, rows) => { if (totals.add(group, value(row, rows))) seen[group] = true; },
+    addValue,
+    add: (group, row, rows) => addValue(group, value(row, rows)),
     result: (group) => nullable && !seen[group] ? null : totals.total(group),
   };
 }
@@ -298,12 +340,14 @@ function integerSum(value: Evaluator, plain: string, nullable: boolean): Accumul
 function integerAverage(value: Evaluator, plain: string, nullable: boolean): Accumulator {
   const totals = integerTotals(plain);
   const counts: number[] = [];
+  const addValue = (group: number, item: unknown): void => { if (totals.add(group, item)) counts[group]! += 1; };
   return {
     start: () => {
       totals.start();
       counts.push(0);
     },
-    add: (group, row, rows) => { if (totals.add(group, value(row, rows))) counts[group]! += 1; },
+    addValue,
+    add: (group, row, rows) => addValue(group, value(row, rows)),
     result: (group) => counts[group] === 0 ? nullable ? null : NaN : Number(totals.total(group)) / counts[group]!,
   };
 }

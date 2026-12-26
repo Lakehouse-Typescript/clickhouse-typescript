@@ -248,6 +248,30 @@ function compare(operator: string): (left: number | bigint, right: number | bigi
   }
 }
 
+/** A WHERE predicate over non-null integer columns. Other expressions need the row evaluator. */
+export function integerColumnFilter(
+  expression: Expression, types: ReadonlyMap<string, DataType>, columns: ReadonlyMap<string, readonly ColumnValue[]>,
+): ((index: number) => boolean) | undefined {
+  if (expression.kind !== 'binary') return undefined;
+  const { operator, left, right } = expression;
+  if (operator === 'AND' || operator === 'OR') {
+    const first = integerColumnFilter(left, types, columns);
+    const second = integerColumnFilter(right, types, columns);
+    if (!first || !second) return undefined;
+    return operator === 'AND' ? (i) => first(i) && second(i) : (i) => first(i) || second(i);
+  }
+  if (!['=', '==', '!=', '<>', '<', '<=', '>', '>='].includes(operator) ||
+      left.kind !== 'identifier' || right.kind !== 'literal' || right.dataType !== undefined) return undefined;
+  const values = columns.get(left.name);
+  const type = types.get(left.name);
+  if (!values || !type || !/^U?Int(8|16|32|64)$/.test(type)) return undefined;
+  const value = right.value;
+  if (typeof value !== 'bigint' && !(typeof value === 'number' && Number.isSafeInteger(value))) return undefined;
+  const limit = type.endsWith('64') ? BigInt(value) : value;
+  const test = compare(operator);
+  return (i) => test(values[i] as number | bigint, limit) === 1;
+}
+
 function compileComparison(expression: BinaryExpression, context: CompileContext): Evaluator | undefined {
   const { operator } = expression;
   const leftType = context.typeOf(expression.left);

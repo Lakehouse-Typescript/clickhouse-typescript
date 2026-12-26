@@ -30,6 +30,18 @@ try {
     const { rows } = await measure(phase, () => engine.execute(query));
     const blocks = BigInt(size / 100);
     assert.deepEqual(rows, [{ n: blocks * (phase === 'unmasked' ? 100n : 90n), total: blocks * (phase === 'unmasked' ? 4950n : 4500n) }]);
+    const amounts = Array.from({ length: 50 }, (_, i) => BigInt(i + 50))
+      .filter((amount) => phase === 'unmasked' || amount % 10n !== 0n);
+    const filtered = await measure(phase + ' filtered', () => engine.execute(query + ' WHERE amount >= 50'));
+    assert.deepEqual(filtered.rows, [{
+      n: blocks * BigInt(amounts.length), total: blocks * amounts.reduce((sum, amount) => sum + amount, 0n),
+    }]);
+    const grouped = await measure(phase + ' grouped', () => engine.execute(
+      'SELECT amount, count() AS n, sum(id) AS total FROM orders WHERE amount >= 50 GROUP BY amount ORDER BY amount',
+    ));
+    assert.deepEqual(grouped.rows, amounts.map((amount) => ({
+      amount, n: blocks, total: blocks * amount + 50n * blocks * (blocks - 1n),
+    })));
   }
 } finally {
   await rm(root, { recursive: true, force: true });

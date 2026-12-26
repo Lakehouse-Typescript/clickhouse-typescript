@@ -23,12 +23,12 @@ try {
     });
     await engine.executeNativeInsert('INSERT INTO events FORMAT Native', rows);
   }
-  async function benchmark(keys, aggregates, label = keys) {
-    const sql = 'SELECT ' + keys + ', count() AS n, ' + aggregates + ' FROM events WHERE id >= 0';
+  async function benchmark(keys, aggregates, label = keys, filter = 'id >= 0', expectedRows = size) {
+    const sql = 'SELECT ' + keys + ', count() AS n, ' + aggregates + ' FROM events WHERE (' + filter + ')';
     const suffix = ' GROUP BY ' + keys + ' ORDER BY ' + keys;
     // The modulo predicate forces row evaluation without changing the result.
     const reference = await engine.execute(sql + ' AND id % 1 = 0' + suffix);
-    assert.equal(reference.rows.reduce((sum, row) => sum + row.n, 0n), BigInt(size));
+    assert.equal(reference.rows.reduce((sum, row) => sum + row.n, 0n), BigInt(expectedRows));
     const times = [];
     for (let i = 0; i < 7; i += 1) {
       const start = performance.now();
@@ -52,6 +52,10 @@ try {
     'distinct region and channel pairs by bucket');
   await benchmark('bucket', 'count(DISTINCT region) AS regions, countIf(DISTINCT channel, amount > 0) AS positive',
     'distinct regions and positive sale channels by bucket');
+  await benchmark('bucket', 'sum(amount) AS total', 'web sales by bucket',
+    "channel = 'web'", Math.ceil(size / channels.length));
+  await benchmark('bucket', "sumIf(amount, channel = 'web') AS web, countIf(region IS NULL) AS missing",
+    'web sales and missing regions by bucket');
 } finally {
   await rm(root, { recursive: true, force: true });
 }

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { ClickHouseEngine, MergeTreeStore } from '../dist/index.js';
+import { parseExpression } from '../dist/sql/parser.js';
 import { createStreamingAggregation } from '../dist/sql/streaming-aggregates.js';
 
 test('mixed column aggregates build only the first row of each group across blocks', () => {
@@ -329,6 +330,69 @@ test('conditional aggregates bind flags and comparisons without dropping unmatch
   assert.deepEqual(stream.finish().map(({ value }) => calls.map((_, i) => value(i))), [
     [0n, null, null, null, null, 0n],
     [3n, 2n, 1, -2n, 4n, 4n],
+  ]);
+});
+
+test('string and nullable conditions build one row per group, including groups with no matches', () => {
+  const types = { k: 'UInt32', s: 'LowCardinality(Nullable(String))', v: 'Nullable(UInt64)', flag: 'Nullable(UInt8)' };
+  const conditions = [
+    "s = 'web' AND v >= 9007199254740993", "s != 'web' OR v IS NULL", "s IS NOT NULL AND flag",
+    "s < '😀'", "s = '\\xFF'", 'v != 0',
+  ];
+  const calls = conditions.map((sql) => ({ kind: 'function', name: 'countif', arguments: [parseExpression(sql)] }));
+  const stream = createStreamingAggregation([parseExpression('k')], calls, {
+    typeOf: (expr) => expr.kind === 'identifier' ? types[expr.name] : 'Nullable(UInt8)',
+    evaluator: () => () => assert.fail('unexpected row evaluation'),
+  });
+  const built = [];
+  function scan(k, s, v, flag) {
+    const columns = new Map(Object.entries({ k, s, v, flag }));
+    const add = stream.bindColumns(columns, (i) => {
+      built.push(k[i]);
+      return { k: k[i] };
+    });
+    assert.equal(typeof add, 'function');
+    k.forEach((_, i) => add(i));
+  }
+  const high = 2n ** 53n;
+  scan([1, 1, 2], ['web', null, null], [high, null, 0n], [1, 1, 1]);
+  scan([1, 1, 1], [Buffer.from('web'), '\uE000', Buffer.of(255)], [high + 1n, 0n, null], [2, null, 0]);
+  assert.deepEqual(built, [1, 2]);
+  assert.deepEqual(stream.finish().map(({ value }) => calls.map((_, i) => value(i))), [
+    [1n, 3n, 2n, 3n, 1n, 2n], [0n, 0n, 0n, 0n, 0n, 0n],
+  ]);
+});
+
+test('MergeTree WHERE and aggregate filters match row evaluation across parts and deletes', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'block-predicates-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new MergeTreeStore(root, { mergeAfterParts: 100 });
+  await store.open();
+  const engine = new ClickHouseEngine(store);
+  await engine.execute('CREATE TABLE t (id UInt32, k UInt32, channel LowCardinality(String), label Nullable(String), ' +
+    'v Nullable(Int32), flag Nullable(Bool)) ENGINE=MergeTree ORDER BY id SETTINGS index_granularity=2');
+  await engine.execute("INSERT INTO t VALUES (1,1,'web','😀',4,true),(2,1,'app',NULL,NULL,false),(3,2,'web','',0,NULL)");
+  await engine.execute("INSERT INTO t VALUES (4,2,'app','\\xFF',-1,true),(5,1,'web','\uE000',NULL,true),(6,3,'app',NULL,2,NULL)");
+  async function compare(filter) {
+    const sql = "SELECT k, count() AS n, countIf(label != '😀') AS other, sumIf(id, v > 0 OR label IS NULL) AS s, " +
+      "argMaxIf(id, id, channel = 'web' AND flag) AS latest, uniqExactIf(label, v IS NOT NULL) AS labels " +
+      'FROM t WHERE (' + filter + ')';
+    const suffix = ' GROUP BY k ORDER BY k';
+    const actual = await engine.execute(sql + suffix);
+    const reference = await engine.execute(sql + ' AND id % 1 = 0' + suffix);
+    assert.deepEqual(actual.rows, reference.rows, filter);
+    assert.deepEqual(actual.columnTypes, reference.columnTypes);
+    assert.deepEqual(actual.statistics, reference.statistics);
+    return actual.rows;
+  }
+  for (const filter of ["channel = 'web'", "label < '😀'", "label = '\\xFF'", 'v != 0', 'label IS NULL OR flag',
+    "v IS NOT NULL AND (channel <> 'app' OR label >= '😀')", "NOT (label = '😀')", "label = 'missing'"]) {
+    await compare(filter);
+  }
+  await engine.execute('DELETE FROM t WHERE id IN (2, 3)');
+  assert.deepEqual(await compare("channel = 'web' OR label IS NULL"), [
+    { k: 1, n: 2n, other: 1n, s: 1n, latest: 5, labels: 1n },
+    { k: 3, n: 1n, other: 0n, s: 6n, latest: 0, labels: 0n },
   ]);
 });
 

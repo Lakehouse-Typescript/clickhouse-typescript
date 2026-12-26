@@ -448,7 +448,7 @@ import { DistributedDdlQueue, type SharedTable } from '../distributed/ddl-queue.
 import type { NativeRemoteResult } from '../protocol/native-client.js';
 import { memoizeByText } from '../storage/memoize.js';
 import { storedValueTest } from '../storage/stored-values.js';
-import { compileExpression, integerColumnFilter, type CompileContext, type Evaluator } from './compiled-expressions.js';
+import { bindColumnPredicate, compileExpression, type CompileContext, type Evaluator } from './compiled-expressions.js';
 import { averageOfTotal, createStreamingAggregation, type StreamingAggregation, type StreamingContext } from './streaming-aggregates.js';
 import { createFrameAggregate } from './window-aggregates.js';
 import { checkAggregateArgumentType } from './aggregate-argument-types.js';
@@ -8330,7 +8330,8 @@ export class ClickHouseEngine {
             }
             return materialized;
           };
-          const filter = columnStream && statement.where ? integerColumnFilter(statement.where, baseSourceTypes, block.columns) : undefined;
+          const filter = columnStream && statement.where
+            ? bindColumnPredicate(statement.where, (column) => baseSourceTypes.get(column.name), block.columns) : undefined;
           const add = !statement.where || filter ? columnStream?.bindColumns(block.columns, rowAt) : undefined;
           for (let rowIndex = 0; rowIndex < block.rowCount; rowIndex += 1) {
             if (control.tick()) {

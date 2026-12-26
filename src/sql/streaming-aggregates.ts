@@ -8,7 +8,7 @@ import { ByteKeyStates, FloatTotal } from '../storage/float-total.js';
 import { decimalToFloat64, wideIntegerToFloat64 } from '../storage/integer-to-float.js';
 import type { DataType } from '../storage/types.js';
 import type { Expression } from './ast.js';
-import { bindIntegerPredicate, type Evaluator, type ExpressionRow } from './compiled-expressions.js';
+import { bindColumnPredicate, type Evaluator, type ExpressionRow } from './compiled-expressions.js';
 
 type AggregateCall = Extract<Expression, { kind: 'function' }>;
 
@@ -110,7 +110,8 @@ export function createStreamingAggregation(
         const { addValue: add, addPair, addTuple } = accumulators[i]!;
         const [arg, by] = call.arguments;
         const conditional = CONDITIONAL_AGGREGATES.has(call.name);
-        const matches = conditional ? bindCondition(call.arguments.at(-1)!, context, columns) : undefined;
+        const matches = conditional
+          ? bindColumnPredicate(call.arguments.at(-1)!, (column) => context.typeOf(column), columns) : undefined;
         if (conditional && !matches) return undefined;
         if (addTuple !== undefined) {
           const sources: (readonly unknown[])[] = [];
@@ -262,14 +263,6 @@ export function aggregateArgument(type: DataType | undefined): AggregateArgument
   if (plain === 'UUID' || plain === 'IPv4' || plain === 'IPv6') return { kind: 'id', plain, nullable };
   if (plain === 'Bool' || /^(?:Enum(?:8|16)|FixedString)\(/.test(plain)) return { kind: 'other', plain, nullable };
   return undefined;
-}
-
-function bindCondition(
-  condition: Expression, context: StreamingContext, columns: ReadonlyMap<string, readonly unknown[]>,
-): ((index: number) => boolean) | undefined {
-  if (condition.kind !== 'identifier') return bindIntegerPredicate(condition, (column) => context.typeOf(column), columns);
-  const flags = columns.get(condition.name);
-  return flags && ((index) => isTrue(flags[index]));
 }
 
 function isTrue(value: unknown): boolean {

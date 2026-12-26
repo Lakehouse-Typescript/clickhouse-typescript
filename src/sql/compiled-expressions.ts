@@ -116,15 +116,16 @@ function isTrue(value: unknown): boolean {
   return value !== null && value !== undefined && value !== '';
 }
 
+function isNull(value: unknown): boolean {
+  return value === null || isDynamicValue(value) && value.value === null;
+}
+
 function compileUnary(expression: Extract<Expression, { kind: 'unary' }>, context: CompileContext): Evaluator | undefined {
   const { operator, operand } = expression;
   if (operator === 'IS NULL' || operator === 'IS NOT NULL') {
     const evaluate = evaluatorOf(operand, context);
     const expected = operator === 'IS NULL';
-    return (row, groupRows) => {
-      const value = evaluate(row, groupRows);
-      return (value === null || isDynamicValue(value) && value.value === null) === expected ? 1 : 0;
-    };
+    return (row, groupRows) => isNull(evaluate(row, groupRows)) === expected ? 1 : 0;
   }
   if (operator === 'NOT') {
     context.checkLogical('not', [operand]);
@@ -248,36 +249,72 @@ function compare(operator: string): (left: number | bigint, right: number | bigi
   }
 }
 
-/** A WHERE predicate over non-null integer columns. Other expressions need the row evaluator. */
-export function integerColumnFilter(
-  expression: Expression, types: ReadonlyMap<string, DataType>, columns: ReadonlyMap<string, readonly ColumnValue[]>,
-): ((index: number) => boolean) | undefined {
-  return bindIntegerPredicate(expression, (column) => types.get(column.name), columns);
+/** UTF-16 order can differ from byte order. Leave those comparisons to the byte comparator. */
+function compareText(operator: string): (a: string, b: string) => 0 | 1 | undefined {
+  if (operator === '=' || operator === '==') return (a, b) => a === b ? 1 : 0;
+  if (operator === '!=' || operator === '<>') return (a, b) => a === b ? 0 : 1;
+  const test = compare(operator);
+  return (a, b) => SURROGATE_OR_ABOVE.test(a) || SURROGATE_OR_ABOVE.test(b)
+    ? undefined : test(a < b ? -1 : a === b ? 0 : 1, 0);
 }
 
-/** Shared by WHERE and aggregate conditions. Bind the whole predicate or leave it to the row evaluator. */
-export function bindIntegerPredicate(
+/**
+ * WHERE and conditional aggregates only need to know whether a predicate is true.
+ * NULL can therefore fail a test inside AND/OR, but NOT must stay on the row evaluator.
+ */
+export function bindColumnPredicate(
   expression: Expression, typeOf: (column: Extract<Expression, { kind: 'identifier' }>) => DataType | undefined,
   columns: ReadonlyMap<string, readonly unknown[]>,
 ): ((index: number) => boolean) | undefined {
+  if (expression.kind === 'identifier') {
+    const type = plainType(typeOf(expression));
+    if (type !== 'Bool' && type !== 'UInt8') return undefined;
+    const flags = columns.get(expression.name);
+    return flags && ((i) => isTrue(flags[i]));
+  }
+  if (expression.kind === 'unary' && expression.operand.kind === 'identifier' &&
+      (expression.operator === 'IS NULL' || expression.operator === 'IS NOT NULL')) {
+    const values = columns.get(expression.operand.name);
+    const expected = expression.operator === 'IS NULL';
+    return values && ((i) => isNull(values[i]) === expected);
+  }
   if (expression.kind !== 'binary') return undefined;
   const { operator, left, right } = expression;
   if (operator === 'AND' || operator === 'OR') {
-    const first = bindIntegerPredicate(left, typeOf, columns);
-    const second = bindIntegerPredicate(right, typeOf, columns);
+    const first = bindColumnPredicate(left, typeOf, columns);
+    const second = bindColumnPredicate(right, typeOf, columns);
     if (!first || !second) return undefined;
     return operator === 'AND' ? (i) => first(i) && second(i) : (i) => first(i) || second(i);
   }
   if (!['=', '==', '!=', '<>', '<', '<=', '>', '>='].includes(operator) ||
       left.kind !== 'identifier' || right.kind !== 'literal' || right.dataType !== undefined) return undefined;
   const values = columns.get(left.name);
-  const type = typeOf(left);
-  if (!values || !type || !/^U?Int(8|16|32|64)$/.test(type)) return undefined;
+  const columnType = typeOf(left);
+  if (!values || !columnType) return undefined;
+  const type = scalarOf(columnType);
   const value = right.value;
-  if (typeof value !== 'bigint' && !(typeof value === 'number' && Number.isSafeInteger(value))) return undefined;
-  const limit = type.endsWith('64') ? BigInt(value) : value;
   const test = compare(operator);
-  return (i) => test(values[i] as number | bigint, limit) === 1;
+  if (type === 'string' && (typeof value === 'string' || value instanceof Uint8Array)) {
+    const text = compareText(operator);
+    const bytes = typeof value === 'string' ? Buffer.from(value) : value;
+    return (i) => {
+      const item = values[i] as string | Uint8Array | null;
+      if (item === null) return false;
+      if (typeof item === 'string' && typeof value === 'string') {
+        const match = text(item, value);
+        if (match !== undefined) return match === 1;
+      }
+      return test(Buffer.compare(typeof item === 'string' ? Buffer.from(item) : item, bytes), 0) === 1;
+    };
+  }
+  if (type !== 'small' && type !== 'big') return undefined;
+  if (typeof value !== 'bigint' && !(typeof value === 'number' && Number.isSafeInteger(value))) return undefined;
+  const limit = type === 'big' ? BigInt(value) : value;
+  if (!columnType.includes('Nullable(')) return (i) => test(values[i] as number | bigint, limit) === 1;
+  return (i) => {
+    const item = values[i] as number | bigint | null;
+    return item !== null && test(item, limit) === 1;
+  };
 }
 
 function compileComparison(expression: BinaryExpression, context: CompileContext): Evaluator | undefined {
@@ -309,13 +346,13 @@ function compileComparison(expression: BinaryExpression, context: CompileContext
   }
 
   if (leftScalar === 'string' && rightScalar === 'string') {
+    const text = compareText(operator);
     return (row, groupRows) => {
       const a = left(row, groupRows);
       const b = right(row, groupRows);
       if (typeof a === 'string' && typeof b === 'string') {
-        if (operator === '=' || operator === '==') return a === b ? 1 : 0;
-        if (operator === '!=' || operator === '<>') return a === b ? 0 : 1;
-        if (!SURROGATE_OR_ABOVE.test(a) && !SURROGATE_OR_ABOVE.test(b)) return numbers(a < b ? -1 : a === b ? 0 : 1, 0);
+        const match = text(a, b);
+        if (match !== undefined) return match;
       }
       if (a === null || b === null) return null;
       return context.applyBinary(expression, a, b, row, groupRows);

@@ -1175,9 +1175,11 @@ FROM events
 GROUP BY region;
 ```
 
-Conditions can use a `Bool` or `UInt8` flag, including nullable flags, or compare non-null integer
-columns with integer literals using `AND` and `OR`. Other expressions use the
-row evaluator.
+For these aggregates, `WHERE` and aggregate conditions can read `Bool` and
+`UInt8` flags, test `IS NULL` and `IS NOT NULL`, or compare integer and
+`String` columns with matching literals. This includes nullable columns and
+conditions joined by `AND` or `OR`. A comparison with a NULL value never
+matches, even with `!=`. Other expressions use the row evaluator.
 
 After `npm run build`, run `node scripts/benchmark-group-by.mjs 500000` to
 compare results with row evaluation and time five runs after two warmups.

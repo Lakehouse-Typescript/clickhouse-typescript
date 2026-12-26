@@ -50,6 +50,8 @@ try {
     'uniqExactIf(channel, amount > 0) AS channels', 'positive amounts by region, bucket');
   await benchmark('bucket', 'uniqExact(region, channel) AS pairs, uniqExactIf(region, channel, amount > 0) AS positive',
     'distinct region and channel pairs by bucket');
+  await benchmark('bucket', 'count(DISTINCT region) AS regions, countIf(DISTINCT channel, amount > 0) AS positive',
+    'distinct regions and positive sale channels by bucket');
 } finally {
   await rm(root, { recursive: true, force: true });
 }

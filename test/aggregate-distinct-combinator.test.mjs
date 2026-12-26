@@ -53,6 +53,53 @@ test('Distinct aggregates keep unique arguments in SQL', async () => {
   });
 });
 
+test('countIf(DISTINCT ...) filters before counting distinct values', async () => {
+  await withEngine(async (engine) => {
+    await engine.execute('CREATE TABLE t (id UInt32, k UInt8, s Nullable(String), flag Nullable(UInt8)) ' +
+      'ENGINE=MergeTree ORDER BY id SETTINGS index_granularity=2');
+    await engine.execute("INSERT INTO t VALUES (1,1,'x',1),(2,1,'y',0),(3,2,NULL,1)");
+    await engine.execute("INSERT INTO t VALUES (4,1,'x',2),(5,1,'z',NULL),(6,2,'x',0)");
+    assert.deepEqual((await engine.execute('SELECT count(DISTINCT s), countIf(DISTINCT s, flag) FROM t')).rows,
+      [{ 'countDistinct(s)': 3n, 'countIfDistinct(s, flag)': 1n }]);
+    const query = 'SELECT k, count(DISTINCT s) AS n, countIf(DISTINCT s, flag) AS selected, ' +
+      'countIfDistinct(s, id, flag) AS pairs FROM t GROUP BY k ORDER BY k';
+    for (const settings of ['', ' SETTINGS rows_before_aggregation=1', " SETTINGS count_distinct_implementation='uniqExact'"]) {
+      const result = await engine.execute(query + settings);
+      assert.deepEqual(result.rows, [
+        { k: 1, n: 3n, selected: 1n, pairs: 2n },
+        { k: 2, n: 1n, selected: 0n, pairs: 0n },
+      ]);
+      assert.deepEqual(result.columnTypes, ['UInt8', 'UInt64', 'UInt64', 'UInt64']);
+    }
+    assert.deepEqual((await engine.execute('SELECT countIf(DISTINCT s, flag) OVER () AS n FROM t WHERE k = 1')).rows,
+      [{ n: 1n }, { n: 1n }, { n: 1n }, { n: 1n }]);
+    await engine.execute('DELETE FROM t WHERE id IN (1, 4)');
+    assert.deepEqual((await engine.execute(query)).rows, [
+      { k: 1, n: 2n, selected: 0n, pairs: 0n },
+      { k: 2, n: 1n, selected: 0n, pairs: 0n },
+    ]);
+  });
+});
+
+test('countDistinctIf and FILTER use the configured implementation only when enabled', async () => {
+  await withEngine(async (engine) => {
+    const enable = 'rewrite_count_distinct_if_with_count_distinct_implementation=1';
+    const query = 'SELECT countDistinctIf(number, number > 0) AS n FROM numbers(4)';
+    const unknown = "count_distinct_implementation='missing'";
+    assert.deepEqual((await engine.execute(query + ' SETTINGS ' + unknown)).rows, [{ n: 3n }]);
+    await assert.rejects(engine.execute(query + ' SETTINGS ' + enable + ', ' + unknown), /Unknown aggregate function missing/);
+    assert.deepEqual((await engine.execute('SELECT count(DISTINCT number, number) FILTER (WHERE number > 0) AS n ' +
+      'FROM numbers(4) SETTINGS ' + enable)).rows, [{ n: 3n }]);
+    const approx = await engine.execute('SELECT count(DISTINCT number) AS n, countIf(DISTINCT number, number > 0) AS a, ' +
+      'countDistinctIf(number, number > 0) AS b, uniqHLL12(number) AS expected, uniqHLL12If(number, number > 0) AS filtered ' +
+      "FROM numbers(1000) SETTINGS count_distinct_implementation='uniqHLL12', " + enable);
+    const [{ n, a, b, expected, filtered }] = approx.rows;
+    assert.notEqual(expected, 1000n);
+    assert.notEqual(filtered, 999n);
+    assert.deepEqual([n, a, b], [expected, filtered, filtered]);
+  });
+});
+
 test('Distinct and Array combinators preserve their order', async () => {
   await withEngine(async (engine) => {
     const arrays = 'if(number<2,[toUInt8(1),toUInt8(2)],[toUInt8(2),toUInt8(3)])';

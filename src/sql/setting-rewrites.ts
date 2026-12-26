@@ -41,7 +41,7 @@ export function rewriteForSettings(
 ): SelectStatement {
   if (settings === undefined || settings.size === 0) return statement;
   const rewrites = [
-    distinctCount(String(settings.get('count_distinct_implementation') ?? 'uniqExact'), tools),
+    distinctCount(settings, tools),
     settings.get('aggregate_functions_null_for_empty') === true ? nullForEmpty(tools) : undefined,
     settings.get('function_locate_has_mysql_compatible_argument_order') === false ? locateAsPosition : undefined,
   ].filter((rewrite) => rewrite !== undefined);
@@ -62,14 +62,19 @@ function renamed(call: Call, name: string, written?: string): Call {
 }
 
 /** `count_distinct_implementation`: the function that stands for `count(DISTINCT x)`. */
-function distinctCount(implementation: string, tools: RewriteTools): ((call: Call) => Call | undefined) | undefined {
-  if (implementation === 'uniqExact') return undefined;
+function distinctCount(
+  settings: ReadonlyMap<string, SettingValue>, tools: RewriteTools,
+): ((call: Call) => Call | undefined) | undefined {
+  const implementation = String(settings.get('count_distinct_implementation') ?? 'uniqExact');
+  const rewriteDistinctIf = settings.get('rewrite_count_distinct_if_with_count_distinct_implementation') === true;
+  if (implementation === 'uniqExact' && !rewriteDistinctIf) return undefined;
   return (call) => {
     const shown = (call.originalName ?? call.name).toLowerCase();
-    if (shown !== 'countdistinct' && shown !== 'countifdistinct') return undefined;
+    const conditional = shown === 'countifdistinct' || rewriteDistinctIf && shown === 'countdistinctif';
+    if (shown !== 'countdistinct' && !conditional) return undefined;
     const name = tools.aggregateName(implementation);
     if (name === undefined) throw new ClickHouseError('UNKNOWN_AGGREGATE_FUNCTION', `Unknown aggregate function ${implementation}`);
-    return renamed(call, shown === 'countdistinct' ? name : `${name}if`);
+    return renamed(call, conditional ? `${name}if` : name);
   };
 }
 

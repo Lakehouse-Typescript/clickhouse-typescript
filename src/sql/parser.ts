@@ -2893,8 +2893,9 @@ class Parser {
 
     const aliasTarget = functionAliasTarget(name);
     let normalizedName = normalizeAggregateFunctionAlias(aliasTarget ?? name);
-    // Only one column can use the states of count.
-    if (normalizedName === 'countdistinct' && args.length > 1) normalizedName = 'uniqexact';
+    // Keep the written name so count_distinct_implementation can override these defaults.
+    if (normalizedName === 'countdistinct') normalizedName = 'uniqexact';
+    if (normalizedName === 'countifdistinct') normalizedName = 'uniqexactif';
     if (normalizedName === 'groupconcat' && args.length === 2) {
       const separator = args[1]!;
       if (separator.kind !== 'literal' || typeof separator.value !== 'string' && !(separator.value instanceof Uint8Array)) {

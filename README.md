@@ -1159,6 +1159,13 @@ GROUP BY product_id;
 date, time, Boolean and String columns without retaining every input row.
 A NULL in any of those columns skips the combination.
 
+`count(DISTINCT x)` and `countIf(DISTINCT x, flag)` use `uniqExact` and
+`uniqExactIf` by default. If two rows have the same `x` and flags 1 and 2,
+both pass the filter and `x` counts once. Set `count_distinct_implementation`
+to choose another counting function. To apply that choice to `countDistinctIf`
+and `count(DISTINCT x) FILTER (WHERE flag)` too, set
+`rewrite_count_distinct_if_with_count_distinct_implementation=1`.
+
 This query keeps every region and counts only channels with a positive sale.
 
 ```sql

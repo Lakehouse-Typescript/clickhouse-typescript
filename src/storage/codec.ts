@@ -1,4 +1,4 @@
-import { isUtf8 } from 'node:buffer';
+import { isAscii, isUtf8 } from 'node:buffer';
 import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { bfloat16Bits, bfloat16Value } from './bfloat16.js';
 import { cityHash128 } from './cityhash.js';
@@ -327,12 +327,25 @@ export function decodeColumn(
   const values = createFloatBitArray<ColumnValue>();
   const native = storageFormat === 'native';
   let offset = 0;
-  for (let row = 0; row < rows; row += 1) {
-    const decoded = base === 'String'
-      ? decodeString(decodedData, offset, native)
-      : decodeValue(valueType, decodedData, offset, native);
-    values.push(nullMap !== undefined && nullMap[row] !== 0 ? null : decoded.value);
-    offset = decoded.nextOffset;
+  // ASCII stays valid at every byte boundary. A high bit in a length prefix
+  // simply sends the granule through the usual per-value UTF-8 checks.
+  if (base === 'String' && isAscii(decodedData)) {
+    for (let row = 0; row < rows; row += 1) {
+      const { value: length, nextOffset: start } = native
+        ? decodeVarUInt(decodedData, offset)
+        : { value: readUInt32(decodedData, offset), nextOffset: offset + 4 };
+      assertAvailable(decodedData, start, length);
+      offset = start + length;
+      values.push(nullMap !== undefined && nullMap[row] !== 0 ? null : decodedData.toString('ascii', start, offset));
+    }
+  } else {
+    for (let row = 0; row < rows; row += 1) {
+      const decoded = base === 'String'
+        ? decodeString(decodedData, offset, native)
+        : decodeValue(valueType, decodedData, offset, native);
+      values.push(nullMap !== undefined && nullMap[row] !== 0 ? null : decoded.value);
+      offset = decoded.nextOffset;
+    }
   }
 
   if (offset !== decodedData.byteLength) {

@@ -23,8 +23,8 @@ try {
     });
     await engine.executeNativeInsert('INSERT INTO events FORMAT Native', rows);
   }
-  for (const keys of ['region, bucket', 'region, bucket, channel', 'region', 'bucket', 'channel']) {
-    const sql = 'SELECT ' + keys + ', count() AS n, sum(amount) AS total, min(id) AS lo, max(id) AS hi FROM events WHERE id >= 0';
+  async function benchmark(keys, aggregates, label = keys) {
+    const sql = 'SELECT ' + keys + ', count() AS n, ' + aggregates + ' FROM events WHERE id >= 0';
     const suffix = ' GROUP BY ' + keys + ' ORDER BY ' + keys;
     // The modulo predicate forces row evaluation without changing the result.
     const reference = await engine.execute(sql + ' AND id % 1 = 0' + suffix);
@@ -37,8 +37,14 @@ try {
       assert.deepEqual(actual.rows, reference.rows);
       assert.deepEqual(actual.columnTypes, reference.columnTypes);
     }
-    console.log(keys, reference.rows.length, 'groups, median', Math.round(median(times)), 'ms');
+    console.log(label, reference.rows.length, 'groups, median', Math.round(median(times)), 'ms');
   }
+  for (const keys of ['region, bucket', 'region, bucket, channel', 'region', 'bucket', 'channel']) {
+    await benchmark(keys, 'sum(amount) AS total, min(id) AS lo, max(id) AS hi');
+  }
+  await benchmark('bucket', 'argMax(amount, id) AS latest', 'latest amount by bucket');
+  await benchmark('region, bucket', 'argMin(amount, id) AS earliest, argMax(amount, id) AS latest, ' +
+    'any(channel) AS a, anyLast(channel) AS b', 'value selection by region, bucket');
 } finally {
   await rm(root, { recursive: true, force: true });
 }

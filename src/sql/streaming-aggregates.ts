@@ -28,11 +28,12 @@ interface Accumulator {
   start(): void;
   add(group: number, row: ExpressionRow, rows: readonly ExpressionRow[]): void;
   addValue?(group: number, value: unknown): void;
+  addPair?(group: number, argument: unknown, by: unknown): void;
   result(group: number): unknown;
 }
 
 /** Row expressions and bound columns feed the same state in the same order. */
-function valueAccumulator(evaluate: Evaluator, state: Required<Omit<Accumulator, 'add'>>): Accumulator {
+function valueAccumulator(evaluate: Evaluator, state: Required<Pick<Accumulator, 'start' | 'addValue' | 'result'>>): Accumulator {
   return { ...state, add: (group, row, rows) => state.addValue(group, evaluate(row, rows)) };
 }
 
@@ -53,7 +54,7 @@ export interface StreamingAggregation {
 const PENDING = Symbol('pending');
 // Avoid a Map per row when the leading columns are nearly unique.
 const MAX_GROUP_PREFIXES = 4096;
-const COLUMN_AGGREGATES = new Set(['count', 'sum', 'avg', 'min', 'max', 'uniqexact']);
+const COLUMN_AGGREGATES = new Set(['count', 'sum', 'avg', 'min', 'max', 'uniqexact', 'any', 'anylast']);
 const CONDITIONAL_AGGREGATES = new Set(['countif', 'sumif', 'avgif', 'minif', 'maxif']);
 
 /** Totals are kept as numbers for as long as every integer in between is exact. */
@@ -101,9 +102,17 @@ export function createStreamingAggregation(
       }
       const inputs: Array<(group: number, index: number) => void> = [];
       for (const [i, call] of calls.entries()) {
-        const add = accumulators[i]!.addValue;
+        const { addValue: add, addPair } = accumulators[i]!;
+        const [arg, by] = call.arguments;
+        if (addPair !== undefined) {
+          if (arg?.kind !== 'identifier' || by?.kind !== 'identifier') return undefined;
+          const values = columns.get(arg.name);
+          const scores = columns.get(by.name);
+          if (values === undefined || scores === undefined) return undefined;
+          inputs.push((group, index) => addPair(group, values[index], scores[index]));
+          continue;
+        }
         if (add === undefined) return undefined;
-        const [arg] = call.arguments;
         if (call.name === 'count' && (arg === undefined || arg.kind === 'star')) {
           inputs.push((group) => add(group, 1));
         } else if (CONDITIONAL_AGGREGATES.has(call.name)) {
@@ -525,22 +534,25 @@ function isSmallValue({ kind, plain }: AggregateArgument): boolean {
 function anyOfLanes(value: Evaluator, last: boolean): Accumulator {
   const merged = last ? (state: unknown, other: unknown): unknown => other ?? state : (state: unknown, other: unknown): unknown => state ?? other;
   const states = new ByteKeyStates<unknown>(null, merged, merged);
-  return {
+  return valueAccumulator(value, {
     start: () => { states.start(); },
-    add: (group, row, rows) => { states.add(group, value(row, rows)); },
+    addValue: (group, item) => { states.add(group, item); },
     result: (group) => states.state(group),
-  };
+  });
 }
 
 function anyValue(value: Evaluator, type: DataType, nullable: boolean, last: boolean, context: StreamingContext): Accumulator {
   const chosen: unknown[] = [null];
   chosen.pop();
+  const addValue = (group: number, candidate: unknown) => {
+    if (candidate !== null && (last || chosen[group] === null)) chosen[group] = candidate;
+  };
   return {
     start: () => { chosen.push(null); },
+    addValue,
     add: (group, row, rows) => {
       if (!last && chosen[group] !== null) return;
-      const candidate = value(row, rows);
-      if (candidate !== null) chosen[group] = candidate;
+      addValue(group, value(row, rows));
     },
     result: (group) => chosen[group] ?? (nullable ? null : context.defaultValue(type)),
   };
@@ -580,18 +592,23 @@ function argumentAccumulator(call: AggregateCall, context: StreamingContext): Ac
   const chosen: unknown[] = [null];
   best.pop();
   chosen.pop();
+  const improves = (group: number, value: unknown) => value !== null && (best[group] === null || wins(value, best[group]));
+  const choose = (group: number, item: unknown, value: unknown) => {
+    if (item === null) return;
+    best[group] = value;
+    chosen[group] = item;
+  };
   return {
     start: () => {
       best.push(null);
       chosen.push(null);
     },
+    addPair: (group, item, value) => {
+      if (improves(group, value)) choose(group, item, value);
+    },
     add: (group, row, rows) => {
       const value = readBy(row, rows);
-      if (value === null || best[group] !== null && !wins(value, best[group])) return;
-      const item = readArgument(row, rows);
-      if (item === null) return;
-      best[group] = value;
-      chosen[group] = item;
+      if (improves(group, value)) choose(group, readArgument(row, rows), value);
     },
     result: (group) => best[group] !== null ? chosen[group] : nullable ? null : context.defaultValue(argumentType),
   };

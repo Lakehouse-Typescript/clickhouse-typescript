@@ -35,6 +35,71 @@ test('mixed column aggregates build only the first row of each group across bloc
   ]);
 });
 
+test('argMin, argMax, any and anyLast share state across column blocks and row fallback', () => {
+  const [k, v, score] = ['k', 'v', 'score'].map((name) => ({ kind: 'identifier', name }));
+  const calls = [
+    ...['argmin', 'argmax'].map((name) => ({ kind: 'function', name, arguments: [v, score] })),
+    ...['any', 'anylast'].map((name) => ({ kind: 'function', name, arguments: [v] })),
+  ];
+  const stream = createStreamingAggregation([k], calls, {
+    typeOf: (expr) => expr === k ? 'UInt32' : expr === score ? 'Nullable(UInt64)' : 'Nullable(String)',
+    evaluator: ({ name }) => (row) => row[name],
+  });
+  const built = [];
+  function scan(keys, values, scores) {
+    const columns = new Map([['k', keys], ['v', values], ['score', scores]]);
+    const add = stream.bindColumns(columns, (i) => {
+      built.push(keys[i]);
+      return { k: keys[i], v: values[i], score: scores[i] };
+    });
+    assert.equal(typeof add, 'function');
+    keys.forEach((_, i) => add(i));
+  }
+  const high = 2n ** 53n;
+  scan([1, 2, 1, 3], ['a', null, 'b', 'c'], [high, 1n, high + 1n, null]);
+  assert.equal(stream.bindColumns(new Map([['k', [1]], ['v', ['x']]]), assert.fail), undefined);
+  stream.add({ k: 1, v: 'low', score: 0n });
+  scan([1, 1, 1, 2], [null, 'tie', 'last', null], [high + 2n, high + 1n, null, null]);
+  assert.deepEqual(built, [1, 2, 3]);
+  assert.deepEqual(stream.finish().map(({ value }) => calls.map((_, i) => value(i))), [
+    ['low', 'b', 'a', 'last'],
+    [null, null, null, null],
+    [null, null, 'c', 'c'],
+  ]);
+});
+
+test('MergeTree value selection matches row evaluation across parts, byte keys and deletes', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'block-selection-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new MergeTreeStore(root, { mergeAfterParts: 100 });
+  await store.open();
+  const engine = new ClickHouseEngine(store);
+  await engine.execute('CREATE TABLE t (id UInt32, k UInt8, label Nullable(String), score Nullable(Int32)) ' +
+    'ENGINE=MergeTree ORDER BY id SETTINGS index_granularity=2');
+  async function compare() {
+    for (const grouped of [false, true]) {
+      const sql = 'SELECT ' + (grouped ? 'k, ' : '') +
+        'argMin(label, score) AS lo, argMax(label, score) AS hi, any(id) AS a, anyLast(id) AS b, ' +
+        'any(label) AS c, anyLast(label) AS d, count() AS n FROM t WHERE id > 0';
+      const suffix = grouped ? ' GROUP BY k ORDER BY k' : '';
+      const actual = await engine.execute(sql + suffix);
+      const reference = await engine.execute(sql + ' AND id % 1 = 0' + suffix);
+      assert.deepEqual(actual.rows, reference.rows);
+      assert.deepEqual(actual.columnTypes, reference.columnTypes);
+      assert.equal(actual.statistics.rowsRead, reference.statistics.rowsRead);
+      assert.equal(actual.statistics.bytesRead, reference.statistics.bytesRead);
+    }
+  }
+  await compare();
+  await engine.execute("INSERT INTO t VALUES (1,1,'a',3),(2,2,NULL,4),(3,1,'b',8),(4,2,'c',NULL)");
+  await engine.execute("INSERT INTO t VALUES (5,1,'d',8),(6,1,NULL,20),(7,1,'e',-2),(8,2,'f',4),(9,3,NULL,NULL)");
+  await compare();
+  await engine.execute('DELETE FROM t WHERE id IN (3, 7)');
+  await compare();
+  const computed = await engine.execute('SELECT argMax(label, score + 1) AS hi, argMin(id + 1, score) AS lo FROM t WHERE k = 1');
+  assert.deepEqual(computed.rows, [{ hi: 'd', lo: 2n }]);
+});
+
 test('column grouping materializes one row per distinct key across column and row batches', () => {
   const keys = ['region', 'channel'].map((name) => ({ kind: 'identifier', name }));
   const stream = createStreamingAggregation(keys, [{ kind: 'function', name: 'count', arguments: [] }], {

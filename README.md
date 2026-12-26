@@ -1143,6 +1143,16 @@ For queries such as `SELECT region, channel, sum(amount) FROM events GROUP BY re
 MergeTree can read grouping keys and aggregate inputs directly from columns.
 This builds one row per group, including groups with NULL keys.
 
+`argMin`, `argMax`, `any`, and `anyLast` use the same path when their inputs
+are columns. For example, this query finds the latest price for each product,
+skipping rows where the price or timestamp is NULL.
+
+```sql
+SELECT product_id, argMax(price, updated_at) AS latest_price
+FROM prices
+GROUP BY product_id;
+```
+
 `countIf`, `sumIf`, `avgIf`, `minIf`, and `maxIf` can also read directly from
 columns. For example, `SELECT region, sumIf(amount, status = 200) FROM events GROUP BY region`
 keeps every region even if none of its rows match. Conditions can use a

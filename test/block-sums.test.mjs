@@ -35,6 +35,128 @@ test('mixed column aggregates build only the first row of each group across bloc
   ]);
 });
 
+test('column grouping materializes one row per distinct key across column and row batches', () => {
+  const keys = ['region', 'channel'].map((name) => ({ kind: 'identifier', name }));
+  const stream = createStreamingAggregation(keys, [{ kind: 'function', name: 'count', arguments: [] }], {
+    typeOf: () => 'Nullable(String)',
+    evaluator: ({ name }) => (row) => row[name],
+    keyOf: (values) => JSON.stringify(values),
+  });
+  const materialized = [];
+  function scan(region, channel) {
+    const add = stream.bindColumns(new Map([['region', region], ['channel', channel]]), (i) => {
+      materialized.push([region[i], channel[i]]);
+      return { region: region[i], channel: channel[i] };
+    });
+    assert.equal(typeof add, 'function');
+    for (let i = 0; i < region.length; i++) add(i);
+  }
+  scan(['a', 'a:', 'a', null], [':b', 'b', ':b', '']);
+  assert.equal(stream.bindColumns(new Map([['region', ['a']]]), assert.fail), undefined);
+  stream.add({ region: 'a:', channel: 'b' });
+  stream.add({ region: '', channel: null });
+  scan([null, '', 'a', 'null'], ['', null, ':b', '']);
+  assert.deepEqual(materialized, [['a', ':b'], ['a:', 'b'], [null, ''], ['null', '']]);
+  assert.deepEqual(stream.finish().map(({ firstRow, value }) => [firstRow.region, firstRow.channel, value(0)]), [
+    ['a', ':b', 3n], ['a:', 'b', 2n], [null, '', 2n], ['', null, 2n], ['null', '', 1n],
+  ]);
+});
+
+test('MergeTree groups nullable and composite columns like row evaluation across parts and masks', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'block-keys-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new MergeTreeStore(root, { mergeAfterParts: 100 });
+  await store.open();
+  const engine = new ClickHouseEngine(store);
+  await engine.execute('CREATE TABLE t (id UInt32, region Nullable(String), channel LowCardinality(String), ' +
+    'k UInt64, v Nullable(Int32)) ENGINE=MergeTree ORDER BY id SETTINGS index_granularity=2');
+  await engine.execute("INSERT INTO t VALUES (1,'a',':b',9007199254740992,2),(2,'a:','b',9007199254740992,3)," +
+    "(3,NULL,'web',1,NULL),(4,'','web',1,4),(5,'a',':b',9007199254740993,-5)");
+  await engine.execute("INSERT INTO t VALUES (6,'a',':b',9007199254740992,7),(7,NULL,'web',1,NULL)," +
+    "(8,'東京','app',0,8),(9,'東京','app',0,9)");
+  async function compare(keys) {
+    const sql = 'SELECT ' + keys + ', count() AS n, sum(v) AS total, min(id) AS lo, max(id) AS hi FROM t WHERE id > 0';
+    const suffix = ' GROUP BY ' + keys + ' ORDER BY ' + keys;
+    const actual = await engine.execute(sql + suffix);
+    const reference = await engine.execute(sql + ' AND id % 1 = 0' + suffix);
+    assert.deepEqual(actual.rows, reference.rows, keys);
+    assert.deepEqual(actual.columnTypes, reference.columnTypes);
+    assert.equal(actual.statistics.rowsRead, reference.statistics.rowsRead);
+    assert.equal(actual.statistics.bytesRead, reference.statistics.bytesRead);
+    return actual.rows;
+  }
+  for (const keys of ['region', 'channel', 'region, channel', 'channel, k']) await compare(keys);
+  const groups = await compare('region, channel, k');
+  assert.equal(groups.length, 6);
+  assert.deepEqual(groups.find((r) => r.lo === 1), {
+    region: 'a', channel: ':b', k: 9007199254740992n, n: 2n, total: 9n, lo: 1, hi: 6,
+  });
+  assert.equal(groups.find((r) => r.region === null).total, null);
+  await engine.execute('DELETE FROM t WHERE id IN (1, 3, 5, 8)');
+  assert.equal((await compare('region, channel, k')).length, 5);
+});
+
+test('high-cardinality grouping keeps earlier groups when later keys use the encoded fallback', () => {
+  const keys = ['a', 'b', 'c'].map((name) => ({ kind: 'identifier', name }));
+  const stream = createStreamingAggregation(keys, [{ kind: 'function', name: 'count', arguments: [] }], {
+    typeOf: () => 'UInt32',
+    evaluator: ({ name }) => (row) => row[name],
+    keyOf: (values) => JSON.stringify(values),
+  });
+  const ids = Array.from({ length: 5000 }, (_, i) => i);
+  const columns = new Map([['a', ids], ['b', ids], ['c', ids]]);
+  const add = stream.bindColumns(columns, (i) => ({ a: i, b: i, c: i }));
+  for (const i of ids) add(i);
+  for (const i of ids) stream.add({ a: i, b: i, c: i });
+  for (const i of ids) add(i);
+  const groups = stream.finish();
+  assert.equal(groups.length, ids.length);
+  assert.ok(groups.every(({ firstRow, value }, i) => firstRow.a === i && value(0) === 3n));
+});
+
+test('column grouping distinguishes signed zeros, NaN payloads and byte strings by content', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'block-special-keys-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new MergeTreeStore(root);
+  await store.open();
+  const engine = new ClickHouseEngine(store);
+  await engine.execute('CREATE TABLE t (id UInt32, k Float64, label String) ENGINE=MergeTree ORDER BY id');
+  const nan = (payload) => {
+    const bytes = Buffer.alloc(8);
+    bytes.writeBigUInt64LE(0x7ff8000000000000n + payload);
+    return bytes.readDoubleLE();
+  };
+  await engine.executeNativeInsert('INSERT INTO t FORMAT Native', [
+    { id: 1, k: 0, label: Buffer.of(255) }, { id: 2, k: -0, label: Buffer.of(255) },
+    { id: 3, k: nan(1n), label: 'x' }, { id: 4, k: nan(2n), label: 'x' },
+    { id: 5, k: 0, label: Buffer.of(255) }, { id: 6, k: 0, label: Buffer.of(254) },
+  ]);
+  const groups = async (keys) => (await engine.execute(
+    'SELECT min(id) AS first, count() AS n FROM t GROUP BY ' + keys + ' ORDER BY first',
+  )).rows.map(({ first, n }) => [first, n]);
+  assert.deepEqual(await groups('k'), [[1, 3n], [2, 1n], [3, 1n], [4, 1n]]);
+  assert.deepEqual(await groups('label'), [[1, 3n], [3, 2n], [6, 1n]]);
+  assert.deepEqual(await groups('k, label'), [[1, 2n], [2, 1n], [3, 1n], [4, 1n], [6, 1n]]);
+});
+
+test('uniqExact keeps binary strings separate from text that spells their internal key', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'block-uniq-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new MergeTreeStore(root);
+  await store.open();
+  const engine = new ClickHouseEngine(store);
+  await engine.execute('CREATE TABLE t (id UInt32, k UInt8, s Nullable(String)) ENGINE=MergeTree ORDER BY id');
+  await engine.executeNativeInsert('INSERT INTO t FORMAT Native', [
+    { id: 1, k: 1, s: Buffer.of(255) }, { id: 2, k: 1, s: '\0bytes:ff' },
+    { id: 3, k: 1, s: Buffer.of(255) }, { id: 4, k: 2, s: null }, { id: 5, k: 2, s: '\0bytes:ff' },
+  ]);
+  for (const filter of ['', ' WHERE id % 1 = 0']) {
+    const sql = 'SELECT k, uniqExact(s) AS n FROM t' + filter + ' GROUP BY k ORDER BY k';
+    assert.deepEqual((await engine.execute(sql)).rows, [{ k: 1, n: 2n }, { k: 2, n: 1n }]);
+  }
+  assert.deepEqual((await engine.execute('SELECT uniqExact(s) AS n FROM t')).rows, [{ n: 2n }]);
+});
+
 test('MergeTree integer sums match row evaluation across parts, overflow and deletion masks', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'block-sums-'));
   t.after(() => rm(root, { recursive: true, force: true }));

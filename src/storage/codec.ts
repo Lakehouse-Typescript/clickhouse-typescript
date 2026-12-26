@@ -324,11 +324,13 @@ export function decodeColumn(
     }
     return result;
   }
-  const values: ColumnValue[] = [null];
+  const values = createFloatBitArray<ColumnValue>();
+  const native = storageFormat === 'native';
   let offset = 0;
-
   for (let row = 0; row < rows; row += 1) {
-    const decoded = decodeValue(valueType, decodedData, offset, storageFormat === 'native');
+    const decoded = base === 'String'
+      ? decodeString(decodedData, offset, native)
+      : decodeValue(valueType, decodedData, offset, native);
     values.push(nullMap !== undefined && nullMap[row] !== 0 ? null : decoded.value);
     offset = decoded.nextOffset;
   }
@@ -337,7 +339,7 @@ export function decodeColumn(
     throw new Error(`Column data has ${decodedData.byteLength - offset} trailing bytes`);
   }
 
-  return values.slice(1);
+  return values;
 }
 
 export function encodeNativeValue(type: DataType, value: ColumnValue): Buffer {
@@ -634,6 +636,17 @@ function encodeValue(type: DataType, value: ColumnValue, native = false): Buffer
   return buffer;
 }
 
+function decodeString(data: Buffer, offset: number, native: boolean): { value: string | Buffer; nextOffset: number } {
+  const { value: length, nextOffset: start } = native
+    ? decodeVarUInt(data, offset)
+    : { value: readUInt32(data, offset), nextOffset: offset + 4 };
+  assertAvailable(data, start, length);
+  const nextOffset = start + length;
+  if (length === 0) return { value: '', nextOffset };
+  const bytes = data.subarray(start, nextOffset);
+  return { value: isUtf8(bytes) ? bytes.toString('utf8') : Buffer.from(bytes), nextOffset };
+}
+
 function decodeValue(
   type: DataType,
   data: Buffer,
@@ -735,16 +748,7 @@ function decodeValue(
       nextOffset: decoded.nextOffset,
     };
   }
-  if (baseType === 'String') {
-    const lengthResult = native
-      ? decodeVarUInt(data, offset)
-      : { value: readUInt32(data, offset), nextOffset: offset + 4 };
-    const length = lengthResult.value;
-    const start = lengthResult.nextOffset;
-    assertAvailable(data, start, length);
-    const bytes = data.subarray(start, start + length);
-    return { value: isUtf8(bytes) ? bytes.toString('utf8') : Buffer.from(bytes), nextOffset: start + length };
-  }
+  if (baseType === 'String') return decodeString(data, offset, native);
 
   const width = FIXED_WIDTH[baseType];
   if (width === undefined) {
@@ -853,6 +857,8 @@ function encodeVarUInt(value: number): Buffer {
 }
 
 function decodeVarUInt(data: Buffer, offset: number): { readonly value: number; readonly nextOffset: number } {
+  const first = data[offset];
+  if (first !== undefined && first < 0x80) return { value: first, nextOffset: offset + 1 };
   let value = 0n;
   let shift = 0n;
   let nextOffset = offset;

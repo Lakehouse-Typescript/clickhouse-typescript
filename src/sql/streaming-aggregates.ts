@@ -2,7 +2,7 @@ import {
   aggregateIntegerLayout, aggregateIntegerValue, wrapAggregateInteger, type AggregateIntegerLayout,
 } from '../storage/aggregate-sum.js';
 import { decimalTypeInfo } from '../storage/decimal.js';
-import { mapPreservingFloatBits } from '../storage/float-bits.js';
+import { createFloatBitArray } from '../storage/float-bits.js';
 import { ByteKeyStates, FloatTotal } from '../storage/float-total.js';
 import { decimalToFloat64, wideIntegerToFloat64 } from '../storage/integer-to-float.js';
 import type { DataType } from '../storage/types.js';
@@ -51,6 +51,8 @@ export interface StreamingAggregation {
 }
 
 const PENDING = Symbol('pending');
+// Avoid a Map per row when the leading columns are nearly unique.
+const MAX_GROUP_PREFIXES = 4096;
 // Conditional calls also have accumulators, but reading their first argument would skip the condition.
 const COLUMN_AGGREGATES = new Set(['count', 'sum', 'avg', 'min', 'max', 'uniqexact']);
 
@@ -75,24 +77,27 @@ export function createStreamingAggregation(
     accumulators.push(createAccumulator(call, context, order) ?? overRows(call, groupRows ??= [], order !== 'block', context));
   }
   const firstRows: (ExpressionRow | undefined)[] = [];
-  const start = (row: ExpressionRow | undefined): number => {
+  const start = (row?: ExpressionRow): number => {
     firstRows.push(row);
     groupRows?.push([]);
     for (const accumulator of accumulators) accumulator.start();
     return firstRows.length - 1;
   };
-  const scalars = new Map<unknown, number>();
-  const groupOf = groupFinder(keys, context, start, scalars);
-  if (keys.length === 0) start(undefined);
+  const evaluators = keys.map((key) => context.evaluator(key));
+  // Reuse one tuple while preserving the bits of floating point keys.
+  const keyValues = createFloatBitArray<unknown>();
+  const root = new Map<unknown, number>();
+  const groupOf = groupFinder(root, context, start);
+  if (keys.length === 0) start();
   return {
     bindColumns(columns, rowAt) {
-      const key = keys[0];
-      if (keys.length > 1 || groupRows !== undefined) return undefined;
-      let groupKeys: readonly unknown[] | undefined;
-      if (key !== undefined) {
-        if (key.kind !== 'identifier' || !/^U?Int(8|16|32|64)$/.test(context.typeOf(key) ?? '')) return undefined;
-        groupKeys = columns.get(key.name);
-        if (groupKeys === undefined) return undefined;
+      if (groupRows !== undefined) return undefined;
+      const keyColumns: (readonly unknown[])[] = [];
+      for (const key of keys) {
+        if (key.kind !== 'identifier') return undefined;
+        const column = columns.get(key.name);
+        if (column === undefined) return undefined;
+        keyColumns.push(column);
       }
       const inputs: Array<(group: number, index: number) => void> = [];
       for (const [i, call] of calls.entries()) {
@@ -108,21 +113,29 @@ export function createStreamingAggregation(
           inputs.push((group, index) => add(group, values[index]));
         }
       }
+      // One integer key needs neither a tuple nor a per-value type check.
+      const integers = keys.length === 1 && /^U?Int(8|16|32|64)$/.test(context.typeOf(keys[0]!) ?? '')
+        ? keyColumns[0] : undefined;
       return (index) => {
         let group = 0;
-        if (groupKeys !== undefined) {
-          const value = groupKeys[index];
-          const found = scalars.get(value);
-          if (found === undefined) scalars.set(value, group = start(rowAt(index)));
+        if (integers !== undefined) {
+          const value = integers[index];
+          const found = root.get(value);
+          if (found === undefined) root.set(value, group = start(rowAt(index)));
           else group = found;
-        } else if (firstRows[0] === undefined) firstRows[0] = rowAt(index);
+        } else {
+          for (let i = 0; i < keyColumns.length; i += 1) keyValues[i] = keyColumns[i]![index];
+          group = groupOf(keyValues);
+          firstRows[group] ??= rowAt(index);
+        }
         for (let i = 0; i < inputs.length; i += 1) inputs[i]!(group, index);
       };
     },
     add(row) {
       const rows = [row];
-      const group = groupOf(row, rows);
-      if (firstRows[group] === undefined) firstRows[group] = row;
+      for (let i = 0; i < evaluators.length; i += 1) keyValues[i] = evaluators[i]!(row, rows);
+      const group = groupOf(keyValues);
+      firstRows[group] ??= row;
       groupRows?.[group]!.push(row);
       for (let index = 0; index < accumulators.length; index += 1) accumulators[index]!.add(group, row, rows);
     },
@@ -137,40 +150,45 @@ export function createStreamingAggregation(
   };
 }
 
+/**
+ * Rows and column blocks use the same index. Follow one map per shared prefix so that repeated
+ * tuples need no string encoding. The last map stores group numbers. Earlier maps store indexes
+ * into the list of maps. Once full, keep existing paths and encode all other tuples.
+ */
 function groupFinder(
-  keys: readonly Expression[], context: StreamingContext, start: (row: ExpressionRow) => number,
-  scalars: Map<unknown, number>,
-): (row: ExpressionRow, rows: readonly ExpressionRow[]) => number {
-  if (keys.length === 0) return () => 0;
-  const evaluators = keys.map((key) => context.evaluator(key));
-  const others = new Map<string, number>();
-  const find = <Key>(groups: Map<Key, number>, key: Key, row: ExpressionRow): number => {
+  root: Map<unknown, number>, context: StreamingContext, start: () => number,
+): (values: readonly unknown[]) => number {
+  const prefixes = [root];
+  const encoded = new Map<string, number>();
+  const find = <Key>(groups: Map<Key, number>, key: Key): number => {
     let group = groups.get(key);
-    if (group === undefined) groups.set(key, group = start(row));
+    if (group === undefined) groups.set(key, group = start());
     return group;
   };
-  if (evaluators.length === 1) {
-    const evaluate = evaluators[0]!;
-    return (row, rows) => {
-      const value = evaluate(row, rows);
-      return isPlainKey(value) ? find(scalars, value, row) : find(others, context.keyOf(mapPreservingFloatBits(evaluators, () => value)), row);
-    };
-  }
-  return (row, rows) => {
-    let text = '';
-    for (let index = 0; index < evaluators.length; index += 1) {
-      const value = evaluators[index]!(row, rows);
-      if (!isPlainKey(value)) return find(others, context.keyOf(mapPreservingFloatBits(evaluators, (evaluate) => evaluate(row, rows))), row);
-      text += typeof value === 'string' ? `s${value.length}:${value}` : `${typeof value === 'number' ? 'n' : typeof value === 'bigint' ? 'i' : 'b'}${String(value)};`;
+  return (values) => {
+    if (values.length === 0) return 0;
+    let groups = prefixes[0]!;
+    for (let i = 0; i < values.length; i += 1) {
+      const value = values[i];
+      if (!isPlainKey(value)) break;
+      if (i === values.length - 1) return find(groups, value);
+      let next = groups.get(value);
+      if (next === undefined) {
+        if (prefixes.length >= MAX_GROUP_PREFIXES) break;
+        next = prefixes.length;
+        groups.set(value, next);
+        prefixes.push(new Map());
+      }
+      groups = prefixes[next]!;
     }
-    return find(scalars, text, row);
+    return find(encoded, context.keyOf(values));
   };
 }
 
-/** NULL, bytes, NaN and -0 need the slower comparison. */
-function isPlainKey(value: unknown): value is string | number | bigint | boolean {
+/** Map compares bytes by identity and merges distinct NaN payloads and signed zeros. */
+function isPlainKey(value: unknown): boolean {
   if (typeof value === 'number') return value === value && !Object.is(value, -0);
-  return typeof value === 'string' || typeof value === 'bigint' || typeof value === 'boolean';
+  return value === null || typeof value === 'string' || typeof value === 'bigint' || typeof value === 'boolean';
 }
 
 /** `wide` stands for the numbers that are always bigint values, and `other` for types that are only counted or picked. */
@@ -510,14 +528,19 @@ function anyValue(value: Evaluator, type: DataType, nullable: boolean, last: boo
 
 function distinct(value: Evaluator): Accumulator {
   const sets: Set<unknown>[] = [];
+  // A String can contain any text prefix, including one used to tag encoded bytes.
+  const binary: Set<string>[] = [];
   return valueAccumulator(value, {
     start: () => { sets.push(new Set()); },
     addValue: (group, item) => {
       if (item === null) return;
-      // Bytes that are not text can never equal a string, so their own spelling keeps them apart.
-      sets[group]!.add(item instanceof Uint8Array ? `\0bytes:${Buffer.from(item).toString('hex')}` : item);
+      if (item instanceof Uint8Array) {
+        (binary[group] ??= new Set()).add(Buffer.from(item).toString('hex'));
+      } else {
+        sets[group]!.add(item);
+      }
     },
-    result: (group) => BigInt(sets[group]!.size),
+    result: (group) => BigInt(sets[group]!.size + (binary[group]?.size ?? 0)),
   });
 }
 

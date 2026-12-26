@@ -10,8 +10,8 @@ interface Entry<Row> {
 const RUN_LENGTH = 2_048;
 
 /**
- * Sorts rows by their keys and keeps the order of equal rows. Other queries get their turn in between. With `keep` only the
- * first rows of the result are returned, which needs no memory for the others.
+ * Sorts rows by their keys and keeps the order of equal rows. Other queries get their turn in between. With `keep`,
+ * the runs use O(keep + RUN_LENGTH) space even for an arbitrarily long input.
  */
 export async function sortByKeys<Row>(
   rows: readonly Row[],
@@ -29,26 +29,41 @@ export async function sortByKeys<Row>(
   };
   const limit = keep ?? rows.length;
   if (limit <= 0) return [];
-  const merge = async (left: readonly Entry<Row>[], right: readonly Entry<Row>[]): Promise<Entry<Row>[]> => {
-    const merged: Entry<Row>[] = [];
+  const append = (first: Entry<Row>[], second: Entry<Row>[]): Entry<Row>[] => {
+    if (first.length >= limit) return first;
+    return first.concat(first.length + second.length <= limit ? second : second.slice(0, limit - first.length));
+  };
+  const merge = async (left: Entry<Row>[], right: Entry<Row>[]): Promise<Entry<Row>[]> => {
+    // Runs from an ordered scan often do not overlap. Only reverse them on a strict
+    // inequality, since a tie at the boundary must keep the older row first.
+    if (compare(left[left.length - 1]!, right[0]!) <= 0) return append(left, right);
+    if (compare(right[right.length - 1]!, left[0]!) < 0) return append(right, left);
+    const merged = new Array<Entry<Row>>(Math.min(limit, left.length + right.length));
     let first = 0;
     let second = 0;
-    while (merged.length < limit && (first < left.length || second < right.length)) {
+    for (let index = 0; index < merged.length; index += 1) {
       const takeLeft = second >= right.length || first < left.length && compare(left[first]!, right[second]!) <= 0;
-      merged.push(takeLeft ? left[first++]! : right[second++]!);
+      merged[index] = takeLeft ? left[first++]! : right[second++]!;
       if (control.tick()) await control.pause();
     }
     return merged;
   };
 
-  let runs: Entry<Row>[][] = [];
+  const runs: Entry<Row>[][] = [];
   let run: Entry<Row>[] = [];
   let best: Entry<Row>[] = [];
   const finishRun = async (): Promise<void> => {
     if (run.length === 0) return;
     run.sort(compare);
-    if (keep === undefined) runs.push(run);
-    else best = await merge(best, run);
+    // Combine equal-sized runs first. Merging every small run directly into a large
+    // LIMIT would copy the entire prefix again for every RUN_LENGTH input rows.
+    while (runs.at(-1)?.length === run.length) run = await merge(runs.pop()!, run);
+    // With only a few runs, update the cutoff immediately to prune more incoming rows.
+    if (run.length < limit && limit > 4 * RUN_LENGTH) runs.push(run);
+    else {
+      if (run.length > limit) run.length = limit;
+      best = best.length === 0 ? run : await merge(best, run);
+    }
     run = [];
   };
   for (const row of rows) {
@@ -59,14 +74,11 @@ export async function sortByKeys<Row>(
     if (control.tick()) await control.pause();
   }
   await finishRun();
-  if (keep !== undefined) return best.map((entry) => entry.row);
-  while (runs.length > 1) {
-    const next: Entry<Row>[][] = [];
-    for (let index = 0; index < runs.length; index += 2) {
-      const second = runs[index + 1];
-      next.push(second === undefined ? runs[index]! : await merge(runs[index]!, second));
-    }
-    runs = next;
+  // The oldest run must stay on the left so equal keys retain input order.
+  let tail = runs.pop();
+  if (tail !== undefined) {
+    while (runs.length > 0) tail = await merge(runs.pop()!, tail);
+    best = best.length === 0 ? tail : await merge(best, tail);
   }
-  return (runs[0] ?? []).map((entry) => entry.row);
+  return best.map((entry) => entry.row);
 }

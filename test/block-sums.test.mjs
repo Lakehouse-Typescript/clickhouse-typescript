@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { ClickHouseEngine, MergeTreeStore } from '../dist/index.js';
+import { bindColumnPredicate } from '../dist/sql/compiled-expressions.js';
 import { parseExpression } from '../dist/sql/parser.js';
 import { createStreamingAggregation } from '../dist/sql/streaming-aggregates.js';
 
@@ -446,6 +447,30 @@ test('string and nullable conditions build one row per group, including groups w
   ]);
 });
 
+test('negated column predicates distinguish NULL from false and unordered floats', () => {
+  const types = { x: 'Nullable(Float64)', flag: 'Nullable(UInt8)' };
+  const columns = new Map([
+    ['x', [null, NaN, -Infinity, 0.5, 2.5, Infinity, -0]],
+    ['flag', [0, null, 1, 0, null, 2, 1]],
+  ]);
+  const bind = (sql) => bindColumnPredicate(parseExpression(sql), ({ name }) => types[name], columns);
+  for (const [sql, expected] of [
+    ['x BETWEEN 0.5 AND 2.5', [3, 4]],
+    ['x NOT BETWEEN 0.5 AND 2.5', [1, 2, 5, 6]],
+    ['NOT (x >= 0.5)', [1, 2, 6]],
+    ['NOT (x < 0.5 OR flag)', [3]],
+    ['NOT (x >= 1 AND flag)', [0, 1, 2, 3, 6]],
+    ['NOT (flag IS NULL)', [0, 2, 3, 5, 6]],
+    ['NOT (x NOT BETWEEN 0.5 AND 2.5)', [3, 4]],
+  ]) {
+    const matches = bind(sql);
+    assert.equal(typeof matches, 'function', sql);
+    assert.deepEqual([...columns.get('x').keys()].filter(matches), expected, sql);
+  }
+  assert.equal(bind('x BETWEEN NULL AND 2.5'), undefined);
+  assert.equal(bind('NOT (x > flag)'), undefined);
+});
+
 test('MergeTree WHERE and aggregate filters match row evaluation across parts and deletes', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'block-predicates-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -469,7 +494,8 @@ test('MergeTree WHERE and aggregate filters match row evaluation across parts an
     return actual.rows;
   }
   for (const filter of ["channel = 'web'", "label < '😀'", "label = '\\xFF'", 'v != 0', 'label IS NULL OR flag',
-    "v IS NOT NULL AND (channel <> 'app' OR label >= '😀')", "NOT (label = '😀')", "label = 'missing'"]) {
+    "v IS NOT NULL AND (channel <> 'app' OR label >= '😀')", "NOT (label = '😀')", "label = 'missing'",
+    'NOT (v BETWEEN 0 AND 3 OR flag)', 'v NOT BETWEEN 1 AND 3']) {
     await compare(filter);
   }
   await engine.execute('DELETE FROM t WHERE id IN (2, 3)');
@@ -679,7 +705,8 @@ test('mixed aggregates preserve floating point order, decimal totals and string 
     const sql = 'SELECT ' + (grouped ? 'k, ' : '') +
       'sum(x), avg(x), sum(y), avg(y), count(y), min(y), max(y), sum(d), avg(d), ' +
       'min(label), max(label), count(label), uniqExact(label), countIf(k), sumIf(x, k), ' +
-      'avgIf(y, id > 4), minIf(label, k = 1), maxIf(d, k = 2) FROM t WHERE id >= 0';
+      'avgIf(y, id > 4), minIf(label, k = 1), maxIf(d, k = 2), countIf(y NOT BETWEEN 0.125 AND 1), ' +
+      'sumIf(id, NOT (y > 0.5 OR label IS NULL)) FROM t WHERE id >= 0';
     const suffix = grouped ? ' GROUP BY k ORDER BY k' : '';
     const actual = await engine.execute(sql + suffix);
     const reference = await engine.execute(sql + ' AND id % 1 = 0' + suffix);

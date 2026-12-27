@@ -259,32 +259,45 @@ function compareText(operator: string): (a: string, b: string) => 0 | 1 | undefi
 }
 
 /**
- * WHERE and conditional aggregates only need to know whether a predicate is true.
- * NULL can therefore fail a test inside AND/OR, but NOT must stay on the row evaluator.
+ * WHERE and conditional aggregates need a match for TRUE, or for FALSE under NOT.
+ * Push negation down to the leaves so NULL matches neither, even in nested conditions.
  */
 export function bindColumnPredicate(
   expression: Expression, typeOf: (column: Extract<Expression, { kind: 'identifier' }>) => DataType | undefined,
-  columns: ReadonlyMap<string, readonly unknown[]>,
+  columns: ReadonlyMap<string, readonly unknown[]>, negated = false,
 ): ((index: number) => boolean) | undefined {
   if (expression.kind === 'identifier') {
     const type = plainType(typeOf(expression));
     if (type !== 'Bool' && type !== 'UInt8') return undefined;
     const flags = columns.get(expression.name);
-    return flags && ((i) => isTrue(flags[i]));
+    if (!flags) return undefined;
+    return negated ? (i) => flags[i] !== null && !isTrue(flags[i]) : (i) => isTrue(flags[i]);
+  }
+  if (expression.kind === 'unary' && expression.operator === 'NOT') {
+    return bindColumnPredicate(expression.operand, typeOf, columns, !negated);
   }
   if (expression.kind === 'unary' && expression.operand.kind === 'identifier' &&
       (expression.operator === 'IS NULL' || expression.operator === 'IS NOT NULL')) {
     const values = columns.get(expression.operand.name);
-    const expected = expression.operator === 'IS NULL';
+    const expected = (expression.operator === 'IS NULL') !== negated;
     return values && ((i) => isNull(values[i]) === expected);
   }
   if (expression.kind !== 'binary') return undefined;
   const { operator, left, right } = expression;
+  if (operator === 'BETWEEN' || operator === 'NOT BETWEEN') {
+    if (right.kind !== 'tuple' || right.elements.length !== 2) return undefined;
+    return bindColumnPredicate({
+      kind: 'binary', operator: 'AND',
+      left: { kind: 'binary', operator: '>=', left, right: right.elements[0]! },
+      right: { kind: 'binary', operator: '<=', left, right: right.elements[1]! },
+    }, typeOf, columns, negated !== (operator === 'NOT BETWEEN'));
+  }
   if (operator === 'AND' || operator === 'OR') {
-    const first = bindColumnPredicate(left, typeOf, columns);
-    const second = bindColumnPredicate(right, typeOf, columns);
+    const first = bindColumnPredicate(left, typeOf, columns, negated);
+    const second = bindColumnPredicate(right, typeOf, columns, negated);
     if (!first || !second) return undefined;
-    return operator === 'AND' ? (i) => first(i) && second(i) : (i) => first(i) || second(i);
+    const both = (operator === 'AND') !== negated;
+    return both ? (i) => first(i) && second(i) : (i) => first(i) || second(i);
   }
   if (!['=', '==', '!=', '<>', '<', '<=', '>', '>='].includes(operator) ||
       left.kind !== 'identifier' || right.kind !== 'literal' || right.dataType !== undefined) return undefined;
@@ -294,6 +307,7 @@ export function bindColumnPredicate(
   const type = scalarOf(columnType);
   const value = right.value;
   const test = compare(operator);
+  const expected = negated ? 0 : 1;
   if (type === 'string' && (typeof value === 'string' || value instanceof Uint8Array)) {
     const text = compareText(operator);
     const bytes = typeof value === 'string' ? Buffer.from(value) : value;
@@ -302,18 +316,19 @@ export function bindColumnPredicate(
       if (item === null) return false;
       if (typeof item === 'string' && typeof value === 'string') {
         const match = text(item, value);
-        if (match !== undefined) return match === 1;
+        if (match !== undefined) return match === expected;
       }
-      return test(Buffer.compare(typeof item === 'string' ? Buffer.from(item) : item, bytes), 0) === 1;
+      return test(Buffer.compare(typeof item === 'string' ? Buffer.from(item) : item, bytes), 0) === expected;
     };
   }
-  if (type !== 'small' && type !== 'big') return undefined;
-  if (typeof value !== 'bigint' && !(typeof value === 'number' && Number.isSafeInteger(value))) return undefined;
+  if (type !== 'small' && type !== 'big' && type !== 'float') return undefined;
+  if (typeof value !== 'bigint' && typeof value !== 'number') return undefined;
+  if (type !== 'float' && typeof value === 'number' && !Number.isSafeInteger(value)) return undefined;
   const limit = type === 'big' ? BigInt(value) : value;
-  if (!columnType.includes('Nullable(')) return (i) => test(values[i] as number | bigint, limit) === 1;
+  if (!columnType.includes('Nullable(')) return (i) => test(values[i] as number | bigint, limit) === expected;
   return (i) => {
     const item = values[i] as number | bigint | null;
-    return item !== null && test(item, limit) === 1;
+    return item !== null && test(item, limit) === expected;
   };
 }
 

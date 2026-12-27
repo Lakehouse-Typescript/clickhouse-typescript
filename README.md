@@ -26,6 +26,15 @@ curl --fail --show-error --data-binary 'SELECT sum(number) FROM numbers(10)' htt
 The result is `45`. The server also accepts Native TCP connections on port
 `9000`. See [Development](#development) for the port and data directory settings.
 
+To inspect individual rows, ask the server for a bounded result in
+`JSONEachRow` format. This prints three lines with `number` values 0, 1 and 2.
+
+```sh
+curl --fail --show-error --data-binary \
+  'SELECT number FROM numbers(10) ORDER BY number LIMIT 3 FORMAT JSONEachRow' \
+  http://127.0.0.1:8123/
+```
+
 <details>
 <summary>Contents</summary>
 

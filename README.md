@@ -9,15 +9,22 @@ Node.js 22.15+ · [`npm install clickhouse-typescript`][lh-pkg] ·
 
 ## Quick start
 
-Use Node.js 22.15 or later to build and start the local server.
+Use Node.js 22.15 or later in a source checkout.
 
 ```sh
-npm install
+npm ci
 npm run build
 npm start
 ```
 
-The HTTP and Native TCP endpoints are described in [Development](#development).
+In a second terminal, sum the integers from 0 through 9 over HTTP.
+
+```sh
+curl --fail --show-error --data-binary 'SELECT sum(number) FROM numbers(10)' http://127.0.0.1:8123/
+```
+
+The result is `45`. The server also accepts Native TCP connections on port
+`9000`. See [Development](#development) for the port and data directory settings.
 
 <details>
 <summary>Contents</summary>
@@ -44,7 +51,7 @@ The HTTP and Native TCP endpoints are described in [Development](#development).
   - [Standalone MergeTree tables](#standalone-mergetree-tables)
   - [Repeated inserts](#repeated-inserts)
   - [Address and identity types](#address-and-identity-types)
-  - [Fixed-width byte strings](#fixed-width-byte-strings)
+  - [Strings and fixed-width byte strings](#strings-and-fixed-width-byte-strings)
   - [Enum types](#enum-types)
   - [Table TTL](#table-ttl)
   - [Views](#views)

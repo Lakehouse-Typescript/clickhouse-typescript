@@ -3736,11 +3736,14 @@ export class MergeTreeStore {
   private async checkPartCount(database: string, table: string, activeParts: readonly string[], limit = Infinity): Promise<void> {
     if (activeParts.length < limit) return;
     const counts = new Map<string, number>();
+    const directory = this.tablePath(database, table);
+    let most = 0;
     for (const name of activeParts) {
-      const { partitionId } = await this.partMetadataAt(join(this.tablePath(database, table), name, 'part.json'), name);
-      counts.set(partitionId, (counts.get(partitionId) ?? 0) + 1);
+      const { partitionId } = await this.partMetadataAt(join(directory, name, 'part.json'), name);
+      const count = (counts.get(partitionId) ?? 0) + 1;
+      counts.set(partitionId, count);
+      most = Math.max(most, count);
     }
-    const most = Math.max(...counts.values());
     if (most >= limit) {
       throw new ClickHouseError('TOO_MANY_PARTS',
         `Too many parts (${most}) in table '${database}.${table}'. Merges are processing significantly slower than inserts`);

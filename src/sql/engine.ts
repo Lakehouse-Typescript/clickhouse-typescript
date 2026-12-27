@@ -8272,9 +8272,9 @@ export class ClickHouseEngine {
       }
     } else {
       const source = sources[0]!;
-      const columnStream = !hasArrayJoin && sources.length === 1 && source.engine === 'MergeTree' &&
-        !source.final && source.sample === undefined && !expressionSettings.getStore()?.trackSourceRows
-        ? aggregation?.stream ?? scanSort : undefined;
+      const canFilterColumns = !hasArrayJoin && sources.length === 1 && source.engine === 'MergeTree' &&
+        !source.final && source.sample === undefined && !expressionSettings.getStore()?.trackSourceRows;
+      const columnStream = canFilterColumns ? aggregation?.stream ?? scanSort : undefined;
       if (simpleGlobalAggregates && !hidesEmptyResult && !countsGroupedRows && sources.length === 1 && source.engine === 'MergeTree' &&
           !source.final && source.sample === undefined && statement.where === undefined &&
           statement.prewhere === undefined && statement.limit === undefined && statement.offset === undefined) {
@@ -8298,18 +8298,21 @@ export class ClickHouseEngine {
       const partition = hasArrayJoin ? undefined : partitionReadCondition(
         [statement.prewhere, statement.where].filter((filter): filter is Expression => filter !== undefined), source,
       );
-      const earlyReadFilter: EarlyReadFilter | undefined = statement.prewhere === undefined
+      const prewhere = statement.prewhere;
+      const earlyReadFilter: EarlyReadFilter | undefined = prewhere === undefined
         ? undefined
         : {
-            columns: expressionColumnNames(statement.prewhere, baseSourceTypes).filter((name) =>
+            columns: expressionColumnNames(prewhere, baseSourceTypes).filter((name) =>
               !source.columns.some((column) => column.virtual && column.name === name && isConstantVirtualColumn(name))),
+            bindColumns: (columns) => canFilterColumns
+              ? bindColumnPredicate(prewhere, (column) => baseSourceTypes.get(column.name), columns) : undefined,
             test: (sourceRow) => {
               const materialized = materializeJoinedRow(
                 { sourceRows: [sourceRow], usingValues: {} },
                 sources,
                 usingNames,
               );
-              return truthy(evaluate(statement.prewhere!, materialized, [materialized], sourceTypes));
+              return truthy(evaluate(prewhere, materialized, [materialized], sourceTypes));
             },
           };
       const maxPartitions = Number(joinSettings?.get('max_partitions_to_read') ?? 0);
@@ -8352,8 +8355,9 @@ export class ClickHouseEngine {
           }
           return materialized;
         };
-        const filter = columnStream && statement.where
+        const filter = canFilterColumns && statement.where
           ? bindColumnPredicate(statement.where, (column) => baseSourceTypes.get(column.name), block.columns) : undefined;
+        const rowFilter = filter || hasArrayJoin ? undefined : statement.where;
         const add: ((index: number) => void | Promise<void>) | undefined = !statement.where || filter
           ? columnStream?.bindColumns(block.columns, rowAt) : undefined;
         for (let rowIndex = 0; rowIndex < block.rowCount; rowIndex += 1) {
@@ -8368,10 +8372,12 @@ export class ClickHouseEngine {
             }
             continue;
           }
+          // Even projections and computed aggregates only need rows that passed WHERE.
+          if (filter && !filter(rowIndex)) continue;
           const materialized = rowAt(rowIndex);
           if (!matchesSample(source.sample, materialized)) continue;
           markRangeSourceRow(materialized);
-          if (hasArrayJoin || statement.where === undefined || truthy(evaluate(statement.where, materialized, [materialized], baseSourceTypes))) {
+          if (rowFilter === undefined || truthy(evaluate(rowFilter, materialized, [materialized], baseSourceTypes))) {
             const pending = collect(materialized);
             if (pending) await pending;
             if (canStopAfterLimit && collectedRows() >= inputRowLimit!) break scanLoop;

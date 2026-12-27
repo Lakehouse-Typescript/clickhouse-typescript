@@ -1204,14 +1204,19 @@ FROM events
 GROUP BY region;
 ```
 
-For these aggregates, `WHERE` and aggregate conditions can read `Bool` and
-`UInt8` flags, test `IS NULL` and `IS NOT NULL`, or compare integer and
-`String` columns with matching literals. This includes nullable columns and
-conditions joined by `AND` or `OR`. A comparison with a NULL value never
-matches, even with `!=`. Other expressions use the row evaluator.
+On direct MergeTree scans, `PREWHERE` and `WHERE` can filter columns before
+building rows, even for projections and computed aggregates. They can test
+Boolean and numeric flags, check `IS NULL` and `IS NOT NULL`, or compare
+integer, floating-point and `String` columns with matching literals. This
+includes `BETWEEN`, `NOT BETWEEN` and conditions joined by `AND` or `OR`.
+NULL inputs never match a comparison, even with `!=` or `NOT BETWEEN`.
+The conditional aggregates above use the same comparisons. Other expressions
+use the row evaluator.
 
 After `npm run build`, run `node scripts/benchmark-group-by.mjs 500000` to
 compare results with row evaluation and time five runs after two warmups.
+Run `node scripts/benchmark-filters.mjs 1000000` to check filtered results
+and read statistics and time seven runs after two warmups.
 
 MergeTree skipping indexes support columns, deterministic expressions, and tuple
 components. Array indexes also accelerate `has` predicates. Set indexes support

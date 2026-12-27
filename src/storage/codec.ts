@@ -223,14 +223,9 @@ const BIGINT_WRITERS: Partial<Record<BaseDataType, (data: Buffer, value: bigint,
 const NUMBER_READERS: Partial<Record<BaseDataType, (data: Buffer, offset: number) => number>> = {
   UInt8: (data, offset) => data.readUInt8(offset),
   UInt16: (data, offset) => data.readUInt16LE(offset),
-  UInt32: (data, offset) => data.readUInt32LE(offset),
   Int8: (data, offset) => data.readInt8(offset),
   Int16: (data, offset) => data.readInt16LE(offset),
-  Int32: (data, offset) => data.readInt32LE(offset),
   Date: (data, offset) => data.readUInt16LE(offset),
-  Date32: (data, offset) => data.readInt32LE(offset),
-  DateTime: (data, offset) => data.readUInt32LE(offset),
-  Time: (data, offset) => data.readInt32LE(offset),
   Float64: (data, offset) => data.readDoubleLE(offset),
 };
 
@@ -302,8 +297,10 @@ export function decodeColumn(
   const base = isScalarDataType(valueType) ? baseDataType(valueType) : undefined;
   const width = base === undefined ? undefined : FIXED_WIDTH[base];
   const read = base === undefined ? undefined : NUMBER_READERS[base];
+  const unsigned32 = base === 'UInt32' || base === 'DateTime';
+  const integer32 = unsigned32 || base === 'Int32' || base === 'Date32' || base === 'Time';
   const bigint = base === 'UInt64' || base === 'Int64' || base === 'DateTime64' || base === 'Time64';
-  if (width !== undefined && (read !== undefined || bigint)) {
+  if (width !== undefined && (read !== undefined || integer32 || bigint)) {
     if (decodedData.byteLength < rows * width) throw new Error('Column data ended before the value was complete');
     if (decodedData.byteLength > rows * width) {
       throw new Error(`Column data has ${decodedData.byteLength - rows * width} trailing bytes`);
@@ -313,6 +310,13 @@ export function decodeColumn(
     if (read === undefined) {
       // Native granules need not be aligned. Keep the buffer's byte offset and explicit little-endian order.
       const view = new DataView(decodedData.buffer, decodedData.byteOffset, decodedData.byteLength);
+      if (integer32) {
+        for (let row = 0; row < rows; row += 1) {
+          if (nullMap !== undefined && nullMap[row] !== 0) continue;
+          result[row] = unsigned32 ? view.getUint32(row * 4, true) : view.getInt32(row * 4, true);
+        }
+        return result;
+      }
       for (let row = 0; row < rows; row += 1) {
         if (nullMap !== undefined && nullMap[row] !== 0) continue;
         result[row] = base === 'UInt64' ? view.getBigUint64(row * 8, true) : view.getBigInt64(row * 8, true);

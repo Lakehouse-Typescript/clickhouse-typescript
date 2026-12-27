@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { ClickHouseEngine, MergeTreeStore } from '../dist/index.js';
+import { bindColumnPredicate } from '../dist/sql/compiled-expressions.js';
 import { parseExpression } from '../dist/sql/parser.js';
 import { createStreamingAggregation } from '../dist/sql/streaming-aggregates.js';
 import { queryText, withEngine } from './helpers/sql-cases.mjs';
@@ -466,6 +467,59 @@ test('string and nullable conditions build one row per group, including groups w
   ]);
 });
 
+test('bound ranges keep NULL out of both results and compare floats and wide integers without rounding', () => {
+  const types = { x: 'Nullable(Float64)', u: 'Nullable(UInt64)' };
+  const columns = new Map([
+    ['x', [null, -Infinity, -0, 0.25, 1.5, 1.75, Infinity, NaN]],
+    ['u', [null, 0n, 9007199254740992n, 9007199254740993n, 9007199254740994n]],
+  ]);
+  const bind = (sql) => bindColumnPredicate(parseExpression(sql), ({ name }) => types[name], columns);
+  function matches(column, condition = '') {
+    const sql = column + condition;
+    const filter = bind(sql);
+    assert.equal(typeof filter, 'function', sql);
+    return columns.get(column).map((_, i) => i).filter(filter);
+  }
+  assert.deepEqual(matches('x', ' BETWEEN 0.25 AND 1.5'), [3, 4]);
+  assert.deepEqual(matches('x', ' NOT BETWEEN 0.25 AND 1.5'), [1, 2, 5, 6, 7]);
+  assert.deepEqual(matches('x', ' != 0'), [1, 3, 4, 5, 6, 7]);
+  assert.deepEqual(matches('x'), [1, 3, 4, 5, 6, 7]);
+  assert.deepEqual(matches('u', ' BETWEEN 9007199254740993 AND 9007199254740994'), [3, 4]);
+  assert.deepEqual(matches('u'), [2, 3, 4]);
+  assert.equal(bind('x NOT BETWEEN NULL AND 1'), undefined);
+  assert.equal(bind('x BETWEEN 1 AND u'), undefined);
+});
+
+test('MergeTree PREWHERE skips rejected granules and preserves WHERE, projections and computed totals', async () => withEngine(async (engine) => {
+  await engine.execute('CREATE TABLE t (id UInt32, label Nullable(String), price Nullable(Float64)) ' +
+    'ENGINE=MergeTree ORDER BY id SETTINGS index_granularity=3');
+  await engine.execute("INSERT INTO t VALUES (1,'app',2),(2,'app',3),(3,'app',4),(4,'web',1.5),(5,NULL,2),(6,'web',NULL)");
+  await engine.execute("INSERT INTO t VALUES (7,'web',3.5),(8,'web',4),(9,'web',2),(10,NULL,1)");
+  const from = " FROM t PREWHERE (label = 'web' OR label IS NULL)";
+  const where = ' WHERE price BETWEEN 1.5 AND 3.5';
+  async function compare(select) {
+    const actual = await engine.execute(select + from + where);
+    // Force row evaluation in both clauses without reading any extra columns.
+    const reference = await engine.execute(select + from + " AND length(ifNull(label, '')) >= 0" + where + ' AND id % 1 = 0');
+    assert.deepEqual(actual.rows, reference.rows);
+    assert.deepEqual(actual.columnTypes, reference.columnTypes);
+    assert.deepEqual(actual.statistics, reference.statistics);
+    return actual.rows;
+  }
+  const totals = 'SELECT sum(id + 1) AS total, countIf(price >= 2.5) AS n';
+  assert.deepEqual((await compare('SELECT id, price')).map((row) => row.id), [4, 5, 7, 9]);
+  assert.deepEqual(await compare(totals), [{ total: 29n, n: 1n }]);
+  const empty = await engine.execute("SELECT id, price FROM t PREWHERE label = 'missing'");
+  const full = await engine.execute("SELECT id, price FROM t WHERE label = 'missing'");
+  assert.deepEqual(empty.rows, []);
+  assert.equal(empty.statistics.rowsRead, 10);
+  assert.ok(empty.statistics.bytesRead < full.statistics.bytesRead);
+  await engine.execute('DELETE FROM t WHERE id IN (4, 9)');
+  assert.deepEqual((await compare('SELECT id, price')).map((row) => row.id), [5, 7]);
+  assert.deepEqual(await compare(totals), [{ total: 14n, n: 1n }]);
+  assert.deepEqual((await engine.execute('SELECT id' + from + where + ' LIMIT 1 OFFSET 1')).rows, [{ id: 7 }]);
+}));
+
 test('MergeTree WHERE and aggregate filters match row evaluation across parts and deletes', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'block-predicates-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -633,6 +687,8 @@ test('sums resolve default expressions for parts written before a column was add
   await engine.execute('INSERT INTO events VALUES (3,10)');
   const result = await engine.execute('SELECT count() AS n, sum(amount) AS total FROM events');
   assert.deepEqual(result.rows, [{ n: 3n, total: 15n }]);
+  assert.deepEqual((await engine.execute('SELECT id FROM events PREWHERE amount >= 3 ORDER BY id')).rows,
+    [{ id: 2n }, { id: 3n }]);
 });
 
 test('column aggregates match row evaluation across filtered groups, nulls and overflow', async (t) => {
@@ -733,6 +789,17 @@ test('physical offsets remain available after scanning full and partially masked
   await engine.execute('DELETE FROM t WHERE id IN (0,1,2,4,8)');
   assert.deepEqual(await offsets(), [[3, 5], [6, 7], [9, 10]]);
   assert.deepEqual(await offsets({ columns: ['id'], test: ({ id }) => id % 2n === 1n }), [[3, 5], [7], [9]]);
+  const tested = [];
+  assert.deepEqual(await offsets({
+    columns: ['id'],
+    test: () => assert.fail('unexpected row evaluation'),
+    bindColumns: (columns) => (index) => {
+      const id = columns.get('id')[index];
+      tested.push(id);
+      return id % 2n === 1n;
+    },
+  }), [[3, 5], [7], [9]]);
+  assert.deepEqual(tested, [3n, 5n, 6n, 7n, 9n, 10n]);
   await engine.execute('DELETE FROM t WHERE id IN (3,9)');
   assert.deepEqual(await offsets(), [[5], [6, 7], [10]]);
 });

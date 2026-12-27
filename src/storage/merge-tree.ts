@@ -451,6 +451,8 @@ interface MemoryChunk {
 export interface EarlyReadFilter {
   readonly columns: readonly string[];
   readonly test: (row: Readonly<Record<string, ColumnValue>>) => boolean;
+  /** Test physical indexes in a decoded granule, or return undefined to use the row test. */
+  readonly bindColumns?: (columns: ColumnBlock['columns']) => ((index: number) => boolean) | undefined;
 }
 
 export interface DefaultColumnResolver {
@@ -4367,18 +4369,19 @@ export class MergeTreeStore {
               continue;
             }
             if (earlyReadFilter !== undefined) {
-              const earlyColumns = new Map<string, readonly ColumnValue[]>();
               const earlyPhysical = earlyReadFilter.columns.filter((name) => !virtualNames.has(name as PartVirtualColumn));
               const earlyReadColumns = this.defaultColumnResolver?.columnsToRead(
                 columns,
                 earlyPhysical,
               ) ?? earlyPhysical;
               for (const name of earlyReadColumns) {
-                earlyColumns.set(name, await readGranuleColumn(name));
+                decoded.set(name, await readGranuleColumn(name));
               }
-              rowIndexes = (rowIndexes ?? consecutiveOffsets(0, rowCount)).filter((rowIndex) => {
+              // Missing defaults, aliases and virtual columns need the same resolution as the output rows.
+              const bound = direct ? earlyReadFilter.bindColumns?.(decoded) : undefined;
+              rowIndexes = filterOffsets(rowCount, rowIndexes, bound ?? ((rowIndex) => {
                 const row: Record<string, ColumnValue> = {};
-                for (const [name, values] of earlyColumns) {
+                for (const [name, values] of decoded) {
                   const value = values[rowIndex];
                   if (value === undefined) {
                     throw new Error(`Part ${part.name} granule ${granule} is missing ${name} row ${rowIndex}`);
@@ -4395,12 +4398,11 @@ export class MergeTreeStore {
                 }
                 this.defaultColumnResolver?.resolve(columns, row, missingColumns);
                 return earlyReadFilter.test(row);
-              });
-              if (rowIndexes.length === 0) {
+              }));
+              if (rowIndexes?.length === 0) {
                 onScan?.(rowCount, bytesRead);
                 continue;
               }
-              for (const [name, values] of earlyColumns) decoded.set(name, values);
             }
             for (const name of selected) {
               if (decoded.has(name)) continue;
@@ -9202,6 +9204,17 @@ function consecutiveOffsets(start: number, count: number): number[] {
   const offsets = new Array<number>(count);
   for (let i = 0; i < count; i += 1) offsets[i] = start + i;
   return offsets;
+}
+
+/** Keep the implicit whole granule until the first rejection. Masked rows are never tested. */
+function filterOffsets(count: number, offsets: number[] | undefined, matches: (index: number) => boolean): number[] | undefined {
+  if (offsets !== undefined) return offsets.filter(matches);
+  let selected: number[] | undefined;
+  for (let i = 0; i < count; i += 1) {
+    if (matches(i)) selected?.push(i);
+    else selected ??= consecutiveOffsets(0, i);
+  }
+  return selected;
 }
 
 function isRowMasked(mask: Buffer | undefined, rowOffset: number): boolean {

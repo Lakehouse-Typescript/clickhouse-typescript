@@ -259,7 +259,7 @@ function compareText(operator: string): (a: string, b: string) => 0 | 1 | undefi
 }
 
 /**
- * WHERE and conditional aggregates only need to know whether a predicate is true.
+ * PREWHERE, WHERE and conditional aggregates only need to know whether a predicate is true.
  * NULL can therefore fail a test inside AND/OR, but NOT must stay on the row evaluator.
  */
 export function bindColumnPredicate(
@@ -267,8 +267,8 @@ export function bindColumnPredicate(
   columns: ReadonlyMap<string, readonly unknown[]>,
 ): ((index: number) => boolean) | undefined {
   if (expression.kind === 'identifier') {
-    const type = plainType(typeOf(expression));
-    if (type !== 'Bool' && type !== 'UInt8') return undefined;
+    const type = scalarOf(typeOf(expression));
+    if (type !== 'bool' && type !== 'small' && type !== 'big' && type !== 'float') return undefined;
     const flags = columns.get(expression.name);
     return flags && ((i) => isTrue(flags[i]));
   }
@@ -285,6 +285,15 @@ export function bindColumnPredicate(
     const second = bindColumnPredicate(right, typeOf, columns);
     if (!first || !second) return undefined;
     return operator === 'AND' ? (i) => first(i) && second(i) : (i) => first(i) || second(i);
+  }
+  if (operator === 'BETWEEN' || operator === 'NOT BETWEEN') {
+    if (left.kind !== 'identifier' || right.kind !== 'tuple' || right.elements.length !== 2) return undefined;
+    const values = columns.get(left.name);
+    const lower = bindColumnPredicate({ kind: 'binary', operator: '>=', left, right: right.elements[0]! }, typeOf, columns);
+    const upper = bindColumnPredicate({ kind: 'binary', operator: '<=', left, right: right.elements[1]! }, typeOf, columns);
+    if (!values || !lower || !upper) return undefined;
+    // Both bounds are non-null literals. Negating the range must still reject NULL inputs.
+    return operator === 'BETWEEN' ? (i) => lower(i) && upper(i) : (i) => values[i] !== null && !(lower(i) && upper(i));
   }
   if (!['=', '==', '!=', '<>', '<', '<=', '>', '>='].includes(operator) ||
       left.kind !== 'identifier' || right.kind !== 'literal' || right.dataType !== undefined) return undefined;
@@ -307,8 +316,10 @@ export function bindColumnPredicate(
       return test(Buffer.compare(typeof item === 'string' ? Buffer.from(item) : item, bytes), 0) === 1;
     };
   }
-  if (type !== 'small' && type !== 'big') return undefined;
-  if (typeof value !== 'bigint' && !(typeof value === 'number' && Number.isSafeInteger(value))) return undefined;
+  if (type !== 'small' && type !== 'big' && type !== 'float') return undefined;
+  if (type === 'float') {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  } else if (typeof value !== 'bigint' && !(typeof value === 'number' && Number.isSafeInteger(value))) return undefined;
   const limit = type === 'big' ? BigInt(value) : value;
   if (!columnType.includes('Nullable(')) return (i) => test(values[i] as number | bigint, limit) === 1;
   return (i) => {

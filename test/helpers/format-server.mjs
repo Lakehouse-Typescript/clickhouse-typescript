@@ -13,11 +13,11 @@ export async function withFormatServer(run) {
   const server = createHttpServer(engine);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const agent = new http.Agent({ keepAlive: true });
-  const request = (sql, settings = {}, data = undefined) => new Promise((resolve, reject) => {
+  const request = (sql, settings = {}, data = undefined, headers = {}) => new Promise((resolve, reject) => {
     const url = new URL(`http://127.0.0.1:${server.address().port}/`);
     for (const [name, value] of Object.entries(settings)) url.searchParams.set(name, value);
     if (data !== undefined) url.searchParams.set('query', sql);
-    const outgoing = http.request(url, { method: 'POST', agent }, (response) => {
+    const outgoing = http.request(url, { method: 'POST', agent, headers }, (response) => {
       const chunks = [];
       response.on('data', (chunk) => chunks.push(chunk));
       response.on('end', () => {

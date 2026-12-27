@@ -138,3 +138,11 @@ test('JSON functions agree with the ClickHouse reference', { skip: !binary }, as
     }
   });
 });
+
+test('JSONPath wildcards handle large arrays and preserve the order of nested matches', async () => {
+  const { evaluateSqlJsonPath } = await import('../dist/sql/json-path.js');
+  const data = '[{},[0],42,' + '1,'.repeat(150_000) + '2]';
+  assert.deepEqual(evaluateSqlJsonPath('json_value', data, ['$[*]', '$[150003]'], false, false), ['42', '2']);
+  assert.equal(evaluateSqlJsonPath('json_exists', data, '$[*]', false, false), 1);
+  assert.equal(evaluateSqlJsonPath('json_query', '[[1,2],[3,4]]', '$[*][1,0]', false, false), '[2, 1, 4, 3]');
+});

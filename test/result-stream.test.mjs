@@ -173,3 +173,22 @@ test('command, buffered and streamed results identify where to read rows', () =>
   assert.equal(tail.rowsStreamed, 30);
   assert.equal(tail.rows.length, 5);
 }));
+
+test('compressed streams deliver late errors and stop when clients disconnect', () => withEngine(async ({ engine, send }) => {
+  const { gunzipSync, inflateSync } = await import('node:zlib');
+  const { decodeCompressedBlocks } = await import('../dist/protocol/compressed-block.js');
+  const options = { path: '/?compression=gzip&compress=1', headers: { 'Accept-Encoding': 'deflate' } };
+  const failed = await send('SELECT number, throwIf(number = 100000) FROM numbers(150000)', options);
+  assert.equal(failed.status, 200);
+  assert.equal(failed.complete, false);
+  const text = gunzipSync(decodeCompressedBlocks(inflateSync(failed.body), 2_000_000)).toString();
+  assert.ok(text.includes('\r\n__exception__\r\n' + failed.headers['x-clickhouse-exception-tag'] + '\r\nCode: 395'));
+  const stopped = await send('SELECT number FROM system.numbers', { ...options, enough: 8192 });
+  assert.equal(stopped.complete, false);
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const { rows } = await engine.execute("SELECT count() AS c FROM system.processes WHERE query LIKE '%system.numbers'");
+    if (Number(rows[0].c) === 0) return;
+    await new Promise((resolve) => { setTimeout(resolve, 20); });
+  }
+  assert.fail('the disconnected query is still running');
+}));

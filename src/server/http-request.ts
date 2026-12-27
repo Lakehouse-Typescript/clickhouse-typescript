@@ -29,13 +29,12 @@ export async function readHttpInput(request: IncomingMessage, url: URL, maxBytes
   const parameters = new URLSearchParams(url.searchParams);
   const contentType = request.headers['content-type'];
   let body = request.method === 'POST' ? await readBody(request, maxBytes) : Buffer.alloc(0);
+  body = decompressContent(body, request.headers['content-encoding'], maxBytes);
+  if (isEnabled(parameters.get('decompress'))) body = decodeCompressedBlocks(body, maxBytes);
   let files: readonly HttpFile[] = [];
   if (contentType !== undefined && /^multipart\/form-data\b/i.test(contentType)) {
     files = readForm(body, contentType, parameters);
     body = Buffer.alloc(0);
-  } else {
-    body = decompressContent(body, request.headers['content-encoding'], maxBytes);
-    if (isEnabled(parameters.get('decompress'))) body = decodeCompressedBlocks(body, maxBytes);
   }
   const query = parameters.get('query');
   const text = query === null ? body : body.byteLength === 0 ? Buffer.from(query) : Buffer.concat([Buffer.from(`${query}\n`), body]);
@@ -58,19 +57,31 @@ async function readBody(request: IncomingMessage, maxBytes: number): Promise<Buf
   return Buffer.concat(chunks, size);
 }
 
+/** A delimiter occupies a complete line. The same bytes inside a file belong to the file. */
+function boundaryLine(body: Buffer, delimiter: Buffer, from: number): { start: number; end: number; last: boolean } {
+  for (let start = body.indexOf(delimiter, from); start >= 0; start = body.indexOf(delimiter, start + 1)) {
+    if (start !== 0 && (body[start - 2] !== 13 || body[start - 1] !== 10)) continue;
+    let end = start + delimiter.length;
+    const last = body[end] === 45 && body[end + 1] === 45;
+    if (last) end += 2;
+    while (body[end] === 32 || body[end] === 9) end++;
+    if (last && end === body.length) return { start, end, last };
+    if (body[end] === 13 && body[end + 1] === 10) return { start, end: end + 2, last };
+  }
+  throw new ClickHouseError('CANNOT_READ_ALL_DATA', 'The multipart form is incomplete');
+}
+
 /** Reads a multipart form. Fields become parameters, and parts with a file name become files. */
 function readForm(body: Buffer, contentType: string, parameters: URLSearchParams): HttpFile[] {
   const boundary = /;\s*boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType);
   if (boundary === null) throw new ClickHouseError('BAD_ARGUMENTS', 'The multipart form has no boundary');
   const delimiter = Buffer.from(`--${boundary[1] ?? boundary[2]!}`);
   const files: HttpFile[] = [];
-  let position = body.indexOf(delimiter);
-  while (position >= 0) {
-    const start = position + delimiter.byteLength;
-    if (body.toString('latin1', start, start + 2) === '--') break;
-    const next = body.indexOf(delimiter, start);
-    if (next < 0) throw new ClickHouseError('CANNOT_READ_ALL_DATA', 'The multipart form is incomplete');
-    const part = body.subarray(start + 2, next - 2);
+  let line = boundaryLine(body, delimiter, 0);
+  while (!line.last) {
+    const start = line.end;
+    line = boundaryLine(body, delimiter, start);
+    const part = body.subarray(start, line.start - 2);
     const headerEnd = part.indexOf('\r\n\r\n');
     if (headerEnd < 0) throw new ClickHouseError('BAD_ARGUMENTS', 'A part of the multipart form has no headers');
     const headers = part.toString('utf8', 0, headerEnd);
@@ -81,7 +92,6 @@ function readForm(body: Buffer, contentType: string, parameters: URLSearchParams
       if (/;\s*filename\*?=/i.test(disposition)) files.push({ name, data });
       else parameters.append(name, data.toString('utf8'));
     }
-    position = next;
   }
   return files;
 }

@@ -137,11 +137,15 @@ class FrameWriter {
     return this.buffer(Buffer.from(value, 'utf8'));
   }
 
-  frame(): Buffer {
-    const length = this.parts.reduce((sum, part) => sum + part.length, 0);
-    const size = Buffer.allocUnsafe(4);
-    size.writeInt32BE(length);
-    return Buffer.concat([size, ...this.parts]);
+  frame(request?: { id: number; type: number }): Buffer {
+    const header = Buffer.allocUnsafe(request === undefined ? 4 : 12);
+    const length = this.parts.reduce((sum, part) => sum + part.length, header.length);
+    header.writeInt32BE(length - 4);
+    if (request !== undefined) {
+      header.writeInt32BE(request.id, 4);
+      header.writeInt32BE(request.type, 8);
+    }
+    return Buffer.concat([header, ...this.parts], length);
   }
 }
 
@@ -310,7 +314,7 @@ export class ZooKeeperClient {
   }
 
   get isConnected(): boolean {
-    return this.connection?.isReady === true;
+    return !this.closed && this.connection?.isReady === true;
   }
 
   /** The owner of the ephemeral nodes that this client creates. */
@@ -340,6 +344,8 @@ export class ZooKeeperClient {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.childWatchers.clear();
+    this.sessionListeners.clear();
     clearTimeout(this.reconnectTimer);
     clearInterval(this.heartbeat);
     const error = new ClickHouseError('ABORTED', 'ZooKeeper client is closed');
@@ -434,7 +440,7 @@ export class ZooKeeperClient {
   async exists(path: string): Promise<ZooKeeperStat | undefined> {
     this.validatePath(path);
     try {
-      return await this.read(OPERATION.exists, path, () => new FrameWriter().string(path).bool(false), (reader) => reader.stat());
+      return await this.read(OPERATION.exists, path, new FrameWriter().string(path).bool(false), (reader) => reader.stat());
     } catch (error) {
       if (zookeeperErrorCode(error) === ZOOKEEPER_NO_NODE) return undefined;
       throw error;
@@ -443,7 +449,7 @@ export class ZooKeeperClient {
 
   async getData(path: string): Promise<ZooKeeperNodeData> {
     this.validatePath(path);
-    return this.read(OPERATION.getData, path, () => new FrameWriter().string(path).bool(false),
+    return this.read(OPERATION.getData, path, new FrameWriter().string(path).bool(false),
       (reader) => ({ data: reader.buffer(), stat: reader.stat() }));
   }
 
@@ -455,15 +461,16 @@ export class ZooKeeperClient {
   /** `watcher` is called once: when the children change, the node is deleted or the connection is lost. */
   async getChildren(path: string, watcher?: () => void): Promise<readonly string[]> {
     this.validatePath(path);
-    return this.read(OPERATION.getChildren, path, () => {
-      // It is registered before the request, since a change can arrive right behind the answer.
+    return this.read(OPERATION.getChildren, path, new FrameWriter().string(path).bool(watcher !== undefined), (reader) => {
+      const children = reader.strings();
+      // Register on a successful reply before processing any following notification in the same packet.
       if (watcher !== undefined) {
         let watchers = this.childWatchers.get(path);
         if (watchers === undefined) this.childWatchers.set(path, watchers = new Set());
         watchers.add(watcher);
       }
-      return new FrameWriter().string(path).bool(watcher !== undefined);
-    }, (reader) => reader.strings());
+      return children;
+    });
   }
 
   async delete(path: string, version = -1): Promise<void> {
@@ -524,11 +531,10 @@ export class ZooKeeperClient {
     return this.request(OPERATION.create, path, writeCreate(new FrameWriter(), path, data, CREATE_FLAGS[mode]), (reader) => reader.string());
   }
 
-  private async read<T>(type: number, path: string, payload: () => FrameWriter, parse: (reader: FrameReader) => T): Promise<T> {
+  private async read<T>(type: number, path: string, payload: FrameWriter, parse: (reader: FrameReader) => T): Promise<T> {
     for (let attempt = 1; ; attempt += 1) {
-      await this.connect();
       try {
-        return await this.request(type, path, payload(), parse);
+        return await this.request(type, path, payload, parse);
       } catch (error) {
         if (!hasLostAnswer(error) || attempt >= READ_ATTEMPTS) throw error;
       }
@@ -537,21 +543,23 @@ export class ZooKeeperClient {
 
   private async request<T>(type: number, path: string | undefined, payload: FrameWriter, parse: (reader: FrameReader) => T): Promise<T> {
     await this.connect();
+    if (this.closed) throw new ClickHouseError('ABORTED', 'ZooKeeper client is closed');
     const { connection } = this;
     if (connection === undefined || !connection.isReady) throw new ZooKeeperError(ZOOKEEPER_CONNECTION_LOSS, path);
     const id = this.nextId;
     this.nextId = id === 0x7fff_ffff ? 1 : id + 1;
-    const reader = await new Promise<FrameReader>((resolve, reject) => {
-      connection.pending.push({ id, path, resolve, reject });
-      const body = payload.frame();
-      const header = Buffer.allocUnsafe(12);
-      header.writeInt32BE(body.length - 4 + 8);
-      header.writeInt32BE(id, 4);
-      header.writeInt32BE(type, 8);
+    const frame = payload.frame({ id, type });
+    return new Promise<T>((resolve, reject) => {
+      connection.pending.push({
+        id, path, reject,
+        resolve(reader) {
+          try { resolve(parse(reader)); }
+          catch (error) { reject(error); }
+        },
+      });
       connection.lastSent = Date.now();
-      connection.socket.write(Buffer.concat([header, body.subarray(4)]));
+      connection.socket.write(frame);
     });
-    return parse(reader);
   }
 
   private open(): void {

@@ -2,7 +2,6 @@ import { ClickHouseError } from '../error-definitions.js';
 import { splitInputInsertText, splitInsertText, splitLateSettings } from '../protocol/formats/input/insert-text.js';
 import { formatResult } from '../protocol/text-formats.js';
 import type { ClickHouseEngine, ExecuteOptions, ExternalTableInput, QueryResult } from '../sql/engine.js';
-import type { DataType } from '../storage/types.js';
 import { withSessionTimeZone } from '../storage/timezone-context.js';
 import type { HttpContent } from './http-reply.js';
 import type { HttpFile } from './http-request.js';
@@ -66,17 +65,9 @@ export async function readExternalFiles(
     }
     const format = parameters.get(`${name}_format`) ?? 'TabSeparated';
     if (!/^\w+$/.test(format)) throw new ClickHouseError('UNKNOWN_FORMAT', `Unknown format ${format}`);
-    const result = await engine.execute(`SELECT * FROM format(${format}, {structure:String}, {data:String})`, {
-      queryParameters: { structure: escapeParameter(structure), data: escapeParameter(data.toString('utf8')) }, nativeOutput: true,
-    });
-    tables.push({ name, columns: result.columns, columnTypes: (result.columnTypes ?? []) as readonly DataType[], rows: result.rows });
+    tables.push(await engine.readExternalTable(name, data, format, structure));
   }
   return tables;
-}
-
-/** Values of query parameters are written like fields of TabSeparated. */
-function escapeParameter(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/\t/g, '\\t').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
 }
 
 function splitTypes(text: string): string[] {

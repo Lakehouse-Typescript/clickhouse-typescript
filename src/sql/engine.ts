@@ -5958,12 +5958,15 @@ export class ClickHouseEngine {
       if (table.isBuffer === true) {
         const own = await this.store.readMemoryRows(table.database, table.name);
         const definitions = await this.store.describeTable(table.database, table.name);
-        rows.push(...own.slice(0, limit).map((stored) => {
-          const row: Record<string, ColumnValue> = { ...stored, ...(source.columns.at(-1)?.virtual === true ? { _table: table.name } : {}) };
-          this.resolveMissingDefaults(definitions.columns, row,
-            definitions.columns.filter((column) => column.defaultKind === 'ALIAS').map((column) => column.name));
-          return row;
-        }));
+        const aliases = definitions.columns.filter((column) => column.defaultKind === 'ALIAS').map((column) => column.name);
+        const withTable = source.columns.at(-1)?.virtual === true;
+        for (const stored of own) {
+          if (limit !== undefined && rows.length >= limit) break;
+          const row: Record<string, ColumnValue> = { ...stored };
+          if (withTable) row._table = table.name;
+          if (aliases.length > 0) this.resolveMissingDefaults(definitions.columns, row, aliases);
+          rows.push(row);
+        }
         continue;
       }
       const available = new Map(table.columns.map((column) => [column.name, column]));
@@ -6057,16 +6060,24 @@ export class ClickHouseEngine {
     const data = typeof raw === 'string' ? Buffer.from(raw) : Buffer.from(raw);
     const format = values.length === 1 ? detectInlineFormat(data) : asText(values[0]);
     const structure = values.length === 3 ? asText(values[1]) : undefined;
-    const columns = structure === undefined || structure.toLowerCase() === 'auto' ? undefined :
-      parseColumnStructure(structure).map((column) => {
-        if (column.defaultKind !== undefined && column.defaultKind !== 'DEFAULT') {
-          throw new Error('format structures contain column names, types and DEFAULT expressions only');
-        }
-        return column;
-      });
+    const columns = this.formatColumns(structure);
     if (schemaOnly) return { columns: columns ?? await this.inferredColumns(data, format), rows: [] };
-    if (format.toUpperCase() === 'VALUES') return this.decodeValuesTable(data, columns);
     return this.decodeTableFormat(data, format, columns);
+  }
+
+  private formatColumns(structure: string | undefined): readonly ColumnDefinition[] | undefined {
+    if (structure === undefined || structure.toLowerCase() === 'auto') return undefined;
+    const columns = parseColumnStructure(structure);
+    if (columns.some((column) => column.defaultKind !== undefined && column.defaultKind !== 'DEFAULT')) {
+      throw new Error('format structures contain column names, types and DEFAULT expressions only');
+    }
+    return columns;
+  }
+
+  /** Decode an uploaded table directly from its original bytes, including binary formats. */
+  async readExternalTable(name: string, data: Buffer, format: string, structure: string): Promise<ExternalTableInput> {
+    const { columns, rows } = await this.decodeTableFormat(data, format, this.formatColumns(structure));
+    return { name, columns: columns.map((column) => column.name), columnTypes: columns.map((column) => column.type), rows };
   }
 
   private async inferredColumns(data: Buffer, format: string): Promise<readonly ColumnDefinition[]> {
@@ -7193,7 +7204,7 @@ export class ClickHouseEngine {
     const prewhere = query.prewhere === undefined ? undefined : resolve(query.prewhere);
     const where = query.where === undefined ? undefined : resolve(query.where);
     const filters = [prewhere, where].filter((filter): filter is Expression => filter !== undefined);
-    let empty = filters.some(isConstantFalseFilter);
+    let empty = skipsInputForLimit(query) || filters.some(isConstantFalseFilter);
     const hasArrayJoin = query.arrayJoin !== undefined || rewriteArrayJoinFunctions(query, new Map()).clauses.length > 0;
     const canPrune = !read.final && query.joins.length === 0;
     let primary = !canPrune ? undefined : combinePrimaryKeyConditions(
@@ -7929,8 +7940,8 @@ export class ClickHouseEngine {
       const projections = await Promise.all(tables.map(async ({ database, table }) => (await this.store.describeTable(database, table)).description?.projections ?? []));
       if (tables.length > 0) checkProjectionUsage(joinSettings!, projections.flat().map(({ name }) => name));
     }
-    if (metadataCount !== undefined) {
-      // The active parts provide the count without reading column data.
+    if (metadataCount !== undefined || skipsInputForLimit(statement)) {
+      // The metadata or the result limit already determines the rows to return.
     } else if (sources.length === 0) {
       const row = {};
       markRangeSourceRow(row);
@@ -7940,7 +7951,7 @@ export class ClickHouseEngine {
       }
     } else if (statement.joins.length > 0) {
       const randomJoin = sources[0]?.randomTable !== undefined;
-      if (randomJoin && !emptyRandomFilter && statement.limit !== 0 && (statement.limit === undefined || grouped || statement.distinct || having !== undefined ||
+      if (randomJoin && !emptyRandomFilter && (statement.limit === undefined || grouped || statement.distinct || having !== undefined ||
           qualify !== undefined || limitBy !== undefined || usesWindow || statement.orderBy.length > 0 ||
           distributedScope !== undefined || joins.some((join) => join.type === 'RIGHT' || join.type === 'FULL'))) {
         throw new Error('Unbounded generateRandom() requires a streaming LIMIT and a left-sided JOIN');
@@ -8112,7 +8123,7 @@ export class ClickHouseEngine {
       }
     } else if (sources[0]?.randomTable !== undefined) {
       const source = sources[0];
-      if (statement.limit !== 0 && !emptyArrayJoin && !emptyRandomFilter) {
+      if (!emptyArrayJoin && !emptyRandomFilter) {
         if (!canStopAfterLimit && !canStreamArrayJoinLimit && !(output !== undefined && stream!.allowsEndless)) {
           throw new Error('Unbounded generateRandom() requires a streaming LIMIT');
         }
@@ -8178,12 +8189,11 @@ export class ClickHouseEngine {
       if (
         numberStatistics === undefined && tableFunction.endExclusive === undefined &&
         (!ranges?.bounded || zeros) && !emptyRange && !emptyArrayJoin &&
-        statement.limit !== 0 &&
         !canStopAfterLimit && !canStreamArrayJoinLimit && !(output !== undefined && stream!.allowsEndless)
       ) {
         throw new Error('Unbounded numbers() requires a finite LIMIT without DISTINCT, grouping, ordering, LIMIT BY, or window functions');
       }
-      if (numberStatistics === undefined && statement.limit !== 0 && !emptyArrayJoin) {
+      if (numberStatistics === undefined && !emptyArrayJoin) {
         inputRowsExpanded = canStreamArrayJoinLimit;
         const slices = ranges === undefined ? [tableFunction] : numberTableSlices(tableFunction, ranges.ranges);
         const isEndless = tableFunction.endExclusive === undefined && ranges?.bounded !== true;
@@ -8220,32 +8230,30 @@ export class ClickHouseEngine {
         sources[0].engine === 'CoalescingMergeTree' || sources[0].engine === 'AggregatingMergeTree')
     ) {
       const source = sources[0];
-      if (statement.limit !== 0) {
-        for (const row of await this.store.readRows(
-          source.database,
-          source.table,
-          requiredPartVirtualColumns(source, neededColumnNames),
-          undefined,
-          true,
-          source.columnDefinitions,
-          undefined,
-          (rowsRead, bytesRead) => this.recordQueryScan(rowsRead, bytesRead),
-          this.querySettingContext.getStore()?.get('do_not_merge_across_partitions_select_final') === true,
-          readsDeletedRows,
-        )) {
-          if (control.tick()) await control.pause();
-          if (!matchesSample(source.sample, row)) continue;
-          const joinedRow: JoinedInputRow = { sourceRows: [row], usingValues: {} };
-          const materialized = materializeJoinedRow(joinedRow, sources, usingNames);
-          markRangeSourceRow(materialized);
-          if (
-            matchesPrewhere(statement.prewhere, materialized, baseSourceTypes) &&
-            (hasArrayJoin || statement.where === undefined ||
-              truthy(evaluate(statement.where, materialized, [materialized], baseSourceTypes)))
-          ) {
-            collect(materialized);
-            if (output !== undefined && await isFinished(materialized)) break;
-          }
+      for (const row of await this.store.readRows(
+        source.database,
+        source.table,
+        requiredPartVirtualColumns(source, neededColumnNames),
+        undefined,
+        true,
+        source.columnDefinitions,
+        undefined,
+        (rowsRead, bytesRead) => this.recordQueryScan(rowsRead, bytesRead),
+        this.querySettingContext.getStore()?.get('do_not_merge_across_partitions_select_final') === true,
+        readsDeletedRows,
+      )) {
+        if (control.tick()) await control.pause();
+        if (!matchesSample(source.sample, row)) continue;
+        const joinedRow: JoinedInputRow = { sourceRows: [row], usingValues: {} };
+        const materialized = materializeJoinedRow(joinedRow, sources, usingNames);
+        markRangeSourceRow(materialized);
+        if (
+          matchesPrewhere(statement.prewhere, materialized, baseSourceTypes) &&
+          (hasArrayJoin || statement.where === undefined ||
+            truthy(evaluate(statement.where, materialized, [materialized], baseSourceTypes)))
+        ) {
+          collect(materialized);
+          if (output !== undefined && await isFinished(materialized)) break;
         }
       }
     } else {
@@ -8296,60 +8304,58 @@ export class ClickHouseEngine {
           throw new ClickHouseError('TOO_MANY_PARTITIONS', `Too many partitions to read. Current ${partitions}, max ${maxPartitions}`);
         }
       }
-      if (statement.limit !== 0) {
-        let lastPart: string | undefined;
-        scanLoop: for await (const block of this.store.scanBlocks(
-          source.database,
-          source.table,
-          neededColumns,
-          predicate,
-          earlyReadFilter,
-          source.columnDefinitions,
-          minMaxIndexPredicates,
-          (rowsRead, bytesRead) => this.recordQueryScan(rowsRead, bytesRead),
-          readsDeletedRows,
-          partition?.test,
-        )) {
-          if (blockAggregates !== undefined) {
-            blockAggregates.add(block);
+      let lastPart: string | undefined;
+      scanLoop: for await (const block of this.store.scanBlocks(
+        source.database,
+        source.table,
+        neededColumns,
+        predicate,
+        earlyReadFilter,
+        source.columnDefinitions,
+        minMaxIndexPredicates,
+        (rowsRead, bytesRead) => this.recordQueryScan(rowsRead, bytesRead),
+        readsDeletedRows,
+        partition?.test,
+      )) {
+        if (blockAggregates !== undefined) {
+          blockAggregates.add(block);
+          continue;
+        }
+        if (block.part !== lastPart) startSourceBlock();
+        lastPart = block.part;
+        const names = [...block.columns.keys()];
+        const values = [...block.columns.values()];
+        const shape = sourceRowShape(source, names);
+        const rowAt = (rowIndex: number) => {
+          const materialized = shape.create();
+          for (let index = 0; index < names.length; index += 1) {
+            const value = values[index]![rowIndex];
+            if (value === undefined) {
+              throw new Error(`Part ${block.part} granule ${block.granule} is missing ${names[index]} row ${rowIndex}`);
+            }
+            materialized[names[index]!] = value;
+          }
+          return materialized;
+        };
+        const filter = columnStream && statement.where
+          ? bindColumnPredicate(statement.where, (column) => baseSourceTypes.get(column.name), block.columns) : undefined;
+        const add = !statement.where || filter ? columnStream?.bindColumns(block.columns, rowAt) : undefined;
+        for (let rowIndex = 0; rowIndex < block.rowCount; rowIndex += 1) {
+          if (control.tick()) {
+            await control.pause();
+            if (control.shouldStop()) break scanLoop;
+          }
+          if (add !== undefined) {
+            if (!filter || filter(rowIndex)) add(rowIndex);
             continue;
           }
-          if (block.part !== lastPart) startSourceBlock();
-          lastPart = block.part;
-          const names = [...block.columns.keys()];
-          const values = [...block.columns.values()];
-          const shape = sourceRowShape(source, names);
-          const rowAt = (rowIndex: number) => {
-            const materialized = shape.create();
-            for (let index = 0; index < names.length; index += 1) {
-              const value = values[index]![rowIndex];
-              if (value === undefined) {
-                throw new Error(`Part ${block.part} granule ${block.granule} is missing ${names[index]} row ${rowIndex}`);
-              }
-              materialized[names[index]!] = value;
-            }
-            return materialized;
-          };
-          const filter = columnStream && statement.where
-            ? bindColumnPredicate(statement.where, (column) => baseSourceTypes.get(column.name), block.columns) : undefined;
-          const add = !statement.where || filter ? columnStream?.bindColumns(block.columns, rowAt) : undefined;
-          for (let rowIndex = 0; rowIndex < block.rowCount; rowIndex += 1) {
-            if (control.tick()) {
-              await control.pause();
-              if (control.shouldStop()) break scanLoop;
-            }
-            if (add !== undefined) {
-              if (!filter || filter(rowIndex)) add(rowIndex);
-              continue;
-            }
-            const materialized = rowAt(rowIndex);
-            if (!matchesSample(source.sample, materialized)) continue;
-            markRangeSourceRow(materialized);
-            if (hasArrayJoin || statement.where === undefined || truthy(evaluate(statement.where, materialized, [materialized], baseSourceTypes))) {
-              collect(materialized);
-              if (canStopAfterLimit && collectedRows() >= inputRowLimit!) break scanLoop;
-              if (output !== undefined && await isFinished(materialized)) break scanLoop;
-            }
+          const materialized = rowAt(rowIndex);
+          if (!matchesSample(source.sample, materialized)) continue;
+          markRangeSourceRow(materialized);
+          if (hasArrayJoin || statement.where === undefined || truthy(evaluate(statement.where, materialized, [materialized], baseSourceTypes))) {
+            collect(materialized);
+            if (canStopAfterLimit && collectedRows() >= inputRowLimit!) break scanLoop;
+            if (output !== undefined && await isFinished(materialized)) break scanLoop;
           }
         }
       }
@@ -13059,8 +13065,13 @@ function recursiveFilterStage(statement: SelectStatement): SelectStatement | und
   };
 }
 
+/** WITH TOTALS still needs the input even when the result contains no detail rows. */
+function skipsInputForLimit(statement: SelectStatement): boolean {
+  return statement.limit === 0 && !statement.withTotals;
+}
+
 function recursiveSourceLimit(statement: SelectStatement): RecursiveReadLimit | undefined {
-  if (statement.limit === 0 && !statement.withTotals) return { count: 0 };
+  if (skipsInputForLimit(statement)) return { count: 0 };
   if (statement.limit === undefined || statement.limitBy !== undefined || statement.limitWithTies ||
       statement.distinct || statement.joins.length > 0 || statement.arrayJoin !== undefined ||
       statement.prewhere !== undefined || statement.groupBy.length > 0 ||
@@ -18433,7 +18444,8 @@ function makeLimitedGroups(
   const groups = [...first.groups];
   for (const groupingSet of groupingSets.slice(1)) {
     const input = modifier === 'ROLLUP' || modifier === 'CUBE' ? first.acceptedRows : rows;
-    groups.push(...makeLimitedGrouping(input, groupingSet, includeEmptySet, columnTypes, limit, mode, blockSize).groups);
+    const next = makeLimitedGrouping(input, groupingSet, includeEmptySet, columnTypes, limit, mode, blockSize);
+    for (const group of next.groups) groups.push(group);
   }
   return { ...first, groups, primaryGroupCount: first.groups.length };
 }
@@ -22564,9 +22576,13 @@ function evaluateFunction(
     if ((conditionalAggregate === 'argandmin' || conditionalAggregate === 'argandmax') &&
         inputs.some((argument) => isNullAggregateArgument(argument, columnTypes))) return null;
     const condition = args[args.length - 1]!;
+    const computed = inputs.filter((input) => input.kind !== 'identifier' && input.kind !== 'literal' && input.kind !== 'star');
     const selected = groupRows.filter((item) => {
       const value = evaluate(condition, item, [item], columnTypes);
-      return value !== null && truthy(value);
+      if (value !== null && truthy(value)) return true;
+      // The nested aggregate evaluates selected inputs. Rejected rows must still report expression errors.
+      for (const input of computed) evaluate(input, item, [item], columnTypes);
+      return false;
     });
     const result = evaluateFunction(conditionalAggregate, inputs, row, selected, columnTypes, parameters, false);
     if (regression && result === null) return [NaN, NaN];

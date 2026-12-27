@@ -59,7 +59,7 @@ const PENDING = Symbol('pending');
 const MAX_GROUP_PREFIXES = 4096;
 const COLUMN_AGGREGATES = new Set(['count', 'sum', 'avg', 'min', 'max', 'uniqexact', 'any', 'anylast']);
 const CONDITIONAL_AGGREGATES = new Set([
-  'countif', 'sumif', 'avgif', 'minif', 'maxif', 'argminif', 'argmaxif', 'uniqexactif',
+  'countif', 'sumif', 'avgif', 'minif', 'maxif', 'anyif', 'anylastif', 'argminif', 'argmaxif', 'uniqexactif',
 ]);
 
 /** Totals are kept as numbers for as long as every integer in between is exact. */
@@ -144,7 +144,7 @@ export function createStreamingAggregation(
         if (call.name === 'count' && (arg === undefined || arg.kind === 'star')) {
           inputs.push((group) => add(group, 1));
         } else if (matches) {
-          if (call.name === 'countif') {
+          if (call.name === 'countif' && call.arguments.length === 1) {
             inputs.push((group, index) => { if (matches(index)) add(group, 1); });
           } else {
             if (arg?.kind !== 'identifier') return undefined;
@@ -317,8 +317,7 @@ function createAccumulator(call: AggregateCall, context: StreamingContext, order
     const type = expression === undefined ? undefined : context.typeOf(expression)?.replace(/^Nullable\((.*)\)$/, '$1');
     if (expression === undefined || type !== 'UInt8' && type !== 'Bool') return undefined;
     condition = context.evaluator(expression);
-    if (name === 'countif') {
-      if (args.length !== 1) return undefined;
+    if (name === 'countif' && args.length === 1) {
       const evaluate = condition;
       return countAccumulator((row, rows) => isTrue(evaluate(row, rows)));
     }
@@ -334,16 +333,19 @@ function createAccumulator(call: AggregateCall, context: StreamingContext, order
   }
   if (inputCount !== 1) return undefined;
   const argument = args[0]!;
-  if (name === 'uniqexactif' && argument.kind !== 'identifier') return undefined;
   const type = context.typeOf(argument);
   const info = aggregateArgument(type);
   if (type === undefined || info === undefined || argument.kind === 'star') return undefined;
   const evaluate = context.evaluator(argument);
   // Only plain columns are added in lanes when there are groups.
   const floatOrder = order === 'byteKey' && (info.nullable || conditional) ? 'rows' : order;
-  const value: Evaluator = condition === undefined ? evaluate
-    : (row, rows) => isTrue(condition(row, rows)) ? evaluate(row, rows) : null;
+  // ClickHouse evaluates aggregate inputs before applying the If mask.
+  const value: Evaluator = condition === undefined ? evaluate : (row, rows) => {
+    const item = evaluate(row, rows);
+    return isTrue(condition(row, rows)) ? item : null;
+  };
   switch (base) {
+    case 'count': return countAccumulator((row, rows) => value(row, rows) !== null);
     case 'sum': return info.kind === 'integer' ? integerSum(value, info.plain, info.nullable)
       : info.kind === 'float' ? floatSum(value, info.nullable, floatOrder) : info.kind === 'wide' ? wideSum(value, type, info.nullable) : undefined;
     case 'avg': return info.kind === 'integer' ? integerAverage(value, info.plain, info.nullable)
@@ -581,15 +583,11 @@ function anyValue(value: Evaluator, type: DataType, nullable: boolean, last: boo
   const addValue = (group: number, candidate: unknown) => {
     if (candidate !== null && (last || chosen[group] === null)) chosen[group] = candidate;
   };
-  return {
+  return valueAccumulator(value, {
     start: () => { chosen.push(null); },
     addValue,
-    add: (group, row, rows) => {
-      if (!last && chosen[group] !== null) return;
-      addValue(group, value(row, rows));
-    },
     result: (group) => chosen[group] ?? (nullable ? null : context.defaultValue(type)),
-  };
+  });
 }
 
 /** Use the GROUP BY key for scalar columns whose stored values identify an exact tuple. */
@@ -669,8 +667,6 @@ function distinct(value: Evaluator, floatWidth?: 32 | 64): Accumulator {
 function argumentAccumulator(
   argument: Expression, by: Expression, context: StreamingContext, direction: 1 | -1, condition?: Evaluator,
 ): Accumulator | undefined {
-  // The full evaluator runs computed inputs even when a selected score cannot win.
-  if (condition && (argument.kind !== 'identifier' || by.kind !== 'identifier')) return undefined;
   const argumentType = context.typeOf(argument);
   const byType = context.typeOf(by);
   const argumentInfo = aggregateArgument(argumentType);
@@ -685,9 +681,8 @@ function argumentAccumulator(
   const chosen: unknown[] = [null];
   best.pop();
   chosen.pop();
-  const improves = (group: number, value: unknown) => value !== null && (best[group] === null || wins(value, best[group]));
-  const choose = (group: number, item: unknown, value: unknown) => {
-    if (item === null) return;
+  const addPair = (group: number, item: unknown, value: unknown) => {
+    if (item === null || value === null || (best[group] !== null && !wins(value, best[group]))) return;
     best[group] = value;
     chosen[group] = item;
   };
@@ -696,13 +691,11 @@ function argumentAccumulator(
       best.push(null);
       chosen.push(null);
     },
-    addPair: (group, item, value) => {
-      if (improves(group, value)) choose(group, item, value);
-    },
+    addPair,
     add: (group, row, rows) => {
-      if (condition && !isTrue(condition(row, rows))) return;
+      const item = readArgument(row, rows);
       const value = readBy(row, rows);
-      if (improves(group, value)) choose(group, readArgument(row, rows), value);
+      if (!condition || isTrue(condition(row, rows))) addPair(group, item, value);
     },
     result: (group) => best[group] !== null ? chosen[group] : nullable ? null : context.defaultValue(argumentType),
   };

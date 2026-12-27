@@ -1,7 +1,8 @@
 import { Transform } from 'node:stream';
 import { brotliCompressSync, constants, createBrotliCompress, createDeflate, createGzip, createZstdCompress, deflateSync, gzipSync, unzipSync,
-  brotliDecompressSync, inflateSync, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
+  brotliDecompressSync, inflateSync, zstdCompressSync } from 'node:zlib';
 import lz4 from 'lz4js';
+import { decompressLz4Frames, decompressZstdFrames } from '../protocol/compression-frames.js';
 import { ClickHouseError } from '../error-definitions.js';
 
 interface Method {
@@ -16,7 +17,7 @@ const METHODS: Readonly<Record<string, Method>> = {
   zstd: {
     compress: (data, level) => zstdCompressSync(data, { params: { [constants.ZSTD_c_compressionLevel]: level } }),
     stream: (level) => createZstdCompress({ params: { [constants.ZSTD_c_compressionLevel]: level } }),
-    decompress: (data, maxOutputLength) => zstdDecompressSync(data, { maxOutputLength }),
+    decompress: decompressZstdFrames,
   },
   br: {
     compress: (data, level) => brotliCompressSync(data, { params: { [constants.BROTLI_PARAM_QUALITY]: Math.min(level, 11) } }),
@@ -29,11 +30,7 @@ const METHODS: Readonly<Record<string, Method>> = {
     stream: () => new Transform({
       transform: (chunk: Buffer, _encoding, done) => { done(null, Buffer.from(lz4.compress(chunk))); },
     }),
-    decompress: (data, maxBytes) => {
-      const size = lz4.decompressBound(data);
-      if (size > maxBytes) throw tooLarge(maxBytes);
-      return Buffer.from(lz4.decompress(data, size));
-    },
+    decompress: decompressLz4Frames,
   },
   gzip: {
     compress: (data, level) => gzipSync(data, { level: Math.min(level, 9) }),
@@ -55,9 +52,24 @@ function tooLarge(maxBytes: number): ClickHouseError {
 /** Chooses how to compress an answer. Clients that accept none of the supported methods get it uncompressed. */
 export function chooseContentEncoding(acceptEncoding: string | undefined): string | undefined {
   if (acceptEncoding === undefined) return undefined;
-  const accepted = new Set(acceptEncoding.split(',').map((part) => part.trim().toLowerCase())
-    .filter((part) => !/;\s*q=0(?:\.0*)?$/.test(part)).map((part) => part.replace(/\s*;.*$/, '')));
-  return Object.keys(METHODS).find((name) => accepted.has(name) || accepted.has('*'));
+  const weights = new Map<string, number>();
+  for (const part of acceptEncoding.split(',')) {
+    const match = /^\s*([\w*-]+)\s*(?:;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?\s*$/i.exec(part);
+    if (!match) continue;
+    const name = match[1]!.toLowerCase();
+    weights.set(name, Math.max(weights.get(name) ?? 0, Number(match[2] ?? 1)));
+  }
+  let selected: string | undefined;
+  let best = 0;
+  for (const name of Object.keys(METHODS)) {
+    // An explicit exclusion also takes precedence over a wildcard.
+    const weight = weights.get(name) ?? weights.get('*') ?? 0;
+    if (weight > best) {
+      selected = name;
+      best = weight;
+    }
+  }
+  return (weights.get('identity') ?? 0) > best ? undefined : selected;
 }
 
 /** The names of the setting `compression` for the methods whose files are called differently. */

@@ -4,9 +4,10 @@ import { mkdir, open, readdir, realpath, type FileHandle } from 'node:fs/promise
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import {
   brotliCompressSync, brotliDecompressSync, deflateSync, inflateSync, gzipSync, gunzipSync,
-  zstdCompressSync, zstdDecompressSync,
+  zstdCompressSync,
 } from 'node:zlib';
 import lz4 from 'lz4js';
+import { decompressLz4Frames, decompressZstdFrames } from '../protocol/compression-frames.js';
 import type { FileTableFunction } from './ast.js';
 
 const formats: Readonly<Record<string, string>> = {
@@ -45,13 +46,9 @@ export function decompressFile(data: Buffer, compression: string): Buffer {
     case 'none': return data;
     case 'gzip': return gunzipSync(data);
     case 'brotli': return brotliDecompressSync(data);
-    case 'zstd': return zstdDecompressSync(data);
+    case 'zstd': return decompressZstdFrames(data);
     case 'deflate': return inflateSync(data);
-    case 'lz4': {
-      const size = lz4.decompressBound(data);
-      if (!Number.isSafeInteger(size) || size < 0 || size > 512 * 1024 * 1024) throw new Error('Invalid LZ4 file size');
-      return Buffer.from(lz4.decompress(data, size));
-    }
+    case 'lz4': return decompressLz4Frames(data, 512 * 1024 * 1024);
     default: throw new Error('Unsupported file compression ' + compression);
   }
 }
@@ -243,7 +240,8 @@ export async function writeFileTable(
   const key = resolve(root, path);
   const previous = writes.get(key) ?? Promise.resolve();
   const pending = previous.catch(() => undefined).then(async () => {
-    const recompress = compression !== 'none' && appendable && !truncate;
+    // Gzip, LZ4 and Zstandard readers concatenate frames, so only the new rows need encoding.
+    const recompress = (compression === 'brotli' || compression === 'deflate') && appendable && !truncate;
     const handle = await verifiedHandle(root, path, (recompress ? constants.O_RDWR : constants.O_WRONLY) | constants.O_CREAT |
       (appendable && !truncate && !recompress ? constants.O_APPEND : 0));
     try {

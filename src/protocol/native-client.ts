@@ -1,3 +1,4 @@
+import { NativeSocketReader } from './native-stream-reader.js';
 import { randomUUID } from 'node:crypto';
 import { connect as connectTcp, isIP, type Socket } from 'node:net';
 import { connect as connectTls } from 'node:tls';
@@ -10,7 +11,6 @@ import {
   readNativeString,
   readVarUInt,
   type DecodedNativeBlock,
-  type NativeBlockReader,
 } from './native.js';
 import type { RemoteReplica } from '../distributed/clusters.js';
 import { errorNameOfCode } from '../error-classification.js';
@@ -53,7 +53,7 @@ export async function queryNativeRemote(
   defaultDatabase = '',
 ): Promise<NativeRemoteResult> {
   const socket = await connectReplica(replica);
-  const reader = new NativeSocketReader(socket);
+  const reader = new NativeSocketReader(socket, MAX_NATIVE_MESSAGE_BYTES, 'server');
   try {
     const revision = await handshake(socket, reader, replica, defaultDatabase);
     const query = encodeQueryPacket(sql, revision, randomUUID(), replica.user, querySettings, queryParameters);
@@ -104,8 +104,8 @@ export async function queryNativeRemote(
           ) {
             throw new Error('Remote Native query returned inconsistent block schemas');
           }
-          rows.push(...block.rows);
-          if (block.columnValues !== undefined) columnValues.push(...block.columnValues);
+          for (const row of block.rows) rows.push(row);
+          if (block.columnValues !== undefined) for (const values of block.columnValues) columnValues.push(values);
         }
         continue;
       }
@@ -140,7 +140,7 @@ export async function nativeInsertSchemaRemote(
   sql: string,
 ): Promise<{ readonly columns: readonly string[]; readonly columnTypes: readonly DataType[] }> {
   const socket = await connectReplica(replica);
-  const reader = new NativeSocketReader(socket);
+  const reader = new NativeSocketReader(socket, MAX_NATIVE_MESSAGE_BYTES, 'server');
   try {
     const revision = await handshake(socket, reader, replica, '');
     await writeSocket(socket, encodeQueryPacket(sql, revision, randomUUID(), replica.user));
@@ -164,7 +164,7 @@ export async function insertNativeRemote(
   querySettings: readonly { readonly name: string; readonly value: string; readonly important?: boolean }[] = [],
 ): Promise<void> {
   const socket = await connectReplica(replica);
-  const reader = new NativeSocketReader(socket);
+  const reader = new NativeSocketReader(socket, MAX_NATIVE_MESSAGE_BYTES, 'server');
   try {
     const revision = await handshake(socket, reader, replica, '');
     await writeSocket(socket, encodeQueryPacket(sql, revision, randomUUID(), replica.user, querySettings));
@@ -450,38 +450,4 @@ async function writeSocket(socket: Socket, data: Buffer): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     socket.write(data, (error) => error == null ? resolve() : reject(error));
   });
-}
-
-class NativeSocketReader implements NativeBlockReader {
-  private readonly iterator: AsyncIterator<Buffer | string>;
-  private buffered: Buffer<ArrayBufferLike> = Buffer.alloc(0);
-  private closed = false;
-
-  constructor(socket: Socket) {
-    this.iterator = socket[Symbol.asyncIterator]();
-  }
-
-  peekBytes(): Buffer { return this.buffered; }
-
-  async readBytes(length: number): Promise<Buffer> {
-    if (this.closed) throw new Error('Remote Native connection reader is closed');
-    if (!Number.isSafeInteger(length) || length < 0 || length > MAX_NATIVE_MESSAGE_BYTES) {
-      throw new Error(`Invalid remote Native read length ${length}`);
-    }
-    while (this.buffered.byteLength < length) {
-      const next = await this.iterator.next();
-      if (next.done) throw new Error('Remote Native server disconnected');
-      const chunk = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value);
-      this.buffered = this.buffered.byteLength === 0
-        ? chunk
-        : Buffer.concat([this.buffered, chunk], this.buffered.byteLength + chunk.byteLength);
-    }
-    const value = this.buffered.subarray(0, length);
-    this.buffered = this.buffered.subarray(length);
-    return value;
-  }
-
-  close(): void {
-    this.closed = true;
-  }
 }

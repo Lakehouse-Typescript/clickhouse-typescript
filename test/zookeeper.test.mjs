@@ -171,3 +171,23 @@ test('closing ends the session and cancels what is pending', () => withKeeper(as
     await assert.rejects(unconnected.connect(), /closed/);
   }
 }));
+
+test('failed and retried child reads install a watch only on success', () => withKeeper(async ({ keeper, client }) => {
+  const calls = [];
+  await assert.rejects(client.getChildren('/parent', () => calls.push('missing')), { keeperCode: -101 });
+  await client.createPersistent('/parent');
+  keeper.loseAnswer('getChildren');
+  assert.deepEqual(await client.getChildren('/parent', () => calls.push('ready')), []);
+  assert.deepEqual(calls, []);
+  await client.createPersistent('/parent/child');
+  await client.exists('/parent');
+  assert.deepEqual(calls, ['ready']);
+}));
+
+test('closing a connected client rejects writes between connect and dispatch', () => withKeeper(async ({ client }) => {
+  await client.connect();
+  const write = client.createEphemeral('/late');
+  client.close();
+  assert.equal(client.isConnected, false);
+  await assert.rejects(write, { code: 236, message: /closed/ });
+}));

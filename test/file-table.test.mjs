@@ -44,6 +44,21 @@ test('file tables read and append text formats with explicit structures', async 
   });
 });
 
+test('compressed appends preserve existing frames and serialize concurrent inserts', async () => {
+  await withFiles(async (execute, files) => {
+    for (const extension of ['gz', 'lz4', 'zst']) {
+      const path = 'rows.csv.' + extension;
+      const target = `file('${path}', 'CSVWithNames', 'id UInt32')`;
+      const insert = (n) => execute(`INSERT INTO FUNCTION ${target} VALUES (${n})`);
+      await insert(1);
+      const first = await readFile(join(files, path));
+      await Promise.all([insert(2), insert(3), insert(4)]);
+      assert.deepEqual((await readFile(join(files, path))).subarray(0, first.length), first);
+      assert.deepEqual((await execute('SELECT * FROM ' + target + ' ORDER BY id')).rows.map(({ id }) => id), [1, 2, 3, 4]);
+    }
+  });
+});
+
 test('file tables infer schemas, expand globs, and expose virtual columns', async () => {
   await withFiles(async (execute, files) => {
     await writeFile(join(files, 'part1.csv'), 'id,name\n1,one\n2,two\n');
@@ -133,7 +148,10 @@ test('file tables interoperate with ClickHouse', { skip: !binary }, async () => 
       ['parquet', 'Parquet'], ['arrow', 'Arrow'], ['arrows', 'ArrowStream'],
     ]) {
       const args = "'data." + extension + "', '" + format + "', 'id UInt32, s String'";
-      await execute('INSERT INTO FUNCTION file(' + args + ") VALUES (1, 'one'), (2, 'two')");
+      if (format === 'CSV') {
+        await execute('INSERT INTO FUNCTION file(' + args + ") VALUES (1, 'one')");
+        await execute('INSERT INTO FUNCTION file(' + args + ") VALUES (2, 'two')");
+      } else await execute('INSERT INTO FUNCTION file(' + args + ") VALUES (1, 'one'), (2, 'two')");
       assert.equal(reference('SELECT * FROM file(' + args + ') ORDER BY id FORMAT TSV'), '1\tone\n2\ttwo\n');
       reference("INSERT INTO FUNCTION file('reference." + extension + "', '" + format +
         "', 'id UInt32, s String') VALUES (3, 'three')");

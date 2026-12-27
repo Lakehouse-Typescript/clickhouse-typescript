@@ -76,7 +76,9 @@ test('estimates use active parts and index pruning without scanning data', async
     assert.deepEqual(await read(queries[5]), [estimate(1n,4n,1n)]);
     assert.deepEqual(await read(queries[6]), [estimate(0n,0n,0n)]);
     assert.deepEqual(await read(queries[7]), []);
-    assert.deepEqual(await read(queries[8]), [estimate(1n,100n,25n)]);
+    assert.deepEqual(await read(queries[8]), [estimate(0n,0n,0n)]);
+    assert.deepEqual(await read('SELECT * FROM t LIMIT 0 OFFSET 50'), [estimate(0n,0n,0n)]);
+    assert.deepEqual(await read('SELECT v, count() FROM t GROUP BY v WITH TOTALS LIMIT 0'), [estimate(1n,100n,25n)]);
     assert.deepEqual(await read(queries[9]), [estimate(2n,8n,2n)]);
     for (const sql of queries.slice(10, 15)) assert.deepEqual(await read(sql), [estimate(0n,0n,0n)]);
     assert.deepEqual(await read(queries[15]), [estimate(1n,24n,6n)]);

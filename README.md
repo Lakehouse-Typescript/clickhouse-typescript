@@ -162,9 +162,10 @@ to enable Japanese tokenization. The directory contains `sys.dic`, `unk.dic`,
 `char.bin`, and `matrix.bin`. Applications can set `japaneseDictionaryPath` in
 `MergeTreeStore` options.
 
-An application that runs `ClickHouseEngine` on a `MergeTreeStore` itself ends with
-`await engine.closeReplication()` and `await store.close()`. The second one waits for
-merges and other work in the background; nothing writes to the directory after it.
+When shutting down an embedded engine, finish any open `scanBlocks()` iterators
+or call their `return()` method. Then run `await engine.closeReplication()` and
+`await store.close()`. The store waits for active scans, pending part removals,
+merges and other background work to finish before releasing the directory.
 
 ## First SQL surface
 
@@ -214,6 +215,8 @@ inferred columns and inserts the SELECT result into it.
 by default. Temporary tables shadow persistent tables for unqualified references
 and are removed when the HTTP session expires or the Native TCP connection closes.
 HTTP requests share temporary tables when they use the same `session_id`.
+When embedding the servers, await `closeHttpServer` and `closeNativeTcpServer`
+before closing the store. Both wait for active session cleanup to finish.
 
 ### Dictionaries
 
@@ -1152,12 +1155,21 @@ FROM prices
 GROUP BY product_id;
 ```
 
-`countIf`, `sumIf`, `avgIf`, `minIf`, `maxIf`, `argMinIf`, `argMaxIf`, and
-`uniqExactIf` can also read directly from columns. For a single `Float32` or
-`Float64` column, exact counts distinguish positive and negative zero and
-use the NaN bits stored at the column's precision. For multiple arguments,
-`uniqExact` and `uniqExactIf` can count distinct combinations of numeric,
-date, time, Boolean and String columns without retaining every input row.
+`countIf`, `sumIf`, `avgIf`, `minIf`, `maxIf`, `anyIf`, `anyLastIf`, `argMinIf`,
+`argMaxIf`, and `uniqExactIf` can also read directly from columns.
+`countIf(flag)` counts matching rows. `countIf(channel, flag)` counts those
+with a non-NULL channel. `anyIf(channel, flag)` and `anyLastIf(channel, flag)`
+pick the first and last such channels in processing order.
+
+ClickHouse evaluates aggregate inputs before applying the `If` condition.
+Use `WHERE` to filter rows before evaluation, or use a function such as
+`intDivOrNull` to handle zero divisors within an expression.
+
+For a single `Float32` or `Float64` column, exact counts distinguish positive
+and negative zero and use the NaN bits stored at the column's precision.
+With multiple arguments, `uniqExact` and `uniqExactIf` count distinct
+combinations of numeric, date, time, Boolean and String columns while
+streaming the input rows.
 A NULL in any of those columns skips the combination. Repeated combinations
 can share a lookup by their leading columns. Exact counts still need memory
 proportional to the number of distinct values.
@@ -2625,6 +2637,13 @@ curl 'http://127.0.0.1:8123/?query=SELECT%201'
 curl 'http://127.0.0.1:8123/?query=SELECT%20action%20FROM%20analytics.events%20FORMAT%20JSONEachRow'
 ```
 
+For multipart uploads, set `<table>_structure` and `<table>_format` for each
+file. The server reads binary formats such as RowBinary directly from the
+uploaded bytes. To compress a response, send `Accept-Encoding` with the desired
+encodings and quality weights. When combining compression options, decode HTTP
+content encoding first, then ClickHouse blocks (`compress=1`), then the file
+encoding selected by `compression`. The same order applies to streamed results.
+
 Parquet reads map columns by name and fill omitted columns with their defaults.
 Use `input_format_parquet_case_insensitive_column_matching` and
 `input_format_parquet_allow_missing_columns` to control name matching.
@@ -2663,7 +2682,10 @@ File paths can include `*`, `?`, `**`, and brace alternatives such as
 Formats are inferred from extensions, and schemas can be supplied explicitly or
 inferred from supported file contents. Compression can be selected by extension
 or by the fourth argument, with `gzip`, `brotli`, `zstd`, `lz4`, and
-`deflate` available. Set `engine_file_truncate_on_insert=1` to replace an
+`deflate` available. For appendable formats, each insert into a gzip, LZ4,
+or Zstandard file writes a new compressed frame. Reads combine the frames in
+order. Larger batches can improve the compression ratio by giving the encoder
+more rows per frame. Set `engine_file_truncate_on_insert=1` to replace an
 existing file during an insert.
 
 ## Inline format tables

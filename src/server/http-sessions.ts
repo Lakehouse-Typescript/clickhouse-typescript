@@ -1,5 +1,6 @@
 import { ClickHouseError } from '../error-definitions.js';
 import type { ClickHouseEngine } from '../sql/engine.js';
+import { ServerTasks } from './server-tasks.js';
 
 const DEFAULT_TIMEOUT_SECONDS = 60;
 const MAX_TIMEOUT_SECONDS = 3600;
@@ -14,6 +15,7 @@ export interface HttpSession {
 
 /** Sessions keep settings, the current database and temporary tables between requests. Every user has their own. */
 export class HttpSessions {
+  readonly tasks = new ServerTasks();
   private readonly sessions = new Map<string, HttpSession>();
 
   constructor(private readonly engine: ClickHouseEngine) {}
@@ -54,14 +56,17 @@ export class HttpSessions {
   }
 
   dropTemporaryTables(settings: Map<string, string>): void {
-    void this.engine.releaseTemporarySession(settings).catch(warn);
+    this.tasks.track(this.engine.releaseTemporarySession(settings));
   }
 
   async closeAll(): Promise<void> {
-    const sessions = [...this.sessions.values()];
+    await this.tasks.drain();
+    for (const session of this.sessions.values()) {
+      clearTimeout(session.timer);
+      this.dropTemporaryTables(session.settings);
+    }
     this.sessions.clear();
-    for (const session of sessions) clearTimeout(session.timer);
-    await Promise.all(sessions.map((session) => this.engine.releaseTemporarySession(session.settings)));
+    await this.tasks.drain();
   }
 }
 
@@ -73,8 +78,4 @@ function parseTimeout(value: string): number {
       `${MAX_TIMEOUT_SECONDS}. Maximum session timeout could be modified in configuration file.`);
   }
   return timeout;
-}
-
-export function warn(error: unknown): void {
-  process.emitWarning(error instanceof Error ? error : new Error(String(error)));
 }

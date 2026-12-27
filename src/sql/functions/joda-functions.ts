@@ -1,8 +1,8 @@
 import { ClickHouseError } from '../../error-definitions.js';
-import { dateTime64PrecisionOf, timeZoneOf, type DataType } from '../../storage/types.js';
+import { dateTime64PrecisionOf, dateTimeFromWallSeconds, timeZoneOf, type DataType } from '../../storage/types.js';
 import {
   civilFromDays, dateKindOf, dateTime64TypeName, dateTimeTypeName, daysFromCivil, daysInMonth, defaultTimeZone, floorDivideTicks,
-  isoWeek, isoWeekday, offsetReader, wallSecondsReader,
+  isoWeek, isoWeekday, wallSecondsReader,
 } from './civil-time.js';
 import { unixTimestampFormatter } from './date-functions.js';
 import { nullable, type FunctionArgument, type FunctionContext, type ScalarFunction } from './registry.js';
@@ -160,6 +160,7 @@ class ParsedTime {
   private minute = 0;
   private second = 0;
   private offset: number | undefined;
+  private zone: string | undefined;
   fraction = 0;
 
   constructor(private readonly extended: boolean) {}
@@ -243,16 +244,18 @@ class ParsedTime {
     this.offset = offset;
   }
 
-  /** Unix seconds. Each call adds the 12 hours of PM once more, which the real `z` field depends on. */
-  seconds(offsetAt: (seconds: number) => number): number {
-    if (this.halfDay && this.afternoon) this.hour += 12;
-    const wall = this.dayNumber() * 86_400 + this.hour * 3600 + this.minute * 60 + this.second;
-    // ClickHouse looks the offset up as if the wall clock time was UTC.
-    this.offset ??= offsetAt(wall);
-    if (!this.extended && wall < this.offset) {
+  setZone(zone: string): void {
+    this.zone = zone;
+  }
+
+  seconds(defaultZone: string): number {
+    const hour = this.hour + (this.halfDay && this.afternoon ? 12 : 0);
+    const wall = this.dayNumber() * 86_400 + hour * 3600 + this.minute * 60 + this.second;
+    const seconds = this.offset === undefined ? dateTimeFromWallSeconds(wall, this.zone ?? defaultZone) : wall - this.offset;
+    if (!this.extended && seconds < 0) {
       throw new ParseFailure('Seconds since epoch is negative', 'VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE');
     }
-    return wall - this.offset;
+    return seconds;
   }
 
   private dayNumber(): number {
@@ -383,12 +386,7 @@ function fieldParser({ field, count, literal }: PatternPart): FieldParser {
     case 'S': return number(atLeast(2), (time, value) => time.setMicrosecond(value));
     case 'z': return (bytes, start, time) => {
       const zone = bytes.toString('utf8', start);
-      const offsetAt = offsetReader(zone === '' ? defaultTimeZone() : requireTimeZone(zone));
-      try {
-        time.setOffset(offsetAt(time.seconds(offsetAt)));
-      } catch (error) {
-        throw error instanceof ParseFailure ? new ParseFailure(`Unable to parse date time from timezone ${zone}`) : error;
-      }
+      time.setZone(zone === '' ? defaultTimeZone() : requireTimeZone(zone));
       return bytes.length;
     };
     case 'Z': return (bytes, start, time) => {
@@ -440,7 +438,7 @@ function jodaParser(name: string, extended: boolean, mode: FailureMode): ScalarF
     prepare: (args, context) => {
       const parts = splitPattern(patternOf(args, context));
       const parsers = parts.map(fieldParser);
-      const offsetAt = offsetReader(timeZoneArgument(args, 2, context) ?? defaultTimeZone());
+      const zone = timeZoneArgument(args, 2, context) ?? defaultTimeZone();
       const scale = 10n ** BigInt(precisionOf(parts));
       return ([text]) => {
         const bytes = bytesOf(text);
@@ -451,7 +449,7 @@ function jodaParser(name: string, extended: boolean, mode: FailureMode): ScalarF
           if (position < bytes.length) {
             throw new ParseFailure(`Invalid format input ${bytes.toString('utf8')} is malformed at ${bytes.toString('utf8', position)}`);
           }
-          const seconds = time.seconds(offsetAt);
+          const seconds = time.seconds(zone);
           return extended ? BigInt(seconds) * scale + BigInt(time.fraction) : seconds % 4_294_967_296;
         } catch (error) {
           if (!(error instanceof ParseFailure)) throw error;

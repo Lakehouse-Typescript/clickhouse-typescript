@@ -449,8 +449,8 @@ test('date parsing preserves reference timezone offsets at transitions and calen
       [expression + ' AS v' + index, 'toUnixTimestamp64Micro(' + expression + ') AS u' + index]).join(','));
     assert.deepEqual(result.rows[0], {
       v0: '2024-03-31 01:30:00.000000', u0: 1711845000000000n,
-      v1: '2024-10-27 02:30:00.000000', u1: 1729992600000000n,
-      v2: '2024-03-10 03:30:00.000000', u2: 1710055800000000n,
+      v1: '2024-10-27 02:30:00.000000', u1: 1729989000000000n,
+      v2: '2024-03-10 01:30:00.000000', u2: 1710052200000000n,
       v3: '2024-10-06 01:45:00.000000', u3: 1728141300000000n,
       v4: '0000-01-01 00:00:00.000000', u4: -62167222408000000n,
       v5: '9999-12-31 23:59:59.999999', u5: 253402318799999999n,
@@ -458,6 +458,26 @@ test('date parsing preserves reference timezone offsets at transitions and calen
     });
     const formatted = await engine.execute('SELECT ' + historicalFormatExpression + ' AS v');
     assert.deepEqual(formatted.rows, [{ v: '1972-01-07 01:15:30 -0014' }]);
+  });
+});
+
+test('formatted dates resolve local clock changes and respect explicit offsets', async () => {
+  await withEngine(async (engine) => {
+    for (const [text, zone, expected] of [
+      ['2024-03-10 02:30:00', 'America/New_York', 1710052200],
+      ['2024-03-10 03:30:00', 'America/New_York', 1710055800],
+      ['2024-10-27 02:30:00', 'Europe/Berlin', 1729989000],
+    ]) {
+      const result = await engine.execute(`SELECT
+        toUnixTimestamp(parseDateTime('${text}', '%F %T', '${zone}')) AS a,
+        toUnixTimestamp(parseDateTimeInJodaSyntax('${text}', 'yyyy-MM-dd HH:mm:ss', '${zone}')) AS b,
+        toUnixTimestamp(parseDateTimeInJodaSyntax('${text} ${zone}', 'yyyy-MM-dd HH:mm:ss z', 'UTC')) AS c`);
+      assert.deepEqual(result.rows, [{ a: expected, b: expected, c: expected }]);
+    }
+    const explicit = await engine.execute(`SELECT
+      toUnixTimestamp(parseDateTime('2024-10-27 02:30:00 +0100', '%F %T %z', 'Europe/Berlin')) AS a,
+      toUnixTimestamp(parseDateTimeInJodaSyntax('2024-10-27 02:30:00 +0100', 'yyyy-MM-dd HH:mm:ss Z', 'Europe/Berlin')) AS b`);
+    assert.deepEqual(explicit.rows, [{ a: 1729992600, b: 1729992600 }]);
   });
 });
 

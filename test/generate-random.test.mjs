@@ -22,7 +22,8 @@ async function withEngine(run) {
 }
 
 function reference(sql, setup = []) {
-  const result = spawnSync(binary, ['local', '--max_threads', '1', '--multiquery', '-q',
+  // Keep the infinite generator on the probe side. Building a hash table from it never finishes.
+  const result = spawnSync(binary, ['local', '--max_threads', '1', '--query_plan_join_swap_table=false', '--multiquery', '-q',
     [...setup, sql].join('; ') + ' FORMAT JSONEachRow'], {
     encoding: 'utf8', timeout: 60_000, maxBuffer: 16 * 1024 * 1024,
   });

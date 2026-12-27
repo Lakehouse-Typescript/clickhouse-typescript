@@ -912,8 +912,10 @@ export class MergeTreeStore {
     await this.setVolumeMerges(false);
     for (const timer of this.inactivePartCleanupTimers.values()) clearTimeout(timer);
     this.inactivePartCleanupTimers.clear();
-    while (this.backgroundTasks.size > 0 || this.tableLocks.size > 0) {
-      await Promise.allSettled([...this.backgroundTasks, ...this.tableLocks.values()]);
+    while (this.backgroundTasks.size > 0 || this.tableLocks.size > 0 || this.activeReaders.size > 0) {
+      await Promise.allSettled([
+        ...this.backgroundTasks, ...this.tableLocks.values(), ...Array.from(this.activeReaders.keys(), (key) => this.waitForReaders(key)),
+      ]);
     }
     this.opened = false;
   }
@@ -5947,7 +5949,11 @@ export class MergeTreeStore {
       try {
         if (parts !== undefined) {
           this.deleteAfterReaders.delete(key);
-          await this.removeParts(key, [...parts]);
+          // A close can start after the last reader leaves the map and before its deferred deletes finish.
+          const cleanup = this.removeParts(key, [...parts]);
+          this.backgroundTasks.add(cleanup);
+          try { await cleanup; }
+          finally { this.backgroundTasks.delete(cleanup); }
         }
       } finally {
         const waiters = this.readerWaiters.get(key) ?? [];
@@ -5961,6 +5967,7 @@ export class MergeTreeStore {
 
   private async acquireReader(key: string): Promise<void> {
     while (true) {
+      if (this.closing) throw new ClickHouseError('ABORTED', 'The store is closing');
       if (this.alteringTables.has(key)) {
         await new Promise<void>((resolveWaiter) => {
           const waiters = this.alterWaiters.get(key) ?? [];

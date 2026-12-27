@@ -27,6 +27,8 @@ import {
   type NativeBlockReader,
 } from '../protocol/native.js';
 import { parseNativeQueryParameter } from '../protocol/native-query-parameters.js';
+import { NativeSocketReader, NativeStreamReader } from '../protocol/native-stream-reader.js';
+import { ServerTasks } from './server-tasks.js';
 
 const SERVER_PROTOCOL_REVISION = 54_459;
 const MIN_PROTOCOL_VERSION_WITH_ADDENDUM = 54_458;
@@ -52,7 +54,7 @@ const MIN_PROTOCOL_VERSION_WITH_INITIAL_QUERY_START_TIME = 54_449;
 const MIN_PROTOCOL_VERSION_WITH_OPENTELEMETRY = 54_442;
 const MIN_REVISION_WITH_NATIVE_BLOCK_INFO = 51_903;
 const [VERSION_MAJOR = 0, VERSION_MINOR = 0, VERSION_PATCH = 0] = SERVER_VERSION.split('.').map(Number);
-const socketsByServer = new WeakMap<Server, Set<Socket>>();
+const connections = new WeakMap<Server, { sockets: Set<Socket>; tasks: ServerTasks }>();
 
 export interface NativeTcpServerOptions {
   readonly host?: string;
@@ -69,20 +71,17 @@ interface NativeQuery {
 
 export function createNativeTcpServer(engine: ClickHouseEngine): Server {
   const sockets = new Set<Socket>();
+  const tasks = new ServerTasks();
   const server = createServer((socket) => {
     sockets.add(socket);
     socket.setNoDelay(true);
     socket.once('close', () => sockets.delete(socket));
     const sessionSettings = new Map<string, string>();
-    void handleConnection(engine, socket, sessionSettings)
-      .catch(() => socket.destroy())
-      .finally(() => {
-        void engine.releaseTemporarySession(sessionSettings).catch((error: unknown) => {
-          process.emitWarning(error instanceof Error ? error : new Error(String(error)));
-        });
-      });
+    tasks.track(handleConnection(engine, socket, sessionSettings)
+      .catch(() => { socket.destroy(); })
+      .finally(() => engine.releaseTemporarySession(sessionSettings)));
   });
-  socketsByServer.set(server, sockets);
+  connections.set(server, { sockets, tasks });
   return server;
 }
 
@@ -108,11 +107,14 @@ export async function listenNativeTcpServer(
 }
 
 export async function closeNativeTcpServer(server: Server): Promise<void> {
-  if (!server.listening) return;
-  for (const socket of socketsByServer.get(server) ?? []) socket.destroy();
-  await new Promise<void>((resolve, reject) => {
-    server.close((error) => error === undefined ? resolve() : reject(error));
-  });
+  const state = connections.get(server);
+  for (const socket of state?.sockets ?? []) socket.destroy();
+  if (server.listening) {
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => error === undefined ? resolve() : reject(error));
+    });
+  }
+  await state?.tasks.drain();
 }
 
 async function handleConnection(
@@ -120,7 +122,7 @@ async function handleConnection(
   socket: Socket,
   sessionSettings: Map<string, string>,
 ): Promise<void> {
-  const reader = new SocketByteReader(socket);
+  const reader = new NativeSocketReader(socket, MAX_STRING_BYTES, 'client');
   const packet = await readVarUInt(reader);
   if (packet !== 0n) throw new Error(`Expected Native Hello packet, got ${packet}`);
 
@@ -263,7 +265,7 @@ async function handleConnection(
 
 /** Runs a query while it watches the connection. Returns nothing when the client has cancelled the query. */
 async function runCancellable(
-  reader: SocketByteReader, execute: (onStart: (query: QueryControl) => void) => Promise<QueryResult>,
+  reader: NativeSocketReader, execute: (onStart: (query: QueryControl) => void) => Promise<QueryResult>,
 ): Promise<QueryResult | undefined> {
   let running = true;
   let cancelled = false;
@@ -294,7 +296,7 @@ async function runCancellable(
   }
 }
 
-async function readQuery(reader: SocketByteReader, clientProtocolRevision: number): Promise<NativeQuery> {
+async function readQuery(reader: NativeSocketReader, clientProtocolRevision: number): Promise<NativeQuery> {
   const queryId = await readBoundedString(reader);
   if (clientProtocolRevision >= MIN_REVISION_WITH_CLIENT_INFO) {
     await reader.readBytes(1);
@@ -375,7 +377,7 @@ async function readQuery(reader: SocketByteReader, clientProtocolRevision: numbe
 async function handleNativeTableStatus(
   engine: ClickHouseEngine,
   socket: Socket,
-  reader: SocketByteReader,
+  reader: NativeSocketReader,
   defaultDatabase: string,
   clientProtocolRevision: number,
 ): Promise<void> {
@@ -403,7 +405,7 @@ async function handleNativeTableStatus(
 }
 
 async function consumeInsertQueryData(
-  reader: SocketByteReader,
+  reader: NativeSocketReader,
   compressed: boolean,
   clientProtocolRevision: number,
 ): Promise<boolean> {
@@ -420,7 +422,7 @@ async function consumeInsertQueryData(
 }
 
 async function readExternalTables(
-  reader: SocketByteReader,
+  reader: NativeSocketReader,
   compressed: boolean,
   clientProtocolRevision: number,
 ): Promise<ExternalTableInput[]> {
@@ -460,7 +462,7 @@ async function readExternalTables(
 async function handleNativeInsert(
   engine: ClickHouseEngine,
   socket: Socket,
-  reader: SocketByteReader,
+  reader: NativeSocketReader,
   query: NativeQuery,
   origin: QueryOrigin,
   defaultDatabase: string,
@@ -649,97 +651,14 @@ async function writeSocket(socket: Socket, data: Buffer): Promise<void> {
   });
 }
 
-class SocketByteReader implements NativeBlockReader {
-  private readonly iterator: AsyncIterator<Buffer | string>;
-  private readonly chunks: Buffer[] = [];
-  private available = 0;
-  private pending: Promise<void> | undefined;
-  private closed = false;
-
-  constructor(socket: Socket) {
-    this.iterator = socket[Symbol.asyncIterator]();
+class CompressedDataReader extends NativeStreamReader {
+  constructor(private readonly source: NativeSocketReader) {
+    super(MAX_STRING_BYTES);
   }
 
-  peekBytes(): Buffer { return this.chunks.length === 1 ? this.chunks[0]! : Buffer.concat(this.chunks); }
-
-  async readBytes(length: number): Promise<Buffer> {
-    if (this.closed) throw new Error('Native connection reader is closed');
-    if (!Number.isSafeInteger(length) || length < 0 || length > MAX_STRING_BYTES) {
-      throw new Error(`Invalid Native read length ${length}`);
-    }
-    while (this.available < length) await this.receive();
-    this.available -= length;
-    const first = this.chunks[0];
-    if (length === 0 || first === undefined) return Buffer.alloc(0);
-    if (first.byteLength > length) {
-      this.chunks[0] = first.subarray(length);
-      return first.subarray(0, length);
-    }
-    const parts: Buffer[] = [];
-    for (let missing = length; missing > 0;) {
-      const chunk = this.chunks[0]!;
-      if (chunk.byteLength <= missing) this.chunks.shift();
-      else this.chunks[0] = chunk.subarray(missing);
-      parts.push(chunk.subarray(0, missing));
-      missing -= Math.min(chunk.byteLength, missing);
-    }
-    return parts.length === 1 ? parts[0]! : Buffer.concat(parts, length);
-  }
-
-  /** Waits for the next byte and leaves it where it is. */
-  async peekByte(): Promise<number> {
-    while (this.available === 0) await this.receive();
-    return this.chunks[0]![0]!;
-  }
-
-  skipByte(): void {
-    const first = this.chunks[0]!;
-    this.available -= 1;
-    if (first.byteLength === 1) this.chunks.shift();
-    else this.chunks[0] = first.subarray(1);
-  }
-
-  close(): void {
-    this.closed = true;
-  }
-
-  /** Waits for more data. Several callers can wait for the same data. */
-  private receive(): Promise<void> {
-    this.pending ??= this.iterator.next().then((next) => {
-      this.pending = undefined;
-      if (next.done === true) throw new Error('Native client disconnected');
-      const chunk = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value);
-      if (chunk.byteLength === 0) return;
-      this.chunks.push(chunk);
-      this.available += chunk.byteLength;
-    });
-    return this.pending;
-  }
-}
-
-class CompressedDataReader implements NativeBlockReader {
-  private buffered: Buffer<ArrayBufferLike> = Buffer.alloc(0);
-
-  constructor(private readonly source: SocketByteReader) {}
-
-  peekBytes(): Buffer { return this.buffered; }
-
-  async readBytes(length: number): Promise<Buffer> {
-    if (!Number.isSafeInteger(length) || length < 0 || length > MAX_STRING_BYTES) {
-      throw new Error(`Invalid compressed Native read length ${length}`);
-    }
-    while (this.buffered.byteLength < length) await this.readFrame();
-    const value = this.buffered.subarray(0, length);
-    this.buffered = this.buffered.subarray(length);
-    return value;
-  }
-
-  private async readFrame(): Promise<void> {
+  protected async nextChunk(): Promise<Buffer> {
     const prefix = await this.source.readBytes(BLOCK_PREFIX_BYTES);
     const payload = await this.source.readBytes(compressedPayloadLength(prefix, MAX_STRING_BYTES));
-    const decoded = decodeCompressedBlock(prefix, payload);
-    this.buffered = this.buffered.byteLength === 0
-      ? decoded
-      : Buffer.concat([this.buffered, decoded], this.buffered.byteLength + decoded.byteLength);
+    return decodeCompressedBlock(prefix, payload);
   }
 }

@@ -6,7 +6,7 @@ import { formatContentType, formatHttpResult, readExternalFiles, runHttpQuery } 
 import { HttpReply } from './http-reply.js';
 import { HttpResultStream, resultFormat } from './http-result-stream.js';
 import { httpCredentials, httpQueryParameters, httpQuerySettings, isEnabled, readHttpInput, type HttpCredentials } from './http-request.js';
-import { HttpSessions, warn, type HttpSession } from './http-sessions.js';
+import { HttpSessions, type HttpSession } from './http-sessions.js';
 import { PLAY_PAGE } from './play-page.js';
 import { handleReplicationPartRequest } from './replication-part.js';
 
@@ -28,14 +28,14 @@ export function createHttpServer(engine: ClickHouseEngine, options: HttpServerOp
   const server = createServer({ keepAliveTimeout: KEEP_ALIVE_MILLISECONDS }, (request, response) => {
     // A server that is closing answers what has arrived. Clients have to connect to another one after that.
     if (!server.listening) response.shouldKeepAlive = false;
-    void handleRequest(engine, request, response, maxQueryBytes, sessions).catch((error: unknown) => {
+    sessions.tasks.track(handleRequest(engine, request, response, maxQueryBytes, sessions).catch((error: unknown) => {
       if (response.headersSent) response.destroy();
       else new HttpReply(request, response).sendError(error);
-    });
+    }));
   });
   server.maxRequestsPerSocket = MAX_REQUESTS_PER_CONNECTION;
   sessionsByServer.set(server, sessions);
-  server.once('close', () => { void sessions.closeAll().catch(warn); });
+  server.on('close', () => { void sessions.closeAll(); });
   return server;
 }
 

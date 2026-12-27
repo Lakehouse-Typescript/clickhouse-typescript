@@ -58,7 +58,8 @@
     "test": "npm run build && node --test test/*.test.mjs",
     "start": "node dist/main.js",
     "dev": "tsx src/main.ts",
-    "prepack": "npm run build -- --sourceMap false --declarationMap false"
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "prepack": "npm run clean && npm run build -- --sourceMap false --declarationMap false"
   },
   "devDependencies": {
     "@babel/parser": ">=7.29.21",

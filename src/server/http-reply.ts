@@ -1,7 +1,8 @@
 import { randomInt } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { hostname } from 'node:os';
-import { Duplex, type Transform } from 'node:stream';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { describeError, errorText, httpStatusForError } from '../error-classification.js';
 import type { QueryResult } from '../sql/engine.js';
 import type { QueryControl } from '../sql/query-control.js';
@@ -36,7 +37,8 @@ export class HttpReply {
   private query: QueryControl | undefined;
   private started = false;
   /** Set while a result is sent in parts. */
-  private parts: { readonly compressor: Transform | undefined; readonly blocks: BlockCompression | undefined } | undefined;
+  private parts: { readonly input: Transform; readonly finished: Promise<void> } |
+    { readonly input: ServerResponse; readonly finished?: never } | undefined;
 
   constructor(private readonly request: IncomingMessage, private readonly response: ServerResponse) {
     // A client that goes away needs no answer, so that a query that only reads can stop.
@@ -79,25 +81,37 @@ export class HttpReply {
     const encoding = this.contentEncoding();
     for (const [name, value] of responseHeaders(query?.settings.get('http_response_headers'))) response.setHeader(name, value);
     const file = fileCompression(query?.settings.get('compression'));
-    let compressor = file === undefined ? undefined : compressionStream(file.method, this.compressionLevel());
+    // Keep the same layers as sendResult, from the file out to the HTTP connection.
+    const stages: Transform[] = [];
+    if (file !== undefined) stages.push(compressionStream(file.method, this.compressionLevel()));
+    if (compressBlocks) {
+      const method = this.blockCompression();
+      stages.push(new Transform({
+        transform(chunk: Buffer, _encoding, done) {
+          try { done(null, encodeCompressedBlocks(chunk, method)); }
+          catch (error) { done(error as Error); }
+        },
+      }));
+    }
     if (encoding !== undefined) {
       response.setHeader('Content-Encoding', encoding);
-      const encoder = compressionStream(encoding, this.compressionLevel());
-      compressor = compressor === undefined ? encoder : pair(compressor, encoder);
+      stages.push(compressionStream(encoding, this.compressionLevel()));
     }
-    compressor?.pipe(response, { end: false });
     response.statusCode = 200;
-    this.parts = { compressor, blocks: compressBlocks ? this.blockCompression() : undefined };
+    const input = stages[0];
+    this.parts = input === undefined ? { input: response } : {
+      input,
+      finished: pipeline([...stages, response], { end: false }).catch(() => { response.destroy(); }),
+    };
   }
 
   /** Sends a part of a result, and waits while the client is slow. */
   async sendPart(chunks: readonly Buffer[]): Promise<void> {
     const { response } = this;
-    const { compressor, blocks } = this.parts!;
-    const target = compressor ?? response;
+    const target = this.parts!.input;
     for (const chunk of chunks) {
       if (response.destroyed) return;
-      if (target.write(blocks === undefined ? chunk : encodeCompressedBlocks(chunk, blocks))) continue;
+      if (target.write(chunk)) continue;
       const seconds = Number(this.query?.settings.get('http_send_timeout') ?? SEND_TIMEOUT) || SEND_TIMEOUT;
       await new Promise<void>((resolve) => {
         const timer = setTimeout(() => { response.destroy(); }, seconds * 1000);
@@ -114,11 +128,11 @@ export class HttpReply {
   }
 
   endResult(): void {
-    const { compressor } = this.parts!;
-    if (compressor === undefined) this.response.end();
+    const { input, finished } = this.parts!;
+    if (!finished) this.response.end();
     else {
-      compressor.once('end', () => { this.response.end(); });
-      compressor.end();
+      input.end();
+      void finished.then(() => { if (!this.response.destroyed) this.response.end(); });
     }
   }
 
@@ -156,15 +170,14 @@ export class HttpReply {
   /** Ends a result with an error. The answer stays incomplete, so that clients that ignore the text notice it, too. */
   private breakOff(message: string): void {
     const { response, exceptionTag } = this;
-    const { compressor, blocks } = this.parts!;
+    const { input, finished } = this.parts!;
     const text = Buffer.from(`\r\n__exception__\r\n${exceptionTag}\r\n${message}` +
       `${Buffer.byteLength(message)} ${exceptionTag}\r\n__exception__\r\n`);
-    const data = blocks === undefined ? text : encodeCompressedBlocks(text, blocks);
     const close = (): void => { response.socket?.end(); };
-    if (compressor === undefined) response.write(data, close);
+    if (!finished) response.write(text, close);
     else {
-      compressor.once('end', () => { response.write('', close); });
-      compressor.end(data);
+      input.end(text);
+      void finished.then(() => { if (!response.destroyed) response.write('', close); });
     }
   }
 
@@ -238,11 +251,6 @@ export class HttpReply {
     response.statusCode = status;
     response.end(request.method === 'HEAD' ? undefined : data);
   }
-}
-
-/** One stream that compresses what the first one has compressed. */
-function pair(first: Transform, second: Transform): Transform {
-  return Duplex.from({ writable: first, readable: first.pipe(second) }) as Transform;
 }
 
 /** Removes characters that could end a header line. */

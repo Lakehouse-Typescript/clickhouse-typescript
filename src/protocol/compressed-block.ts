@@ -73,13 +73,15 @@ export function decodeCompressedBlocks(body: Buffer, maxBytes: number): Buffer {
     const prefix = readExactly(body, offset, BLOCK_PREFIX_BYTES);
     const length = compressedPayloadLength(prefix);
     offset += BLOCK_PREFIX_BYTES;
+    if (prefix.readUInt32LE(21) > maxBytes - total) {
+      throw new ClickHouseError('QUERY_IS_TOO_LARGE', `Request body exceeds ${maxBytes} bytes`);
+    }
     const block = decodeCompressedBlock(prefix, readExactly(body, offset, length));
     offset += length;
     total += block.byteLength;
-    if (total > maxBytes) throw new ClickHouseError('QUERY_IS_TOO_LARGE', `Request body exceeds ${maxBytes} bytes`);
     blocks.push(block);
   }
-  return Buffer.concat(blocks);
+  return blocks.length === 1 ? blocks[0]! : Buffer.concat(blocks, total);
 }
 
 function readExactly(body: Buffer, offset: number, length: number): Buffer {
@@ -145,9 +147,18 @@ export function compressLz4Block(data: Uint8Array): Buffer {
 
 export function decompressLz4Block(data: Buffer, size: number): Buffer {
   const output = Buffer.allocUnsafe(size);
+  if (readLz4Block(data, output, 0, 0, size) !== size) {
+    throw new ClickHouseError('CANNOT_DECOMPRESS', 'Unexpected LZ4 block length');
+  }
+  return output;
+}
+
+/** With no output, measure the block before allocating space for a frame of unknown length. */
+export function readLz4Block(
+  data: Buffer, output: Buffer | undefined, written: number, historyStart: number, limit: number,
+): number {
   const invalid = (): ClickHouseError => new ClickHouseError('CANNOT_DECOMPRESS', 'Cannot decompress LZ4-encoded data');
   let read = 0;
-  let written = 0;
   const readLength = (start: number): number => {
     let length = start;
     if (start !== 15) return length;
@@ -162,22 +173,26 @@ export function decompressLz4Block(data: Buffer, size: number): Buffer {
   while (read < data.byteLength) {
     const token = data[read++]!;
     const literals = readLength(token >> 4);
-    if (read + literals > data.byteLength || written + literals > size) throw invalid();
-    data.copy(output, written, read, read + literals);
+    if (read + literals > data.byteLength || written + literals > limit) throw invalid();
+    if (output !== undefined) data.copy(output, written, read, read + literals);
     read += literals;
     written += literals;
     if (read === data.byteLength) break;
     if (read + 2 > data.byteLength) throw invalid();
     const offset = data[read]! | data[read + 1]! << 8;
     read += 2;
-    if (offset === 0 || offset > written) throw invalid();
+    if (offset === 0 || offset > written - historyStart) throw invalid();
     const length = readLength(token & 15) + MIN_MATCH;
-    if (written + length > size) throw invalid();
-    // The ranges may overlap: such a match repeats the last bytes.
-    if (offset >= length) output.copyWithin(written, written - offset, written - offset + length);
-    else for (let index = 0; index < length; index += 1) output[written + index] = output[written - offset + index]!;
+    if (written + length > limit) throw invalid();
+    if (output !== undefined) {
+      // Once one period is available, copy the whole repeated prefix on each step.
+      for (let copied = 0; copied < length;) {
+        const take = Math.min(offset + copied, length - copied);
+        output.copyWithin(written + copied, written - offset, written - offset + take);
+        copied += take;
+      }
+    }
     written += length;
   }
-  if (written !== size) throw invalid();
-  return output;
+  return written;
 }

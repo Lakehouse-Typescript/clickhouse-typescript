@@ -6,6 +6,7 @@ import test from 'node:test';
 import { ClickHouseEngine, MergeTreeStore } from '../dist/index.js';
 import { parseExpression } from '../dist/sql/parser.js';
 import { createStreamingAggregation } from '../dist/sql/streaming-aggregates.js';
+import { queryText, withEngine } from './helpers/sql-cases.mjs';
 
 test('mixed column aggregates build only the first row of each group across blocks', () => {
   const key = { kind: 'identifier', name: 'k' };
@@ -393,6 +394,7 @@ test('conditional aggregates bind flags and comparisons without dropping unmatch
     { kind: 'function', name: 'countif', arguments: [flag] },
     ...['sumif', 'avgif', 'minif', 'maxif'].map((name) => ({ kind: 'function', name, arguments: [v, flag] })),
     { kind: 'function', name: 'countif', arguments: [positive] },
+    ...['countif', 'anyif', 'anylastif'].map((name) => ({ kind: 'function', name, arguments: [v, flag] })),
   ];
   const stream = createStreamingAggregation([k], calls, {
     typeOf: (expr) => expr === k ? 'Int32' : expr === v ? 'Nullable(Int64)' : 'Nullable(UInt8)',
@@ -411,10 +413,28 @@ test('conditional aggregates bind flags and comparisons without dropping unmatch
   keys.forEach((_, i) => add(i));
   assert.deepEqual(built, [0, 1]);
   assert.deepEqual(stream.finish().map(({ value }) => calls.map((_, i) => value(i))), [
-    [0n, null, null, null, null, 0n],
-    [3n, 2n, 1, -2n, 4n, 4n],
+    [0n, null, null, null, null, 0n, 0n, null, null],
+    [3n, 2n, 1, -2n, 4n, 4n, 2n, 4n, -2n],
   ]);
 });
+
+test('aggregate inputs are evaluated even when their rows cannot change the result', () => withEngine(async (engine) => {
+  await engine.execute('CREATE TABLE t (id UInt32, flag UInt8) ENGINE=MergeTree ORDER BY id');
+  await engine.execute('INSERT INTO t VALUES (1,1),(2,0)');
+  const value = 'intDiv(1, 2 - id)';
+  const calls = [
+    `any(${value})`, `argMin(${value}, id)`, `argMax(${value}, -id)`,
+    `argMinIf(id, ${value}, flag)`, `argMaxIf(${value}, id, flag)`, `uniqExactIf(id, ${value}, flag)`,
+    ...['count', 'sum', 'avg', 'min', 'max', 'any', 'anyLast', 'uniqExact'].map((name) => `${name}If(${value}, flag)`),
+  ];
+  for (const suffix of ['', ' SETTINGS rows_before_aggregation=1']) {
+    for (const call of calls) {
+      const sql = `SELECT ${call} FROM t`;
+      await assert.rejects(engine.execute(sql + suffix), /Division by zero/, sql + suffix);
+      assert.equal(await queryText(engine, sql + ' WHERE flag' + suffix), '1', sql);
+    }
+  }
+}));
 
 test('string and nullable conditions build one row per group, including groups with no matches', () => {
   const types = { k: 'UInt32', s: 'LowCardinality(Nullable(String))', v: 'Nullable(UInt64)', flag: 'Nullable(UInt8)' };
@@ -527,7 +547,7 @@ test('filtered selection and distinct counts share state across blocks and row f
   ]);
 });
 
-test('MergeTree argMinIf, argMaxIf and uniqExactIf match full groups across parts and deletes', async (t) => {
+test('MergeTree conditional selection and counts match full groups across parts and deletes', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'block-filtered-selection-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const store = new MergeTreeStore(root, { mergeAfterParts: 100 });
@@ -538,6 +558,7 @@ test('MergeTree argMinIf, argMaxIf and uniqExactIf match full groups across part
   async function compare(grouped, condition) {
     const sql = 'SELECT ' + (grouped ? 'k, ' : '') +
       `argMinIf(v, score, ${condition}) AS lo, argMaxIf(v, score, ${condition}) AS hi, ` +
+      `anyIf(v, ${condition}) AS a, anyLastIf(v, ${condition}) AS b, countIf(v, ${condition}) AS c, ` +
       `uniqExactIf(v, ${condition}) AS n, argMaxIf(id, id, ${condition}) AS latest FROM t WHERE id > 0` +
       (grouped ? ' GROUP BY k ORDER BY k' : '');
     const actual = await engine.execute(sql);
@@ -548,15 +569,15 @@ test('MergeTree argMinIf, argMaxIf and uniqExactIf match full groups across part
     assert.deepEqual(actual.statistics, reference.statistics);
     return actual.rows;
   }
-  assert.deepEqual(await compare(false, 'flag'), [{ lo: null, hi: null, n: 0n, latest: 0 }]);
+  assert.deepEqual(await compare(false, 'flag'), [{ lo: null, hi: null, a: null, b: null, c: 0n, n: 0n, latest: 0 }]);
   await engine.execute("INSERT INTO t VALUES (1,1,'a',9007199254740992,1),(2,1,'b',9007199254740993,2)," +
     "(3,1,'c',9007199254740995,NULL),(4,2,'x',1,0),(5,3,NULL,1,1)");
   await engine.execute("INSERT INTO t VALUES (6,1,'d',9007199254740993,1),(7,1,'a',NULL,1)," +
     "(8,1,NULL,9007199254740994,1),(9,3,'y',NULL,1)");
   assert.deepEqual(await compare(true, 'flag'), [
-    { k: 1, lo: 'a', hi: 'b', n: 3n, latest: 8 },
-    { k: 2, lo: null, hi: null, n: 0n, latest: 0 },
-    { k: 3, lo: null, hi: null, n: 1n, latest: 9 },
+    { k: 1, lo: 'a', hi: 'b', a: 'a', b: 'a', c: 4n, n: 3n, latest: 8 },
+    { k: 2, lo: null, hi: null, a: null, b: null, c: 0n, n: 0n, latest: 0 },
+    { k: 3, lo: null, hi: null, a: 'y', b: 'y', c: 1n, n: 1n, latest: 9 },
   ]);
   await compare(false, 'id > 2 AND (k = 1 OR id < 6)');
   await compare(true, 'id % 2 = 0');
@@ -568,7 +589,7 @@ test('MergeTree argMinIf, argMaxIf and uniqExactIf match full groups across part
     'SELECT argMaxIf(intDiv(1, 2 - id), 10 - id, flag) FROM t WHERE id < 3',
   ), /Division by zero/);
   await engine.execute('DELETE FROM t WHERE id IN (2, 3, 8)');
-  assert.deepEqual((await compare(true, 'flag'))[0], { k: 1, lo: 'a', hi: 'd', n: 2n, latest: 7 });
+  assert.deepEqual((await compare(true, 'flag'))[0], { k: 1, lo: 'a', hi: 'd', a: 'a', b: 'a', c: 3n, n: 2n, latest: 7 });
 });
 
 test('MergeTree integer sums match row evaluation across parts, overflow and deletion masks', async (t) => {

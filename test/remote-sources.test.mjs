@@ -34,3 +34,48 @@ test('remote reads table functions of another server and keeps the codes of its 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('remote Native reads a single large block with duplicate column names', async () => {
+  const { queryNativeRemote } = await import('../dist/protocol/native-client.js');
+  const count = 150_000;
+  // Serve one block as a remote server with a larger block size would.
+  const server = createNativeTcpServer({
+    authenticateUser: async () => true,
+    databaseExists: async () => true,
+    sessionDatabase: () => undefined,
+    releaseTemporarySession: async () => {},
+    execute: async () => ({
+      kind: 'rows', columns: ['x', 'x'], columnTypes: ['UInt32', 'UInt32'],
+      rows: Array.from({ length: count }, (_, x) => ({ x })),
+      columnValues: Array.from({ length: count }, (_, x) => [x, x + 1]),
+    }),
+  });
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const remote = { host: '127.0.0.1', port: server.address().port, user: 'default', password: '', secure: false, compression: false };
+    const result = await queryNativeRemote(remote, 'SELECT number AS x, number + 1 AS x FROM numbers(150000)');
+    assert.equal(result.rows.length, count);
+    assert.deepEqual(result.columnValues[0], [0, 1]);
+    assert.deepEqual(result.columnValues.at(-1), [count - 1, count]);
+  } finally { await closeNativeTcpServer(server); }
+});
+
+test('Native reads preserve a split field, simultaneous lookahead and the next packet', async () => {
+  const { NativeStreamReader } = await import('../dist/protocol/native-stream-reader.js');
+  const chunks = [Buffer.of(3, 1), Buffer.alloc(0), Buffer.of(2), Buffer.of(3, 4, 5, 6)];
+  const reader = new class extends NativeStreamReader {
+    async nextChunk() {
+      if (chunks.length === 0) throw new Error('disconnected');
+      return chunks.shift();
+    }
+  }(8);
+  assert.deepEqual(await Promise.all([reader.peekByte(), reader.peekByte()]), [3, 3]);
+  reader.skipByte();
+  assert.equal((await reader.readBytes(0)).length, 0);
+  assert.deepEqual(await reader.readBytes(4), Buffer.of(1, 2, 3, 4));
+  assert.deepEqual(reader.peekBytes(), Buffer.of(5, 6));
+  await assert.rejects(reader.readBytes(9), /length/);
+  assert.deepEqual(await reader.readBytes(2), Buffer.of(5, 6));
+  await assert.rejects(reader.readBytes(1), /disconnected/);
+});

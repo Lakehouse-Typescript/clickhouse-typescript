@@ -28,6 +28,23 @@ function totals(n, s) {
   return { k: 0, n: BigInt(n), s: BigInt(s) };
 }
 
+test('LIMIT 0 skips detail reads and still computes requested totals', async () => {
+  await withEngine(async (engine) => {
+    await engine.execute('CREATE TABLE t (number UInt64) ENGINE=MergeTree ORDER BY number');
+    await engine.execute('INSERT INTO t SELECT number FROM numbers(20)');
+    for (const source of ['numbers(20)', 't']) {
+      const query = select.replace('numbers(20)', source);
+      const empty = await engine.execute(query + ' LIMIT 0 OFFSET 3');
+      assert.deepEqual(empty.rows, []);
+      assert.equal(empty.statistics.rowsRead, 0);
+      const result = await engine.execute(query + ' WITH TOTALS LIMIT 0');
+      assert.deepEqual(result.rows, []);
+      assert.deepEqual(result.totals, totals(20, 190));
+      assert.equal(result.statistics.rowsRead, 20);
+    }
+  });
+});
+
 test('totals modes include the appropriate groups and overflow rows', async () => {
   await withEngine(async (engine) => {
     const expected = {

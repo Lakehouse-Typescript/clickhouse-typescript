@@ -98,27 +98,29 @@ function parsePath(path: string): readonly PathStep[] {
   return steps;
 }
 
-function selectPath(root: JsonNode | undefined, path: string): readonly JsonNode[] {
+/** Visit matches in document order. JSON_EXISTS and JSON_VALUE can stop on the first usable match. */
+function visitPath(root: JsonNode | undefined, path: string, accept: (node: JsonNode) => boolean): boolean {
   const steps = parsePath(path);
-  let nodes: readonly JsonNode[] = root === undefined ? [] : [root];
-  for (const step of steps) {
-    const selected: JsonNode[] = [];
-    for (const node of nodes) {
-      if (step.kind === 'key') {
-        if (node.kind === 'Object') {
-          const item = node.entries.find(([key]) => key === step.key);
-          if (item !== undefined) selected.push(item[1]);
-        }
-      } else if (node.kind === 'Array') {
-        if (step.ranges === undefined) selected.push(...node.values);
-        else for (const [start, end] of step.ranges) {
-          for (let i = start; i < Math.min(end, node.values.length); i++) selected.push(node.values[i]!);
-        }
+  const visit = (node: JsonNode, index: number): boolean => {
+    const step = steps[index];
+    if (step === undefined) return accept(node);
+    if (step.kind === 'key') {
+      if (node.kind !== 'Object') return false;
+      const item = node.entries.find(([key]) => key === step.key);
+      return item !== undefined && visit(item[1], index + 1);
+    }
+    if (node.kind !== 'Array') return false;
+    if (step.ranges === undefined) {
+      for (const child of node.values) if (visit(child, index + 1)) return true;
+    } else {
+      for (const [start, end] of step.ranges) {
+        const limit = Math.min(end, node.values.length);
+        for (let i = start; i < limit; i++) if (visit(node.values[i]!, index + 1)) return true;
       }
     }
-    nodes = selected;
-  }
-  return nodes;
+    return false;
+  };
+  return root !== undefined && visit(root, 0);
 }
 
 function pathResultType(pathType: DataType, leaf: DataType): DataType | undefined {
@@ -165,12 +167,19 @@ export function evaluateSqlJsonPath(
   const evaluate = (path: unknown): ColumnValue => {
     if (Array.isArray(path)) return path.map(evaluate);
     if (typeof path !== 'string') throw new Error('JSONPath must be a constant string');
-    const matches = selectPath(root, path);
-    if (name === 'json_exists') return Number(matches.length !== 0);
-    if (name === 'json_query') return matches.length === 0 ? '' : '[' + matches.map(jsonText).join(', ') + ']';
-    const first = matches.find((node) => allowComplex || (node.kind !== 'Array' && node.kind !== 'Object'));
-    if (first === undefined) return allowNullable ? null : '';
-    return first.kind === 'String' ? first.value : jsonText(first);
+    if (name === 'json_exists') return Number(visitPath(root, path, () => true));
+    if (name === 'json_query') {
+      const parts: string[] = [];
+      visitPath(root, path, (node) => { parts.push(jsonText(node)); return false; });
+      return parts.length === 0 ? '' : '[' + parts.join(', ') + ']';
+    }
+    let value: string | null = allowNullable ? null : '';
+    visitPath(root, path, (node) => {
+      if (!allowComplex && (node.kind === 'Array' || node.kind === 'Object')) return false;
+      value = node.kind === 'String' ? node.value : jsonText(node);
+      return true;
+    });
+    return value;
   };
   if (input === null) return null;
   return evaluate(paths);

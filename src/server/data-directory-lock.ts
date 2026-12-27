@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ClickHouseError } from '../error-definitions.js';
 
@@ -21,47 +21,41 @@ export function lockDataDirectory(directory: string): () => void {
   const started = startOf(process.pid);
   const text = `PID: ${process.pid}\n${started === undefined ? '' : `Start: ${started}\n`}Started at: ${new Date().toISOString()}\n` +
     `Lock: ${randomUUID()}\n`;
+  // Publish a complete record in one operation. Contenders can never mistake a partial write for a stale lock.
+  const candidate = `${path}.${randomUUID()}`;
+  writeFileSync(candidate, text, { flag: 'wx' });
+  try {
+    return acquire(path, candidate, text, 0);
+  } finally {
+    rmSync(candidate, { force: true });
+  }
+}
+
+function acquire(path: string, candidate: string, text: string, depth: number): () => void {
+  if (depth >= 10) throw alreadyRunning(path);
   for (let attempt = 0; attempt < 10; attempt += 1) {
-    if (tryWrite(path, text)) {
+    try {
+      linkSync(candidate, path);
       return () => { if (read(path) === text) rmSync(path, { force: true }); };
+    } catch (error) {
+      if (codeOf(error) !== 'EEXIST') throw error;
     }
     const found = read(path);
     if (found === undefined) continue;
     if (isRunning(ownerOf(found))) throw alreadyRunning(path);
-    const aside = `${path}.${randomUUID()}`;
+    // Serialize stale-file removal. A crash here can leave the recovery lock stale too.
+    const release = acquire(`${path}.recovery`, candidate, text, depth + 1);
     try {
-      renameSync(path, aside);
-    } catch (error) {
-      if (codeOf(error) === 'ENOENT') continue;
-      throw error;
+      if (read(path) === found) rmSync(path, { force: true });
+    } finally {
+      release();
     }
-    // Another server that starts at the same moment can have written its own file since this one was read.
-    const isOther = read(aside) !== found;
-    if (isOther) {
-      try {
-        linkSync(aside, path);
-      } catch (error) {
-        if (codeOf(error) !== 'EEXIST') throw error;
-      }
-    }
-    rmSync(aside, { force: true });
-    if (isOther) throw alreadyRunning(path);
   }
   throw alreadyRunning(path);
 }
 
 function alreadyRunning(path: string): ClickHouseError {
   return new ClickHouseError('CANNOT_OPEN_FILE', `Cannot lock file ${path}. Another server instance in same directory is already running.`);
-}
-
-function tryWrite(path: string, text: string): boolean {
-  try {
-    writeFileSync(path, text, { flag: 'wx' });
-    return true;
-  } catch (error) {
-    if (codeOf(error) === 'EEXIST') return false;
-    throw error;
-  }
 }
 
 function read(path: string): string | undefined {
@@ -79,14 +73,15 @@ function ownerOf(text: string): Owner | undefined {
 }
 
 function isRunning(owner: Owner | undefined): boolean {
-  // The first process of a container always has the same number, so this number in the file is one of an earlier run.
-  if (owner === undefined || owner.pid === process.pid) return false;
+  if (owner === undefined) return false;
   try {
     process.kill(owner.pid, 0);
   } catch (error) {
     if (codeOf(error) === 'ESRCH') return false;
   }
-  return owner.started === undefined || startOf(owner.pid) === owner.started;
+  // A restarted container can reuse a PID. Keep a live lock when the process start time is unavailable.
+  const started = startOf(owner.pid);
+  return owner.started === undefined || started === undefined || started === owner.started;
 }
 
 /** Only Linux tells it. The name of a process stands in parentheses and can hold spaces. */

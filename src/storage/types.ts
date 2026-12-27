@@ -2581,8 +2581,18 @@ export function clickHouseDateTimeFromParts(
 ): number {
   const midnight = utcMilliseconds(year, month - 1, day) / 1000;
   const wallSeconds = midnight + hour * 3600 + minute * 60 + second;
+  return dateTimeFromWallSeconds(wallSeconds, timeZone, midnight);
+}
+
+const calendarStart = utcMilliseconds(1900, 0, 1) / 1000;
+const calendarEnd = utcMilliseconds(2300, 0, 1) / 1000;
+
+/** Resolve a local clock reading using the transition rules for its calendar day. */
+export function dateTimeFromWallSeconds(
+  wallSeconds: number, timeZone: string, midnight = Math.floor(wallSeconds / SECONDS_PER_DAY) * SECONDS_PER_DAY,
+): number {
   if (timeZone === 'UTC' || timeZone === 'Etc/UTC') return wallSeconds;
-  if (year >= 1900 && year <= 2299 && hasTimeZoneData(timeZone)) {
+  if (midnight >= calendarStart && midnight < calendarEnd && hasTimeZoneData(timeZone)) {
     return clickHouseLocalDateTimeSeconds(wallSeconds, timeZone, midnight);
   }
   const wall = new Date(wallSeconds * 1000);

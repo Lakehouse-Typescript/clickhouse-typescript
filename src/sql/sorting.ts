@@ -20,15 +20,32 @@ export async function sortByKeys<Row>(
   keep: number | undefined,
   control: QueryControl,
 ): Promise<Row[]> {
-  const compare = (left: Entry<Row>, right: Entry<Row>): number => {
+  if (keep !== undefined && keep <= 0) return [];
+  const sorter = createKeySorter(keysOf, comparators, keep ?? rows.length, control);
+  for (const row of rows) {
+    const pending = sorter.add(row);
+    if (pending) await pending;
+    if (control.tick()) await control.pause();
+  }
+  return sorter.finish();
+}
+
+/** Feed rows in scan order. Await a full run before adding more rows. The scan handles its own query ticks. */
+export function createKeySorter<Row>(
+  keysOf: (row: Row) => readonly unknown[],
+  comparators: readonly KeyComparator[],
+  limit: number,
+  control: QueryControl,
+  keyNames?: readonly string[],
+) {
+  const compareKeys = (left: readonly unknown[], right: readonly unknown[]): number => {
     for (let index = 0; index < comparators.length; index += 1) {
-      const result = comparators[index]!(left.keys[index], right.keys[index]);
+      const result = comparators[index]!(left[index], right[index]);
       if (result !== 0) return result;
     }
     return 0;
   };
-  const limit = keep ?? rows.length;
-  if (limit <= 0) return [];
+  const compare = (left: Entry<Row>, right: Entry<Row>): number => compareKeys(left.keys, right.keys);
   const append = (first: Entry<Row>[], second: Entry<Row>[]): Entry<Row>[] => {
     if (first.length >= limit) return first;
     return first.concat(first.length + second.length <= limit ? second : second.slice(0, limit - first.length));
@@ -66,19 +83,47 @@ export async function sortByKeys<Row>(
     }
     run = [];
   };
-  for (const row of rows) {
-    const entry = { row, keys: keysOf(row) };
-    // A later row that is not smaller than the last one that is kept can never get into the result.
-    if (keep === undefined || best.length < limit || compare(entry, best[limit - 1]!) < 0) run.push(entry);
-    if (run.length >= RUN_LENGTH) await finishRun();
-    if (control.tick()) await control.pause();
-  }
-  await finishRun();
-  // The oldest run must stay on the left so equal keys retain input order.
-  let tail = runs.pop();
-  if (tail !== undefined) {
-    while (runs.length > 0) tail = await merge(runs.pop()!, tail);
-    best = best.length === 0 ? tail : await merge(best, tail);
-  }
-  return best.map((entry) => entry.row);
+  let count = 0;
+  const accepts = (keys: readonly unknown[]): boolean => {
+    count++;
+    // At the cutoff an earlier row always wins a tie.
+    return limit > 0 && (best.length < limit || compareKeys(keys, best[limit - 1]!.keys) < 0);
+  };
+  const appendRow = (row: Row, keys: readonly unknown[]): void | Promise<void> => {
+    run.push({ row, keys });
+    if (run.length >= RUN_LENGTH) return finishRun();
+  };
+  const add = (row: Row): void | Promise<void> => {
+    const keys = keysOf(row);
+    if (accepts(keys)) return appendRow(row, keys);
+  };
+  // Compare plain ORDER BY columns before constructing a source row. Never retain a whole block for a winning row.
+  const bindColumns = (columns: ReadonlyMap<string, readonly unknown[]>, rowAt: (index: number) => Row) => {
+    if (!keyNames) return undefined;
+    const inputs: (readonly unknown[])[] = [];
+    for (const name of keyNames) {
+      const column = columns.get(name);
+      if (!column) return undefined;
+      inputs.push(column);
+    }
+    let keys: unknown[] = [];
+    return (index: number): void | Promise<void> => {
+      for (let i = 0; i < inputs.length; i++) keys[i] = inputs[i]![index];
+      if (!accepts(keys)) return;
+      const retained = keys;
+      keys = [];
+      return appendRow(rowAt(index), retained);
+    };
+  };
+  const finish = async (): Promise<Row[]> => {
+    await finishRun();
+    // The oldest run must stay on the left so equal keys retain input order.
+    let tail = runs.pop();
+    if (tail !== undefined) {
+      while (runs.length > 0) tail = await merge(runs.pop()!, tail);
+      best = best.length === 0 ? tail : await merge(best, tail);
+    }
+    return best.map((entry) => entry.row);
+  };
+  return { add, bindColumns, finish, get count() { return count; } };
 }

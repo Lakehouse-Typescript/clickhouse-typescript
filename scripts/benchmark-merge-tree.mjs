@@ -44,6 +44,13 @@ try {
     assert.deepEqual(conditional.rows, [{
       n, total, lo: amounts[0], hi: BigInt(size - 1), mean: Number(total) / Number(n),
     }]);
+    const top = await measure(phase + ' ordered limit', () => engine.execute(
+      'SELECT id, amount FROM orders WHERE amount >= 50 ORDER BY amount DESC, id LIMIT 10 OFFSET 5',
+    ));
+    assert.equal(top.rowsBeforeLimit, Number(n));
+    const expected = amounts.toReversed().flatMap((amount) =>
+      Array.from({ length: Math.min(Number(blocks), 15) }, (_, i) => ({ id: amount + 100n * BigInt(i), amount })));
+    assert.deepEqual(top.rows, expected.slice(5, 15));
     const grouped = await measure(phase + ' grouped', () => engine.execute(
       'SELECT amount, count() AS n, sum(id) AS total FROM orders WHERE amount >= 50 GROUP BY amount ORDER BY amount',
     ));

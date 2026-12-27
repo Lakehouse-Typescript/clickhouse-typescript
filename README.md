@@ -845,6 +845,13 @@ Results of simple reads leave the server while the query is still running. Other
 are kept until they are complete. `INTO OUTFILE` belongs to clients, as in
 ClickHouse; the server refuses it.
 
+For a simple single-table `ORDER BY ... LIMIT`, the engine can sort while
+scanning. It reads all matching rows but keeps only the leading `LIMIT + OFFSET`
+rows and temporary sort runs. For example, `SELECT number FROM numbers(1000000)
+ORDER BY number DESC LIMIT 10` does not need to buffer a million rows.
+`WITH TIES`, `DISTINCT`, window functions and explicit sort size limits still
+use the buffered path.
+
 A Node.js process that runs out of memory ends with all its queries. The server
 therefore watches its memory and stops the query that holds the most of it with
 `MEMORY_LIMIT_EXCEEDED`. `max_memory_usage` limits a single query. Start Node.js

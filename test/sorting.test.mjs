@@ -1,9 +1,29 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { sortByKeys } from '../dist/sql/sorting.js';
+import { createKeySorter, sortByKeys } from '../dist/sql/sorting.js';
 
 const control = { tick: () => false };
 const ascending = (a, b) => a - b;
+
+test('the sorter counts rejected rows without materializing them and keeps earlier ties', async () => {
+  const sorter = createKeySorter((row) => [row.key], [ascending], 3, control, ['key']);
+  let built = 0;
+  const feed = async (keys) => {
+    const add = sorter.bindColumns(new Map([['key', keys]]), (index) => ({ key: keys[index], id: built++ }));
+    for (let i = 0; i < keys.length; i++) {
+      const pending = add(i);
+      if (pending) await pending;
+    }
+  };
+  await feed(Array.from({ length: 4096 }, (_, i) => i));
+  const before = built;
+  await feed(Array(4096).fill(2));
+  assert.equal(built, before);
+  assert.equal(sorter.bindColumns(new Map(), () => assert.fail()), undefined);
+  await sorter.add({ key: -1, id: -1 });
+  assert.equal(sorter.count, 8193);
+  assert.deepEqual(await sorter.finish(), [{ key: -1, id: -1 }, { key: 0, id: 0 }, { key: 1, id: 1 }]);
+});
 
 test('limited sorts preserve ties across batches and a partial final run', async () => {
   const rows = Array.from({ length: 31_117 }, (_, i) => i);

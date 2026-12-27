@@ -75,3 +75,10 @@ test('max_memory_usage limits a single query', () => withSmallServer(async (send
   assert.match(text, /Query memory limit exceeded/);
   assert.equal((await send('SELECT uniqExact(number) FROM numbers(1000)', 'max_memory_usage=20000000')).text, '1000\n');
 }));
+
+test('a small ORDER BY LIMIT fits within a query memory cap across a million rows', () => withSmallServer(async (send) => {
+  const { code, text } = await send('SELECT number FROM numbers(1000000) ORDER BY number DESC LIMIT 3 OFFSET 5',
+    'max_memory_usage=33554432');
+  assert.equal(code, null, text);
+  assert.equal(text, '999994\n999993\n999992\n');
+}));

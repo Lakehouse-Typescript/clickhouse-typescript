@@ -461,7 +461,7 @@ import { INSERT_BLOCK_BYTES, INSERT_BLOCK_ROWS, resultParts, type ResultStream, 
 import { estimateBytes } from './value-size.js';
 import { isRequestedJsonType, jsonSubcolumnMark, jsonSubcolumnType, parseJsonSubcolumn, requestedJsonType } from './json-subcolumns.js';
 import { VaryingCalls, type VaryingCall } from './varying-calls.js';
-import { sortByKeys, type KeyComparator } from './sorting.js';
+import { createKeySorter, sortByKeys, type KeyComparator } from './sorting.js';
 
 // Results of functions that queries call for every row with the same few types and names.
 const displayDataTypeNameCache = memoizeByText((type: DataType) => computeDisplayDataTypeName(type));
@@ -7868,10 +7868,21 @@ export class ClickHouseEngine {
     const aggregation = !grouped || groupingSets.length !== 1 || hasGroupingSets || statement.withTotals || countsGroupedRows ||
         (expressionSettings.getStore()?.settings.get(GROUP_LIMIT_SETTING) as bigint | undefined ?? 0n) > 0n ? undefined
       : planStreamingAggregation(groupingSets[0]!, usesAggregate, calls, sourceTypes);
-    // Rows that need no further preparation go straight into their groups.
-    const collect = aggregation === undefined || hasArrayJoin
+    const rowsToKeep = statement.orderBy.length === 0 || statement.limit === undefined || statement.limit < 0 ||
+      !Number.isInteger(statement.limit) || (statement.offset ?? 0) < 0 || !Number.isInteger(statement.offset ?? 0) ||
+      statement.limitRange !== undefined || statement.limitWithTies === true || limitBy !== undefined || statement.distinct === true ||
+      statement.orderBy.some((item) => item.fill !== undefined) ? undefined : statement.limit + (statement.offset ?? 0);
+    const orderKeys = rowsToKeep !== undefined && !grouped && !usesWindow && items.every((item) => isPureExpression(item.expression))
+      ? projectedOrderKeys(statement.orderBy, items, sourceTypes) : undefined;
+    // Drop losing rows during the scan only when nothing can change their rank or remove rows later.
+    // Sort overflow checks may need the original input order and projected sizes of every row.
+    const scanSort = rowsToKeep !== undefined && orderKeys !== undefined && sources.length === 1 && statement.joins.length === 0 &&
+      !hasArrayJoin && having === undefined && qualify === undefined && !expressionSettings.getStore()?.trackSourceRows &&
+      Number(joinSettings?.get('max_rows_to_sort') ?? 0) === 0 && Number(joinSettings?.get('max_bytes_to_sort') ?? 0) === 0
+      ? createKeySorter(orderKeys.read, statement.orderBy.map(orderComparator), rowsToKeep, control, orderKeys.names) : undefined;
+    const collect = scanSort?.add ?? (aggregation === undefined || hasArrayJoin
       ? (row: Record<string, ColumnValue>): void => { inputRows.push(row); }
-      : (row: Record<string, ColumnValue>): void => { aggregation.stream.add(row); };
+      : (row: Record<string, ColumnValue>): void => { aggregation.stream.add(row); });
     // These wait until the final rows are known, because their values depend on the other rows.
     const blockItems = new Set(expressionSettings.getStore()?.trackSourceRows
       ? items.filter((item) => containsBlockFunction(item.expression, EXPRESSION_TOOLS)) : []);
@@ -8116,7 +8127,8 @@ export class ClickHouseEngine {
           (hasArrayJoin || statement.where === undefined ||
             truthy(evaluate(statement.where, materialized, [materialized], baseSourceTypes)))
         ) {
-          collect(materialized);
+          const pending = collect(materialized);
+          if (pending) await pending;
           if (canStopAfterLimit && collectedRows() >= inputRowLimit!) break;
           if (output !== undefined && await isFinished(materialized)) break;
         }
@@ -8217,7 +8229,8 @@ export class ClickHouseEngine {
             }
           } else if (hasArrayJoin || statement.where === undefined ||
             truthy(evaluate(statement.where, materialized, [materialized], baseSourceTypes))) {
-            collect(materialized);
+            const pending = collect(materialized);
+            if (pending) await pending;
             if (canStopAfterLimit && collectedRows() >= inputRowLimit!) break numberSlices;
             if (output !== undefined && await isFinished(materialized)) break numberSlices;
           }
@@ -8252,14 +8265,16 @@ export class ClickHouseEngine {
           (hasArrayJoin || statement.where === undefined ||
             truthy(evaluate(statement.where, materialized, [materialized], baseSourceTypes)))
         ) {
-          collect(materialized);
+          const pending = collect(materialized);
+          if (pending) await pending;
           if (output !== undefined && await isFinished(materialized)) break;
         }
       }
     } else {
       const source = sources[0]!;
       const columnStream = !hasArrayJoin && sources.length === 1 && source.engine === 'MergeTree' &&
-        !source.final && source.sample === undefined && !expressionSettings.getStore()?.trackSourceRows ? aggregation?.stream : undefined;
+        !source.final && source.sample === undefined && !expressionSettings.getStore()?.trackSourceRows
+        ? aggregation?.stream ?? scanSort : undefined;
       if (simpleGlobalAggregates && !hidesEmptyResult && !countsGroupedRows && sources.length === 1 && source.engine === 'MergeTree' &&
           !source.final && source.sample === undefined && statement.where === undefined &&
           statement.prewhere === undefined && statement.limit === undefined && statement.offset === undefined) {
@@ -8339,21 +8354,26 @@ export class ClickHouseEngine {
         };
         const filter = columnStream && statement.where
           ? bindColumnPredicate(statement.where, (column) => baseSourceTypes.get(column.name), block.columns) : undefined;
-        const add = !statement.where || filter ? columnStream?.bindColumns(block.columns, rowAt) : undefined;
+        const add: ((index: number) => void | Promise<void>) | undefined = !statement.where || filter
+          ? columnStream?.bindColumns(block.columns, rowAt) : undefined;
         for (let rowIndex = 0; rowIndex < block.rowCount; rowIndex += 1) {
           if (control.tick()) {
             await control.pause();
             if (control.shouldStop()) break scanLoop;
           }
           if (add !== undefined) {
-            if (!filter || filter(rowIndex)) add(rowIndex);
+            if (!filter || filter(rowIndex)) {
+              const pending = add(rowIndex);
+              if (pending !== undefined) await pending;
+            }
             continue;
           }
           const materialized = rowAt(rowIndex);
           if (!matchesSample(source.sample, materialized)) continue;
           markRangeSourceRow(materialized);
           if (hasArrayJoin || statement.where === undefined || truthy(evaluate(statement.where, materialized, [materialized], baseSourceTypes))) {
-            collect(materialized);
+            const pending = collect(materialized);
+            if (pending) await pending;
             if (canStopAfterLimit && collectedRows() >= inputRowLimit!) break scanLoop;
             if (output !== undefined && await isFinished(materialized)) break scanLoop;
           }
@@ -8367,7 +8387,7 @@ export class ClickHouseEngine {
       return statement.limit === undefined ? rest : { ...rest, rowsBeforeLimit: output.produced };
     }
 
-    let queryRows = inputRows;
+    let queryRows = scanSort === undefined ? inputRows : await scanSort.finish();
     if (hasArrayJoin && !inputRowsExpanded) {
       queryRows = [];
       for (const row of expandArrayJoins(inputRows)) {
@@ -8402,20 +8422,16 @@ export class ClickHouseEngine {
       }
     };
     let results: EvaluatedResult[];
-    let orderReaders: readonly ((result: EvaluatedResult) => unknown)[] | undefined;
-    const rowsToKeep = statement.orderBy.length === 0 || statement.limit === undefined || statement.limit < 0 ||
-      !Number.isInteger(statement.limit) || (statement.offset ?? 0) < 0 || !Number.isInteger(statement.offset ?? 0) ||
-      statement.limitRange !== undefined || statement.limitWithTies === true || limitBy !== undefined || statement.distinct === true ||
-      statement.orderBy.some((item) => item.fill !== undefined) ? undefined : statement.limit + (statement.offset ?? 0);
     const estimateResultBytes = (rows: readonly EvaluatedResult[]): number => estimateBytes(columnTypes, rows.length,
       (row, column) => rows[row]!.values[projectionValueKey(items[column]!)]);
     const sortResults = (allRows: readonly EvaluatedResult[]): Promise<EvaluatedResult[]> => {
       const sorted = Math.min(allRows.length, rowsToKeep ?? Infinity);
       const allowed = limitPart('sort', sorted, () => estimateResultBytes(allRows) * sorted / allRows.length, joinSettings);
       const rows = allowed === sorted ? allRows : allRows.slice(0, allowed);
-      const readers = orderReaders ?? statement.orderBy.map((order, index) => (result: EvaluatedResult): unknown =>
-        orderValue(order.expression, result, sourceTypes, index));
-      return sortByKeys(rows, (result) => readers.map((read) => read(result)), statement.orderBy.map(orderComparator), rowsToKeep, control);
+      const keysOf = orderKeys === undefined
+        ? (result: EvaluatedResult) => statement.orderBy.map((order, index) => orderValue(order.expression, result, sourceTypes, index))
+        : (result: EvaluatedResult) => orderKeys.read(result.sourceRow);
+      return sortByKeys(rows, keysOf, statement.orderBy.map(orderComparator), rowsToKeep, control);
     };
     let totalsResult: EvaluatedResult | undefined;
     let grouping: GroupingResult | undefined;
@@ -8498,14 +8514,10 @@ export class ClickHouseEngine {
     } else {
       if (queryRows.length === 0) checkExpressions();
       const rowsWithWindows = usesWindow ? applyWindowFunctions(queryRows, windowFunctions, sourceTypes) : queryRows;
-      // With ORDER BY and LIMIT most rows are never shown, so that only the values that decide the order are needed for them.
-      if (rowsToKeep !== undefined && !usesWindow && items.every((item) => isPureExpression(item.expression))) {
-        orderReaders = projectedOrderReaders(statement.orderBy, items, sourceTypes);
-      }
       results = [];
       for (const sourceRow of rowsWithWindows) {
         if (control.tick()) await control.pause();
-        results.push(orderReaders === undefined ? { values: project(sourceRow), sourceRow, groupRows: [sourceRow] }
+        results.push(orderKeys === undefined ? { values: project(sourceRow), sourceRow, groupRows: [sourceRow] }
           : new ProjectedResult(sourceRow, project));
       }
     }
@@ -8594,8 +8606,8 @@ export class ClickHouseEngine {
     }
 
     // Sorting keeps only the rows that LIMIT needs.
-    let rowsBeforeLimit = results.length;
-    if (statement.orderBy.length > 0) {
+    let rowsBeforeLimit = scanSort?.count ?? results.length;
+    if (statement.orderBy.length > 0 && scanSort === undefined) {
       results = await sortResults(results);
     }
     if (fillColumns.length > 0) {
@@ -27376,19 +27388,25 @@ function isPureExpression(expression: Expression): boolean {
  * Reads the values that decide the order directly from the source rows. Returns undefined when an expression could refer to
  * another result column.
  */
-function projectedOrderReaders(
+function projectedOrderKeys(
   orderBy: readonly OrderItem[], items: readonly SelectItem[], columnTypes: ReadonlyMap<string, DataType>,
-): readonly ((result: EvaluatedResult) => unknown)[] | undefined {
+) {
   const byName = new Map(items.map((item) => [projectionValueKey(item), item.expression]));
-  const readers: ((result: EvaluatedResult) => unknown)[] = [];
+  const readers: Evaluator[] = [];
+  const names: string[] = [];
   for (const { expression } of orderBy) {
     const selected = (expression.kind === 'identifier' ? byName.get(expression.name) : undefined) ?? byName.get(expressionName(expression));
     if (selected === undefined && expressionColumnNames(expression, columnTypes).some((name) => byName.has(name))) return undefined;
     if (!isPureExpression(expression)) return undefined;
-    const read = evaluatorFor(selected ?? expression, columnTypes);
-    readers.push(({ sourceRow, groupRows }) => read(sourceRow, groupRows));
+    const key = selected ?? expression;
+    readers.push(evaluatorFor(key, columnTypes));
+    if (key.kind === 'identifier') names.push(key.name);
   }
-  return readers;
+  const read = (row: Readonly<Record<string, ColumnValue>>) => {
+    const groupRows = [row];
+    return readers.map((evaluate) => evaluate(row, groupRows));
+  };
+  return { read, names: names.length === readers.length ? names : undefined };
 }
 
 function orderComparator(order: OrderItem): KeyComparator {

@@ -30,3 +30,19 @@ export class IncompleteStateError extends ClickHouseError {
     super('CANNOT_READ_ALL_DATA', `Cannot read all data. Bytes expected: at least ${required}`);
   }
 }
+
+/** Match ClickHouseError and optionally narrow its code. */
+export function isClickHouseError<
+  Value extends ClickHouseError['code'],
+>(
+  error: unknown, code: Value, ...others: Value[]
+): error is ClickHouseError & { readonly code: Value };
+export function isClickHouseError(
+  error: unknown, ...codes: ClickHouseError['code'][]
+): error is ClickHouseError;
+export function isClickHouseError(
+  error: unknown, ...codes: ClickHouseError['code'][]
+): error is ClickHouseError {
+  return error instanceof ClickHouseError &&
+    (codes.length === 0 || codes.includes(error.code));
+}

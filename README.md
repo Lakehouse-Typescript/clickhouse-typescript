@@ -131,6 +131,12 @@ with `ZooKeeperClient` to call `close()` on scope exit.
 Keep a shared store alive for the lifetime of the server. When you own both, declare the
 store first so the server can drain before storage closes.
 
+## Narrow caught errors
+
+Import `isClickHouseError` from `clickhouse-typescript/errors`.
+`isClickHouseError(error, 60)` narrows `error.code` to `60`. Pass several
+values to match any of them, or just `error` to match the class.
+
 ## Development
 
 Requires Node.js 22.15 or later.

@@ -14,7 +14,7 @@ export interface CompileContext {
   interpret(expression: Expression, row: ExpressionRow, groupRows: readonly ExpressionRow[]): unknown;
   /** Evaluates an expression whose only varying input is a value that is already known. */
   interpretWith(expression: Expression, name: string, type: DataType, value: unknown): unknown;
-  /** The result of a comparison or of + - * / for two operands that are already evaluated. */
+  /** The result of a comparison or of + - * / % for two operands that are already evaluated. */
   applyBinary(expression: BinaryExpression, left: unknown, right: unknown,
     row: ExpressionRow, groupRows: readonly ExpressionRow[]): unknown;
   /** Throws when AND, OR or NOT does not accept the types of its arguments. */
@@ -431,16 +431,17 @@ function compileArithmetic(expression: BinaryExpression, context: CompileContext
         const a = left(row, groupRows);
         const b = right(row, groupRows);
         if (a === null || b === null) return null;
-        if (typeof a === 'number' && typeof b === 'number' && b !== 0) {
+        // The minimum signed dividend depends on its source width. Check it without evaluating either operand twice.
+        if (typeof a === 'number' && typeof b === 'number') {
+          if (b === 0 || b === -1) return context.applyBinary(expression, a, b, row, groupRows);
           const value = a % b + 0;
           return wide ? BigInt(value) : value;
         }
         if ((typeof a === 'bigint' || typeof a === 'number') && (typeof b === 'bigint' || typeof b === 'number')) {
           const divisor = BigInt(b);
-          if (divisor > 0n) {
-            const value = BigInt(a) % divisor;
-            return wide ? wrap(value) : Number(value);
-          }
+          if (divisor === 0n || divisor === -1n) return context.applyBinary(expression, a, b, row, groupRows);
+          const value = BigInt(a) % divisor;
+          return wide ? wrap(value) : Number(value);
         }
         return fallback(row, groupRows);
       };

@@ -42,6 +42,22 @@ test('modulo variants handle zero, signed overflow, and mixed integers', async (
   });
 });
 
+test('compiled modulo checks the signed dividend width in aggregates', async () => {
+  await withEngine(async (engine) => {
+    for (const width of [8, 16, 32, 64]) {
+      const table = 'mod_' + width;
+      const min = -(1n << BigInt(width - 1));
+      await engine.execute(`CREATE TABLE ${table} (v Nullable(Int${width}), d Int16) ENGINE=Memory`);
+      await engine.execute(`INSERT INTO ${table} VALUES (NULL,-1),(-7,-3),(${min},2),(${min + 1n},-1)`);
+      const sql = `SELECT sum(v % d) AS s FROM ${table}`;
+      assert.deepEqual((await engine.execute(sql)).rows, [{ s: -1n }]);
+      await assert.rejects(engine.execute(`SELECT sum(v % 0) FROM ${table}`), /Division by zero/);
+      await engine.execute(`INSERT INTO ${table} VALUES (${min},-1)`);
+      await assert.rejects(engine.execute(sql), /Division of minimal signed number by minus one/);
+    }
+  });
+});
+
 test('modulo variants match ClickHouse types and values', { skip: !binary }, async () => {
   const expressions = [];
   for (const name of ['moduloOrNull', 'moduloOrZero', 'moduloLegacy']) {

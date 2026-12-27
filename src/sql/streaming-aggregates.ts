@@ -8,7 +8,7 @@ import { ByteKeyStates, FloatTotal } from '../storage/float-total.js';
 import { decimalToFloat64, wideIntegerToFloat64 } from '../storage/integer-to-float.js';
 import type { DataType } from '../storage/types.js';
 import type { Expression } from './ast.js';
-import { bindColumnPredicate, type Evaluator, type ExpressionRow } from './compiled-expressions.js';
+import { bindColumnPredicate, bindColumnValue, type Evaluator, type ExpressionRow } from './compiled-expressions.js';
 
 type AggregateCall = Extract<Expression, { kind: 'function' }>;
 
@@ -98,12 +98,16 @@ export function createStreamingAggregation(
   return {
     bindColumns(columns, rowAt) {
       if (groupRows !== undefined) return undefined;
-      const keyColumns: (readonly unknown[])[] = [];
+      const fallback = (expression: Expression, index: number) => {
+        const row = rowAt(index);
+        return context.evaluator(expression)(row, [row]);
+      };
+      const bind = (expression: Expression) => bindColumnValue(expression, (item) => context.typeOf(item), columns, fallback);
+      const readKeys: Array<(index: number) => unknown> = [];
       for (const key of keys) {
-        if (key.kind !== 'identifier') return undefined;
-        const column = columns.get(key.name);
-        if (column === undefined) return undefined;
-        keyColumns.push(column);
+        const read = bind(key);
+        if (!read) return undefined;
+        readKeys.push(read);
       }
       const inputs: Array<(group: number, index: number) => void> = [];
       for (const [i, call] of calls.entries()) {
@@ -131,38 +135,53 @@ export function createStreamingAggregation(
           continue;
         }
         if (addPair !== undefined) {
-          if (arg?.kind !== 'identifier' || by?.kind !== 'identifier') return undefined;
-          const values = columns.get(arg.name);
-          const scores = columns.get(by.name);
-          if (values === undefined || scores === undefined) return undefined;
-          inputs.push(matches
-            ? (group, index) => { if (matches(index)) addPair(group, values[index], scores[index]); }
-            : (group, index) => addPair(group, values[index], scores[index]));
+          if (arg?.kind === 'identifier' && by?.kind === 'identifier') {
+            const values = columns.get(arg.name);
+            const scores = columns.get(by.name);
+            if (values === undefined || scores === undefined) return undefined;
+            inputs.push(matches
+              ? (group, index) => { if (matches(index)) addPair(group, values[index], scores[index]); }
+              : (group, index) => addPair(group, values[index], scores[index]));
+            continue;
+          }
+          const value = arg && bind(arg);
+          const score = by && bind(by);
+          if (!value || !score) return undefined;
+          inputs.push((group, index) => {
+            const item = value(index);
+            const rank = score(index);
+            if (!matches || matches(index)) addPair(group, item, rank);
+          });
           continue;
         }
         if (add === undefined) return undefined;
         if (call.name === 'count' && (arg === undefined || arg.kind === 'star')) {
           inputs.push((group) => add(group, 1));
-        } else if (matches) {
-          if (call.name === 'countif' && call.arguments.length === 1) {
-            inputs.push((group, index) => { if (matches(index)) add(group, 1); });
-          } else {
-            if (arg?.kind !== 'identifier') return undefined;
-            const values = columns.get(arg.name);
-            if (values === undefined) return undefined;
-            // A rejected row still occupies a lane in floating-point sums and averages.
-            inputs.push((group, index) => add(group, matches(index) ? values[index] : null));
-          }
+        } else if (call.name === 'countif' && call.arguments.length === 1 && matches) {
+          inputs.push((group, index) => { if (matches(index)) add(group, 1); });
         } else {
-          if (!COLUMN_AGGREGATES.has(call.name) || arg?.kind !== 'identifier') return undefined;
-          const values = columns.get(arg.name);
-          if (values === undefined) return undefined;
-          inputs.push((group, index) => add(group, values[index]));
+          if (!conditional && !COLUMN_AGGREGATES.has(call.name)) return undefined;
+          if (arg?.kind === 'identifier') {
+            const values = columns.get(arg.name);
+            if (!values) return undefined;
+            inputs.push(matches
+              ? (group, index) => add(group, matches(index) ? values[index] : null)
+              : (group, index) => add(group, values[index]));
+            continue;
+          }
+          const read = arg && bind(arg);
+          if (!read) return undefined;
+          inputs.push(matches ? (group, index) => {
+            // Evaluate before the mask, even for rejected rows. They still occupy a lane in float sums.
+            const item = read(index);
+            add(group, matches(index) ? item : null);
+          } : (group, index) => add(group, read(index)));
         }
       }
       // One integer key needs neither a tuple nor a per-value type check.
-      const integers = keys.length === 1 && /^U?Int(8|16|32|64)$/.test(context.typeOf(keys[0]!) ?? '')
-        ? keyColumns[0] : undefined;
+      const key = keys.length === 1 ? keys[0] : undefined;
+      const integers = key?.kind === 'identifier' && /^U?Int(8|16|32|64)$/.test(context.typeOf(key) ?? '')
+        ? columns.get(key.name) : undefined;
       return (index) => {
         let group = 0;
         if (integers !== undefined) {
@@ -171,7 +190,7 @@ export function createStreamingAggregation(
           if (found === undefined) root.set(value, group = start(rowAt(index)));
           else group = found;
         } else {
-          for (let i = 0; i < keyColumns.length; i += 1) keyValues[i] = keyColumns[i]![index];
+          for (let i = 0; i < readKeys.length; i += 1) keyValues[i] = readKeys[i]!(index);
           group = groupOf(keyValues);
           firstRows[group] ??= rowAt(index);
         }

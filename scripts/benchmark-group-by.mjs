@@ -60,6 +60,10 @@ try {
     "channel = 'web'", Math.ceil(size / channels.length));
   await benchmark('bucket', "sumIf(amount, channel = 'web') AS web, countIf(region IS NULL) AS missing",
     'web sales and missing regions by bucket');
+  await benchmark('bucket', 'sum(price * amount) AS total', 'price times amount by bucket');
+  await benchmark('bucket', 'sumIf(price * amount, amount > 0) AS total, avg(amount - 2) AS mean',
+    'conditional product and adjusted average by bucket');
+  await benchmark('id % 17', 'sum(amount) AS total', 'amount by computed bucket');
 } finally {
   await rm(root, { recursive: true, force: true });
 }

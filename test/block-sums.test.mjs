@@ -38,6 +38,62 @@ test('mixed column aggregates build only the first row of each group across bloc
   ]);
 });
 
+test('arithmetic keys and aggregate inputs build only one row per group across blocks', () => {
+  const calls = ['sum(v * (k + 1))', 'sumIf(v - 1, flag)', 'argMaxIf(k + 1, v * 2, flag)'].map(parseExpression);
+  const stream = createStreamingAggregation([parseExpression('k % 2')], calls, {
+    typeOf: (expr) => expr.name === 'flag' ? 'UInt8' : 'Int32',
+    evaluator: () => () => assert.fail('unexpected row evaluation'),
+  });
+  const built = [];
+  function scan(k, v, flag) {
+    const add = stream.bindColumns(new Map(Object.entries({ k, v, flag })), (i) => {
+      built.push(k[i]);
+      return { k: k[i] };
+    });
+    assert.equal(typeof add, 'function');
+    k.forEach((_, i) => add(i));
+  }
+  assert.equal(stream.bindColumns(new Map([['k', [1]], ['flag', [1]]]), assert.fail), undefined);
+  scan([1, 2, 3], [5, 6, 3], [1, 0, 1]);
+  scan([4, 5], [7, -1], [1, 0]);
+  assert.deepEqual(built, [1, 2]);
+  assert.deepEqual(stream.finish().map(({ value }) => calls.map((_, i) => value(i))), [
+    [16n, 6n, 2], [53n, 6n, 5],
+  ]);
+});
+
+test('MergeTree arithmetic matches row evaluation for nullable inputs, wide products and deleted rows', () =>
+  withEngine(async (engine) => {
+    await engine.execute('CREATE TABLE t (id UInt32, k UInt8, v Nullable(Int32), u UInt64, price Float64) ' +
+      'ENGINE=MergeTree ORDER BY id SETTINGS index_granularity=2');
+    await engine.execute('INSERT INTO t VALUES (1,1,2147483647,18446744073709551615,1e16),' +
+      '(2,0,-2147483648,9007199254740993,0.25),(3,1,NULL,0,0)');
+    await engine.execute('INSERT INTO t VALUES (4,0,3,1,1),(5,1,-7,2,-1e16),(6,2,NULL,3,1.25)');
+    async function compare() {
+      for (const key of ['', 'k', 'id % 3', 'k, id % 2']) {
+        const sql = 'SELECT ' + (key ? key + ', ' : '') +
+          'sum((u + 1) * 2) AS wrapped, min(v * v) AS square, avg(price * (v - 1) / 3) AS mean, ' +
+          'count(v + 1) AS n, sumIf(price * v, k) AS paid, argMin(id + 1, v - 2) AS first, ' +
+          'uniqExact(v + 1) AS distinct_values FROM t WHERE id > 0';
+        const suffix = key ? ' GROUP BY ' + key + ' ORDER BY ' + key : '';
+        const actual = await engine.execute(sql + suffix);
+        const reference = await engine.execute(sql + ' AND id % 1 = 0' + suffix);
+        assert.deepEqual(actual.rows, reference.rows, sql + suffix);
+        assert.deepEqual(actual.columnTypes, reference.columnTypes);
+        assert.deepEqual(actual.statistics, reference.statistics);
+      }
+    }
+    await compare();
+    const single = await engine.execute('SELECT sum(u + 1) AS wrapped, sum(v * v) AS square FROM t WHERE id = 1');
+    assert.deepEqual(single.rows, [{ wrapped: 0n, square: 2147483647n ** 2n }]);
+    await engine.execute('DELETE FROM t WHERE id IN (1, 4)');
+    await compare();
+    for (const call of ['sumIf(id % k, k)', 'argMaxIf(id, id % k, k)']) {
+      await assert.rejects(engine.execute('SELECT ' + call + ' FROM t'), /Division by zero/);
+      await engine.execute('SELECT ' + call + ' FROM t WHERE k');
+    }
+  }));
+
 test('argMin, argMax, any and anyLast share state across column blocks and row fallback', () => {
   const [k, v, score] = ['k', 'v', 'score'].map((name) => ({ kind: 'identifier', name }));
   const calls = [

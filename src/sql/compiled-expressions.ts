@@ -75,14 +75,15 @@ function evaluatorOf(expression: Expression, context: CompileContext): Evaluator
 }
 
 /** An operand of arithmetic or a comparison. Integer literals are stored as bigint, but small types are numbers in rows. */
+function numericLiteral(value: unknown, kind: Scalar): unknown {
+  return kind === 'small' && typeof value === 'bigint' ? Number(value) :
+    kind === 'big' && typeof value === 'number' && Number.isSafeInteger(value) ? BigInt(value) : value;
+}
+
 function operandOf(expression: Expression, kind: Scalar, context: CompileContext): Evaluator {
-  if (expression.kind === 'literal') {
-    const { value } = expression;
-    const number = kind === 'small' && typeof value === 'bigint' ? Number(value) :
-      kind === 'big' && typeof value === 'number' && Number.isSafeInteger(value) ? BigInt(value) : value;
-    return () => number;
-  }
-  return evaluatorOf(expression, context);
+  if (expression.kind !== 'literal') return evaluatorOf(expression, context);
+  const value = numericLiteral(expression.value, kind);
+  return () => value;
 }
 
 function plainType(type: DataType | undefined): string | undefined {
@@ -396,23 +397,14 @@ function compileComparison(expression: BinaryExpression, context: CompileContext
   return undefined;
 }
 
-function compileArithmetic(expression: BinaryExpression, context: CompileContext): Evaluator | undefined {
-  const { operator } = expression;
-  const leftType = context.typeOf(expression.left);
-  const rightType = context.typeOf(expression.right);
-  const leftScalar = scalarOf(leftType);
-  const rightScalar = scalarOf(rightType);
-  if (leftScalar === undefined || rightScalar === undefined) return undefined;
-  const result = plainType(context.typeOf(expression));
-  const resultScalar = scalarOf(context.typeOf(expression));
-  if (result === undefined || resultScalar === undefined) return undefined;
-  const left = operandOf(expression.left, leftScalar, context);
-  const right = operandOf(expression.right, rightScalar, context);
-  const isInteger = (scalar: Scalar) => scalar === 'small' || scalar === 'big';
-  const fallback: Evaluator = operator === '%'
-    ? (row, groupRows) => context.interpret(expression, row, groupRows)
-    : (row, groupRows) => context.applyBinary(expression, left(row, groupRows), right(row, groupRows), row, groupRows);
+function isInteger(scalar: Scalar): boolean {
+  return scalar === 'small' || scalar === 'big';
+}
 
+/** Share promotion, rounding and overflow rules between rows and columns. Undefined requests the interpreter. */
+function numericOperation(
+  operator: string, leftScalar: Scalar, rightScalar: Scalar, result: string, resultScalar: Scalar,
+): ((a: unknown, b: unknown) => number | bigint | null | undefined) | undefined {
   if ((isInteger(leftScalar) || leftScalar === 'float') && (isInteger(rightScalar) || rightScalar === 'float') &&
       resultScalar === 'float') {
     const round = result === 'Float32';
@@ -421,12 +413,10 @@ function compileArithmetic(expression: BinaryExpression, context: CompileContext
       : operator === '*' ? (a: number, b: number) => a * b
       : operator === '/' ? (a: number, b: number) => a / b
       : (a: number, b: number) => a - Math.trunc(a / b) * b;
-    return (row, groupRows) => {
-      const a = left(row, groupRows);
-      const b = right(row, groupRows);
+    return (a, b) => {
       if (a === null || b === null) return null;
       if (typeof a !== 'number' && typeof a !== 'bigint' || typeof b !== 'number' && typeof b !== 'bigint') {
-        return fallback(row, groupRows);
+        return undefined;
       }
       const value = calculate(Number(a), Number(b));
       return round ? Math.fround(value) : value;
@@ -438,9 +428,7 @@ function compileArithmetic(expression: BinaryExpression, context: CompileContext
     const wide = resultScalar === 'big';
     const wrap = result === 'UInt64' ? (value: bigint) => BigInt.asUintN(64, value) : (value: bigint) => BigInt.asIntN(64, value);
     if (operator === '%') {
-      return (row, groupRows) => {
-        const a = left(row, groupRows);
-        const b = right(row, groupRows);
+      return (a, b) => {
         if (a === null || b === null) return null;
         if (typeof a === 'number' && typeof b === 'number' && b !== 0) {
           const value = a % b + 0;
@@ -453,16 +441,14 @@ function compileArithmetic(expression: BinaryExpression, context: CompileContext
             return wide ? wrap(value) : Number(value);
           }
         }
-        return fallback(row, groupRows);
+        return undefined;
       };
     }
     const small = operator === '+' ? (a: number, b: number) => a + b
       : operator === '-' ? (a: number, b: number) => a - b : (a: number, b: number) => a * b;
     const big = operator === '+' ? (a: bigint, b: bigint) => a + b
       : operator === '-' ? (a: bigint, b: bigint) => a - b : (a: bigint, b: bigint) => a * b;
-    return (row, groupRows) => {
-      const a = left(row, groupRows);
-      const b = right(row, groupRows);
+    return (a, b) => {
       if (typeof a === 'number' && typeof b === 'number') {
         const value = small(a, b);
         // Adding zero turns -0 into 0, which integers do not have.
@@ -473,7 +459,66 @@ function compileArithmetic(expression: BinaryExpression, context: CompileContext
       if (wide && (typeof a === 'bigint' || typeof a === 'number') && (typeof b === 'bigint' || typeof b === 'number')) {
         return wrap(big(BigInt(a), BigInt(b)));
       }
-      return fallback(row, groupRows);
+      return undefined;
+    };
+  }
+
+  return undefined;
+}
+
+function arithmeticPlan(expression: BinaryExpression, typeOf: CompileContext['typeOf']) {
+  const leftScalar = scalarOf(typeOf(expression.left));
+  const rightScalar = scalarOf(typeOf(expression.right));
+  const type = typeOf(expression);
+  const result = plainType(type);
+  const resultScalar = scalarOf(type);
+  if (!leftScalar || !rightScalar || !result || !resultScalar) return undefined;
+  const calculate = numericOperation(expression.operator, leftScalar, rightScalar, result, resultScalar);
+  return { leftScalar, rightScalar, result, calculate };
+}
+
+/** Bind only numeric arithmetic over available columns and literals. A zero divisor still needs the row error path. */
+export function bindColumnValue(
+  expression: Expression, typeOf: CompileContext['typeOf'],
+  columns: ReadonlyMap<string, readonly unknown[]>, fallback: (expression: Expression, index: number) => unknown,
+): ((index: number) => unknown) | undefined {
+  if (expression.kind === 'identifier') {
+    const values = columns.get(expression.name);
+    return values && ((index) => values[index]);
+  }
+  if (expression.kind !== 'binary' || !['+', '-', '*', '/', '%'].includes(expression.operator)) return undefined;
+  const plan = arithmeticPlan(expression, typeOf);
+  if (!plan?.calculate) return undefined;
+  const { leftScalar, rightScalar, calculate } = plan;
+  const operand = (item: Expression, kind: Scalar) => {
+    if (item.kind !== 'literal') return bindColumnValue(item, typeOf, columns, fallback);
+    const value = numericLiteral(item.value, kind);
+    return () => value;
+  };
+  const left = operand(expression.left, leftScalar);
+  const right = operand(expression.right, rightScalar);
+  if (!left || !right) return undefined;
+  return (index) => {
+    const value = calculate(left(index), right(index));
+    return value === undefined ? fallback(expression, index) : value;
+  };
+}
+
+function compileArithmetic(expression: BinaryExpression, context: CompileContext): Evaluator | undefined {
+  const { operator } = expression;
+  const plan = arithmeticPlan(expression, (item) => context.typeOf(item));
+  if (!plan) return undefined;
+  const { leftScalar, rightScalar, result, calculate } = plan;
+  const left = operandOf(expression.left, leftScalar, context);
+  const right = operandOf(expression.right, rightScalar, context);
+  if (calculate) {
+    return (row, groupRows) => {
+      const a = left(row, groupRows);
+      const b = right(row, groupRows);
+      const value = calculate(a, b);
+      if (value !== undefined) return value;
+      return operator === '%' ? context.interpret(expression, row, groupRows)
+        : context.applyBinary(expression, a, b, row, groupRows);
     };
   }
 

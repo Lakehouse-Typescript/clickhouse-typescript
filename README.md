@@ -1168,6 +1168,17 @@ For queries such as `SELECT region, channel, sum(amount) FROM events GROUP BY re
 MergeTree can read grouping keys and aggregate inputs directly from columns.
 This builds one row per group, including groups with NULL keys.
 
+`GROUP BY` keys and aggregate inputs can also use numeric expressions with
+`+`, `-`, `*`, `/` and `%` on integer columns up to 64 bits, floating-point
+columns and numeric literals. For example, this query computes the revenue
+for each bucket without building a row for every sale.
+
+```sql
+SELECT product_id % 16 AS bucket, sum(price * quantity) AS revenue
+FROM sales
+GROUP BY bucket;
+```
+
 `argMin`, `argMax`, `any`, and `anyLast` use the same path when their inputs
 are columns. For example, this query finds the latest price for each product,
 skipping rows where the price or timestamp is NULL.

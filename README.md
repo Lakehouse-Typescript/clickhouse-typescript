@@ -123,6 +123,14 @@ EXPLAIN SYNTAX run_query_tree_passes=1 SELECT number + 1 FROM numbers(3);
 
 Switch on `result.kind`. A `command` reports write or update counts when available. A `rows` result holds all rows, including a small query that fits in one buffer. A `streamed` result reports `rowsStreamed` rows already delivered to your `resultStream` and keeps the final batch in `rows`. Process that final batch once. Its size can be zero.
 
+## Resource cleanup
+
+Use `await using` with `MergeTreeStore` to call `close()` on scope exit. Use `using`
+with `ZooKeeperClient` to call `close()` on scope exit.
+
+Keep a shared store alive for the lifetime of the server. When you own both, declare the
+store first so the server can drain before storage closes.
+
 ## Development
 
 Requires Node.js 22.15 or later.

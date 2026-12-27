@@ -341,6 +341,11 @@ export class ZooKeeperClient {
     });
   }
 
+  /** Calls `close()` at the end of a `using` scope. */
+  [Symbol.dispose](): void {
+    this.close();
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;

@@ -905,6 +905,11 @@ export class MergeTreeStore {
     return this.opened && !this.closing;
   }
 
+  /** Calls `close()` at the end of an `await using` scope. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+
   /**
    * Stops the work in the background and waits for what is running, also in the queries. After that nothing writes to the
    * directory any more, and the store cannot be used again.

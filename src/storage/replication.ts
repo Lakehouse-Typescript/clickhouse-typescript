@@ -2063,8 +2063,9 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
           headers,
           signal: AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(30_000)]),
         });
-        if (manifestResponse.status === 404) throw new MissingPartError('manifest');
         if (!manifestResponse.ok) {
+          void manifestResponse.body?.cancel().catch(() => undefined);
+          if (manifestResponse.status === 404) throw new MissingPartError('manifest');
           throw new Error(`Part manifest request failed with HTTP ${manifestResponse.status}`);
         }
         const manifest = await manifestResponse.json() as { readonly files?: unknown; readonly definition?: unknown };
@@ -2178,13 +2179,18 @@ export class ReplicatedMergeTreeRuntime implements ReplicatedTableHooks {
 async function* responseBody(request: () => Promise<Response>): AsyncIterable<Uint8Array> {
   const response = await request();
   const reader = response.body!.getReader();
+  let complete = false;
   try {
     while (true) {
       const chunk = await reader.read();
-      if (chunk.done) return;
-      if (chunk.value !== undefined) yield chunk.value;
+      if (chunk.done) {
+        complete = true;
+        return;
+      }
+      yield chunk.value;
     }
   } finally {
+    if (!complete) void reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
 }

@@ -8,6 +8,45 @@ import test from 'node:test';
 import { ClickHouseEngine, MergeTreeStore } from '../dist/index.js';
 import { CONTENT, PATH, freePort, server, waitFor, withCluster } from './helpers/replicas.mjs';
 
+test('replication releases failed manifests and interrupted file streams before retrying', (t) => withCluster(async (cluster) => {
+  const [a, b] = [await cluster.add('a'), await cluster.add('b')];
+  await a.create();
+  await b.create();
+  const canceled = [];
+  const body = (name) => new ReadableStream({
+    start(controller) { controller.enqueue(Uint8Array.of(1)); },
+    cancel() { canceled.push(name); return new Promise(() => {}); },
+  });
+  const manifest = body('manifest');
+  const file = body('file');
+  const request = globalThis.fetch;
+  let failManifest = true;
+  let failFile = true;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url.pathname === '/_internal/replication/part') {
+      if (failManifest) {
+        failManifest = false;
+        return new Response(manifest, { status: 503 });
+      }
+      if (failFile && url.searchParams.has('file')) {
+        failFile = false;
+        return new Response(file);
+      }
+    }
+    return request(url, init);
+  });
+  t.mock.method(b.store, 'installReplicatedPart', async (_database, _table, _part, files) => {
+    for await (const chunk of files[0].data) {
+      assert.deepEqual(chunk, Uint8Array.of(1));
+      throw new Error('interrupted write');
+    }
+  }, { times: 1 });
+  await a.insert(1);
+  await cluster.waitForEqual(a, b);
+  assert.deepEqual(canceled, ['manifest', 'file']);
+  assert.equal(file.locked, false);
+}));
+
 test('a replica that joins late gets rows whose first parts are gone', () => withCluster(async (cluster) => {
   const a = await cluster.add('a');
   await a.create();

@@ -5,7 +5,7 @@ Run analytical SQL queries with a TypeScript implementation of the ClickHouse da
 Node.js 22.15+ · [`npm install clickhouse-typescript`][lh-pkg] ·
 [Ecosystem][lh-hub]
 
-[Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/FEATURES.md) · [Development](#development) · [License](LICENSE)
+[Quick start](#quick-start) · [Query settings](#query-settings) · [MergeTree](#standalone-mergetree-tables) · [Features](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/FEATURES.md) · [Development](#development) · [License](LICENSE)
 
 ## Quick start
 
@@ -23,8 +23,8 @@ In a second terminal, sum the integers from 0 through 9 over HTTP.
 curl --fail --show-error --data-binary 'SELECT sum(number) FROM numbers(10)' http://127.0.0.1:8123/
 ```
 
-The result is `45`. The server also accepts Native TCP connections on port
-`9000`. See [Development](#development) for the port and data directory settings.
+The result is `45`. Use HTTP port `8123` for the curl examples and Native TCP
+port `9000` for clients that speak the ClickHouse Native protocol. See [Development](#development) for the port and data directory settings.
 
 To inspect individual rows, ask the server for a bounded result in
 `JSONEachRow` format. This prints three lines with `number` values 0, 1 and 2.
@@ -173,9 +173,9 @@ node scripts/generate-clickhouse-simple-case.mjs pcre_ucd.c
 The HTTP endpoint listens on `http://127.0.0.1:8123`, and the Native TCP
 interface listens on `127.0.0.1:9000`. Set `CLICKHOUSE_HTTP_HOST`,
 `CLICKHOUSE_HTTP_PORT`, `CLICKHOUSE_TCP_HOST`, `CLICKHOUSE_TCP_PORT`, or
-`CLICKHOUSE_DATA_DIR` to change the addresses or local data directory. One
-server at a time can use a data directory: the file `status` names the process
-that has it, and a file left by a process that is gone does not count. The file
+`CLICKHOUSE_DATA_DIR` to change the addresses or local data directory. Each data
+directory supports one active server. The `status` file identifies its process.
+The server ignores stale entries after the process exits. The file
 `uuid` keeps the identity of the server that `serverUUID()` returns. Set
 `CLICKHOUSE_OLD_PARTS_LIFETIME_SECONDS` to configure how many seconds inactive
 MergeTree parts are retained; it defaults to `480`. Both
@@ -334,8 +334,8 @@ SELECT toUUIDOrDefault('invalid', toUUID('550e8400-e29b-41d4-a716-446655440000')
 ```
 
 The accurate cast functions check numeric range and precision. They can also
-convert nested values, with `OrNull` and `OrDefault` providing a result for
-values that cannot be converted accurately.
+convert nested values, with `OrNull` and `OrDefault` providing a result when
+exact conversion is unavailable.
 
 `positiveModulo` and `pmod` return a nonnegative integer or decimal remainder.
 Their `OrNull` variants return NULL for invalid division. `moduloOrZero`
@@ -691,7 +691,7 @@ Native output also supports `output_format_native_write_json_as_string` and
 `output_format_native_use_flattened_dynamic_and_json_serialization` for
 selecting the JSON string and flattened column representations.
 Enable `type_json_skip_invalid_typed_paths` to use the declared type's default
-when a JSON field cannot be converted.
+for a JSON field outside that type.
 
 JSON extraction functions also work with document strings and JSON columns.
 Use `JSONExtract` to select a ClickHouse result type, or the specialized
@@ -761,8 +761,8 @@ FROM events;
 ```
 
 Scalar extractions return `NULL` when the stored value has a different type.
-Array, Map, and Tuple extractions use their type defaults when no matching
-value is stored. HTTP formats expose the selected runtime value directly.
+Array, Map, and Tuple extractions use their type defaults for an absent match.
+HTTP formats expose the selected runtime value directly.
 
 ### Variant values
 
@@ -847,18 +847,22 @@ of a query from outside, for example in the URL. Limits such as
 `max_result_rows`, `max_rows_in_join`, or `max_partitions_to_read` stop a query
 with the error code of ClickHouse.
 
-The server knows the names, types, and defaults of all settings of ClickHouse and
-refuses wrong values. These are accepted without an effect:
+The server validates setting names and values against the ClickHouse settings
+catalog. When tuning a workload, distinguish compatibility settings from
+the [budgets the engine enforces](#choose-a-budget-for-each-operation).
 
-- Settings that only choose how ClickHouse runs a query, such as `max_threads`,
-  `query_plan_*`, most of `optimize_*`, `join_algorithm`, `use_query_cache`, `min_insert_block_size_*`,
-  and those of filesystems, caches, and bandwidth. The rows are the same.
-- `max_temporary_columns`, `max_expanded_ast_elements`, `max_parser_depth`, and
-  `max_sessions_for_user`, which limit what this server does not count.
-- `wait_for_async_insert = 0`. An asynchronous `INSERT` always waits until its rows
-  are stored.
-- `force_optimize_projection` refuses tables without a projection, but tables are never
-  read through one.
+- The engine uses its own execution strategy for `max_threads`, `query_plan_*`,
+  most `optimize_*` settings, `join_algorithm`, `use_query_cache`,
+  `min_insert_block_size_*`, and filesystem, cache and bandwidth settings.
+  It accepts these values for client compatibility and keeps execution unchanged.
+- The server accepts `max_temporary_columns`, `max_expanded_ast_elements`,
+  `max_parser_depth`, and `max_sessions_for_user` as compatibility settings.
+  Apply these four limits outside the engine when your workload requires them.
+- An asynchronous `INSERT` acknowledges the rows after storage, including
+  when `wait_for_async_insert = 0`.
+- With projection optimization enabled, `force_optimize_projection` requires
+  a projection on the table. The engine checks its presence and reads the
+  rows from the base table.
 
 `date_time_input_format` selects the parser for DateTime values in text input
 formats and `INSERT ... VALUES`. `cast_string_to_date_time_mode` selects the
@@ -875,22 +879,24 @@ SETTINGS join_use_nulls = 1;
 
 ### Large queries
 
-Results of simple reads leave the server while the query is still running. Others
-are kept until they are complete. `INTO OUTFILE` belongs to clients, as in
-ClickHouse; the server refuses it.
+Simple reads stream rows to the client as the query runs. Other queries buffer
+their results until completion. To save output to a file, use a client that
+handles `INTO OUTFILE` locally. The server returns `INTO_OUTFILE_NOT_ALLOWED`
+when it receives this clause.
 
-For a simple single-table `ORDER BY ... LIMIT`, the engine can sort while
-scanning. It reads all matching rows but keeps only the leading `LIMIT + OFFSET`
-rows and temporary sort runs. For example, `SELECT number FROM numbers(1000000)
-ORDER BY number DESC LIMIT 10` does not need to buffer a million rows.
-`WITH TIES`, `DISTINCT`, window functions and explicit sort size limits still
-use the buffered path.
+For a simple single-table `ORDER BY ... LIMIT`, the engine can sort as it scans.
+It reads all matching rows and retains the leading `LIMIT + OFFSET` rows and
+temporary sort runs. For example, `SELECT number FROM numbers(1000000)
+ORDER BY number DESC LIMIT 10` scans a million rows and keeps the ten largest
+numbers. `WITH TIES`, `DISTINCT`, window functions and explicit sort size
+limits use the buffered path.
 
-A Node.js process that runs out of memory ends with all its queries. The server
-therefore watches its memory and stops the query that holds the most of it with
-`MEMORY_LIMIT_EXCEEDED`. `max_memory_usage` limits a single query. Start Node.js
-with a larger `--max-old-space-size` to give queries more room. `GROUP BY` and
-`DISTINCT` hold up to 16.7 million keys.
+Set `max_memory_usage` to limit one query. All queries share the Node.js heap,
+so size `--max-old-space-size` for the queries you expect to run together.
+Under memory pressure the server estimates usage and can stop the largest
+query with `MEMORY_LIMIT_EXCEEDED` to protect the others. Exhausting the
+process heap can end all active queries. `GROUP BY` and `DISTINCT` hold up
+to 16.7 million keys.
 
 ### Query parameters
 
@@ -1141,13 +1147,15 @@ The `receive_timeout` setting controls how long synchronization waits.
 Queue entries and the log position are stored in Keeper, so a restarted
 replica can continue processing its pending work.
 
-A server starts without Keeper, too. Its replicated tables can be read, and
-writes answer `TABLE_IS_READ_ONLY` until Keeper is back. After a lost connection
-or an expired session the server registers its replicas again by itself. An
-insert whose answer from Keeper was lost is checked and neither lost nor written
-twice. A server that takes over from a killed one waits about two seconds for
-its lock when the address of that server refuses connections, and otherwise until
-the Keeper session ends.
+A server can start while Keeper is offline. Replicated tables remain readable,
+and writes return `TABLE_IS_READ_ONLY` until Keeper reconnects. The server
+registers replicas automatically after a connection interruption or session
+expiry. If an insert acknowledgment is interrupted, the server checks the
+insert's status with Keeper before completing it.
+
+During takeover, the replacement server waits about two seconds for the
+lock when the previous server's address refuses connections. In other cases
+it waits for the previous Keeper session to end.
 
 `DROP TABLE` takes the replica out of Keeper. For a server that is gone for good,
 another replica can do it. A replica that lost its metadata in Keeper can write
@@ -1159,10 +1167,11 @@ SYSTEM RESTART REPLICA analytics.events;
 SYSTEM RESTORE REPLICA analytics.events;
 ```
 
-`CREATE TABLE` answers `REPLICA_ALREADY_EXISTS` when Keeper still has a replica of
-that name. Version 0.1.0 kept a different layout in Keeper: stop all replicas
-of a table, upgrade them, and start them again. Older versions cannot read the
-new layout.
+`REPLICA_ALREADY_EXISTS` means Keeper already has a replica with the name
+supplied to `CREATE TABLE`. Check the registered replica before reusing its name.
+For upgrades from version 0.1.0, stop all replicas of the table, upgrade them
+together, then restart them. The new Keeper layout requires the upgraded reader
+on every replica.
 
 ### Background operations
 
@@ -1254,7 +1263,7 @@ building rows, even for projections and computed aggregates. They can test
 Boolean and numeric flags, check `IS NULL` and `IS NOT NULL`, or compare
 integer, floating-point and `String` columns with matching literals. This
 includes `BETWEEN`, `NOT BETWEEN` and conditions joined by `AND` or `OR`.
-NULL inputs never match a comparison, even with `!=` or `NOT BETWEEN`.
+Comparisons exclude NULL inputs, including `!=` and `NOT BETWEEN`.
 
 `IN` and `NOT IN` with literal lists can reuse a typed set across granules.
 `LIKE`, `ILIKE` and their negations can reuse a literal pattern on a `String`
@@ -1369,22 +1378,24 @@ pruning for sampled reads.
 
 ### Repeated inserts
 
-Replicated tables, and other MergeTree tables with
-`SETTINGS non_replicated_deduplication_window = N`, remember their last inserts
-for each partition. An `INSERT` that comes again is accepted and not stored a
-second time:
+Replicated tables track recent inserts per partition. On other MergeTree tables,
+use `SETTINGS non_replicated_deduplication_window = N` to enable the same behavior.
+Within the window, a matching retry succeeds and the table keeps one copy.
 
-- The columns that the `INSERT` names and their rows, in the given order, make it
-  the same. `insert_deduplication_token` replaces them by an identifier of the
-  application, in SQL, HTTP, or Native settings.
-- `INSERT ... SELECT` is always stored, unless its query ends with `ORDER BY ALL` or
-  it has a token. `deduplicate_insert_select` changes that.
-- `deduplicate_insert = 'disable'` stores everything.
-- Materialized views get the rows of a repeated insert too, and their targets know
-  them by the original insert. So a retry completes views that failed before, and
-  different inserts with the same result all count.
-- `TRUNCATE`, `DROP PARTITION`, `DROP PART`, and `DETACH` forget the inserts whose rows
-  they remove, so the same rows can be loaded again. `DELETE` does not.
+- For a retry, preserve the named columns and row order. To identify a batch
+  yourself, supply the same `insert_deduplication_token` through SQL, HTTP or
+  Native settings. Choose a fresh token for each new batch.
+- By default, a single `INSERT ... SELECT` with `ORDER BY ALL` qualifies for
+  deduplication. Use a token for a `UNION` query or another query whose row
+  order can vary. `deduplicate_insert_select` controls this policy.
+- Set `deduplicate_insert = 'disable'` to store each insert. For
+  `INSERT ... SELECT`, `deduplicate_insert_select = 'force_enable'` takes
+  priority and requires a repeatable query or a token.
+- Materialized views receive the retry and identify it by the original insert.
+  This lets a retry complete any outstanding view writes. Distinct source
+  inserts still count separately when they produce identical view rows.
+- `TRUNCATE`, `DROP PARTITION`, `DROP PART` and `DETACH` clear the corresponding
+  insert history so the rows can be loaded again. `DELETE` preserves that history.
 
 ### Address and identity types
 
@@ -1759,7 +1770,7 @@ Functions including `groupArray`, `groupUniqArray`, `uniqExact`, and `topK`
 retain these values when states are merged.
 `GROUP BY ALL` derives grouping expressions from non-aggregate SELECT
 expressions, including maximal non-aggregate subexpressions in mixed expressions.
-Constant expressions are evaluated in the projection and do not add grouping keys.
+The projection evaluates constant expressions separately from the grouping keys.
 `ROLLUP`, `CUBE`, and `GROUPING SETS` produce subtotal rows; omitted keys use their
 type defaults, and `GROUPING()` marks them in a `UInt64` bitmask.
 Set `group_by_use_nulls = 1` to use nullable grouping keys and return `NULL`
@@ -1783,9 +1794,9 @@ expressions in `SELECT`.
 With positional arguments enabled, integer constants in `LIMIT n BY ALL` refer to SELECT positions.
 
 `SELECT` supports `PREWHERE` for early row filtering. On direct MergeTree scans,
-PREWHERE columns are read first; granules with no matching rows skip reads of
-the remaining requested columns, and matching rows continue through `WHERE`
-and projection. `COLUMNS('pattern')` expands matching visible columns.
+ClickHouse reads PREWHERE columns first. Only granules with matching rows
+require the remaining columns. Matching rows continue through `WHERE` and
+projection. `COLUMNS('pattern')` expands matching visible columns.
 `PREWHERE`, `WHERE`, `HAVING`, and `QUALIFY` accept `Bool`, integers through
 64 bits, and floating-point values, including their `Nullable` and
 `LowCardinality` forms. `HAVING` filters before window evaluation and can also
@@ -1799,11 +1810,11 @@ strictness uses `ALL`, and strictness may appear before or after the join
 direction. `INNER ANY` returns one row per matching key by default, while
 `LEFT ANY` selects at most one right-side match per left row. `RIGHT ANY`
 selects at most one left-side match per right row. `LEFT` and `RIGHT` `SEMI`
-joins keep matching rows from the chosen side, while `ANTI` joins keep rows
-with no match. Both sides remain available to the projection.
+joins keep matching rows from the chosen side, while `ANTI` joins keep unmatched
+rows. Both sides remain available to the projection.
 `NATURAL JOIN` uses every column name shared by the visible left and right
-sources as a join key, and shared columns appear once in `SELECT *`. With no
-shared names, the join uses a cross-product condition.
+sources as a join key, and shared columns appear once in `SELECT *`. When the
+column names are disjoint, the join uses a cross-product condition.
 Join keys support common types for numeric values, enums, IPv4 addresses, strings,
 and their array and tuple elements. Matching joins can use an accurate integer
 subtype for signed and unsigned keys. Values within its range participate in the
@@ -1815,7 +1826,8 @@ nearest `t` at or before the left value. `ON` also supports computed keys and
 either inequality direction. Simple equality conditions can use a hash lookup,
 while general `ON` expressions are
 evaluated against candidate row pairs. Duplicate matches are preserved, `NULL`
-join keys do not match, and `USING` columns appear once in `SELECT *`. `ASOF` ties
+join keys remain unmatched, and `USING` columns appear once in `SELECT *`.
+`ASOF` ties
 select the first right row in input order. Unmatched outer-join columns use
 ClickHouse's default value for their data type.
 
@@ -1944,7 +1956,7 @@ tuples, or Variant values. Scalar sets with matching types are reused across row
 
 `CASE WHEN ... THEN ... ELSE ... END` and `CASE expression WHEN ... THEN ...`
 evaluate branches in order and return the first matching result. Omitting `ELSE`
-returns `NULL` when no branch matches.
+sets the fallback result to `NULL`.
 The `if(condition, then, else)` and `multiIf(condition, value, ..., else)`
 functions provide the corresponding ClickHouse conditional forms. Conditions
 are evaluated in order, `NULL` conditions select the next branch, and the
@@ -1956,7 +1968,7 @@ NULL checks. The `least_greatest_legacy_null_behavior` setting returns `NULL`
 when any argument is `NULL`. Two numeric arguments use ClickHouse's numeric
 promotion rules, including exact Decimal comparisons and mixed signed integers.
 `clamp(value, min, max)` restricts comparable values to the inclusive bounds
-and validates that the minimum does not exceed the maximum.
+and checks that the minimum is at most the maximum.
 `sign` returns the sign of a number, and `factorial` calculates factorials for
 integers through 20. `isNullable` checks a value's type, `isZeroOrNull` checks
 numeric zero and `NULL`, and `ifNotFinite` supplies a fallback for nonfinite
@@ -2089,7 +2101,7 @@ and `EXCEPT` keeps rows from the left query that are absent on the right.
 `INTERSECT` and `EXCEPT` use `ALL` semantics by default, preserving row
 multiplicity; specify `DISTINCT` to return unique rows. `INTERSECT` binds before
 `UNION` and `EXCEPT`. Result columns use a common type, including `Variant`
-when the branches have no lossless common type and `use_variant_as_common_type`
+when a single type would lose information and `use_variant_as_common_type`
 is enabled. Parentheses group set queries, and each branch can use its own
 `WITH` clause.
 
@@ -2120,7 +2132,8 @@ FROM analytics.sessions;
 
 `ReplacingMergeTree` uses the `ORDER BY` values as its deduplication key.
 Merges retain the greatest configured version, or the latest inserted row when
-no version column is set. `SELECT ... FINAL` returns the deduplicated view. An
+you omit the version column. `SELECT ... FINAL` returns the deduplicated view.
+An
 optional `UInt8` deleted column records versioned tombstones and hides them from
 `FINAL` results.
 
@@ -2348,7 +2361,7 @@ active state for each key.
 `VersionedCollapsingMergeTree(Sign, Version)` adds a supported integer or date/time
 version column. Rows with matching sorting keys and versions pair by opposite
 sign, so cancellation works across insertion order. ClickHouse adds `Version` to
-the sorting key when it is not already present.
+the sorting key if the key omits it.
 
 `CoalescingMergeTree` combines partial row updates during merges by keeping the
 latest non-`NULL` value in each selected column. By default it coalesces every
@@ -2817,7 +2830,7 @@ a `MATERIALIZED` CTE and enable `enable_materialized_cte=1`.
 
 ## Users and access control
 
-The built-in `default` user starts as an administrator with no password. SQL
+The built-in `default` user starts as an administrator with an empty password. SQL
 can create users and roles, change passwords, grant scoped privileges, assign
 roles, and inspect grants. Access records persist in `.access/access.json`
 under the configured data directory. HTTP accepts `X-ClickHouse-User` and
@@ -2900,7 +2913,7 @@ rows. Reads omit masked rows, and later part merges remove them from the data.
 MergeTree tables support column-based `minmax` skipping indexes for scalar
 columns. Each index summarizes the minimum and maximum values across its
 configured number of table granules, so simple equality and range filters can
-skip granules whose values cannot match. Define an index in `CREATE TABLE`, or
+skip granules outside the requested range. Define an index in `CREATE TABLE`, or
 use `ALTER TABLE ... ADD INDEX` to register it and `MATERIALIZE INDEX` to build it
 for existing parts. `ALTER TABLE ... DROP INDEX` removes it.
 

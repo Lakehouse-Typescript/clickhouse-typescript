@@ -8,11 +8,12 @@ import { ByteKeyStates, FloatTotal } from '../storage/float-total.js';
 import { decimalToFloat64, wideIntegerToFloat64 } from '../storage/integer-to-float.js';
 import type { DataType } from '../storage/types.js';
 import type { Expression } from './ast.js';
-import { bindColumnPredicate, bindColumnValue, type Evaluator, type ExpressionRow } from './compiled-expressions.js';
+import { bindColumnPredicate, bindColumnValue, type ColumnTestLookup, type Evaluator, type ExpressionRow } from './compiled-expressions.js';
 
 type AggregateCall = Extract<Expression, { kind: 'function' }>;
 
 export interface StreamingContext {
+  columnTest: ColumnTestLookup;
   typeOf(expression: Expression): DataType | undefined;
   evaluator(expression: Expression): Evaluator;
   /** The order that min and max use. The direction says which end wins, because NaN never does. */
@@ -115,7 +116,7 @@ export function createStreamingAggregation(
         const [arg, by] = call.arguments;
         const conditional = CONDITIONAL_AGGREGATES.has(call.name);
         const matches = conditional
-          ? bindColumnPredicate(call.arguments.at(-1)!, (column) => context.typeOf(column), columns) : undefined;
+          ? bindColumnPredicate(call.arguments.at(-1)!, (column) => context.typeOf(column), columns, context.columnTest) : undefined;
         if (conditional && !matches) return undefined;
         if (addTuple !== undefined) {
           const sources: (readonly unknown[])[] = [];

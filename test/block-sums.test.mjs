@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { ClickHouseEngine, MergeTreeStore } from '../dist/index.js';
-import { bindColumnPredicate } from '../dist/sql/compiled-expressions.js';
+import { bindColumnPredicate, createColumnTestLookup } from '../dist/sql/compiled-expressions.js';
 import { parseExpression } from '../dist/sql/parser.js';
 import { createStreamingAggregation } from '../dist/sql/streaming-aggregates.js';
 import { queryText, withEngine } from './helpers/sql-cases.mjs';
@@ -545,6 +545,83 @@ test('bound ranges keep NULL out of both results and compare floats and wide int
   assert.equal(bind('x NOT BETWEEN NULL AND 1'), undefined);
   assert.equal(bind('x BETWEEN 1 AND u'), undefined);
 });
+
+test('column filters prepare a literal set and a wildcard pattern once across granules', () => {
+  let sets = 0;
+  let patterns = 0;
+  const typeOf = ({ name }) => name === 'v' ? 'Nullable(Int32)' : 'Nullable(String)';
+  const lookup = createColumnTestLookup({
+    typeOf,
+    constantMembership: (expr) => {
+      sets++;
+      const values = new Set(expr.constants.map((item) => item.value));
+      return (value) => value === null ? null : values.has(value);
+    },
+    prepareLike: (pattern, insensitive) => {
+      patterns++;
+      assert.equal(pattern, 'w_b');
+      assert.equal(insensitive, true);
+      return (value) => /^w.b$/iu.test(value);
+    },
+  });
+  const expr = parseExpression("v NOT IN (1, 3) AND label ILIKE 'w_b'");
+  const resolved = { ...expr, left: { ...expr.left, constants: expr.left.values } };
+  const columns = new Map([['v', [null, 1, 4]], ['label', ['web', 'web', null]]]);
+  const bind = (condition) => bindColumnPredicate(condition, typeOf, columns, lookup);
+  assert.equal(bind(expr), undefined); // Unresolved list
+  assert.equal(bind({ ...resolved.left, shardValues: new Map() }), undefined);
+  assert.equal(bind({ ...resolved.left, preparedSet: { types: [], keys: new Set() } }), undefined);
+  assert.equal(bind(parseExpression("label LIKE 'a!_%' ESCAPE '!'")), undefined);
+  assert.deepEqual([0, 1, 2].filter(bind(resolved)), []);
+  assert.equal(patterns, 0);
+  columns.set('v', [3, 4, 5]);
+  columns.set('label', ['web', 'W😀B', 'wb']);
+  assert.deepEqual([0, 1, 2].filter(bind(resolved)), [1]);
+  columns.set('label', ['web', 'app', 'web']);
+  assert.deepEqual([0, 1, 2].filter(bind(resolved)), [2]);
+  assert.deepEqual([sets, patterns], [1, 1]);
+});
+
+test('MergeTree IN and LIKE match row evaluation across parts, NULL settings and deleted rows', async () => withEngine(async (engine) => {
+  await engine.execute('CREATE TABLE t (id UInt32, v Nullable(Int32), label Nullable(String), channel LowCardinality(String)) ' +
+    'ENGINE=MergeTree ORDER BY id SETTINGS index_granularity=2');
+  await engine.execute("INSERT INTO t VALUES (1,1,'web','a'),(2,NULL,'W😀B','b'),(3,2,NULL,'b'),(4,99,'store','a')");
+  await engine.execute("INSERT INTO t VALUES (5,2,'a_b','c'),(6,3,'Wb','a'),(7,4,'ß','b'),(8,4,'\\xFF','c')");
+  const projection = "SELECT id, countIf(label ILIKE 'w_b') AS matches, sumIf(id, v NOT IN (1, 2)) AS total, " +
+    "countIf(channel IN ('a', 'c') AND label NOT LIKE 's%') AS other FROM t";
+  async function compare(filter, setting = 0) {
+    const from = projection + ' WHERE (' + filter + ')';
+    const suffix = ' GROUP BY id ORDER BY id SETTINGS transform_null_in=' + setting;
+    const result = await engine.execute(from + suffix);
+    const reference = await engine.execute(from + ' AND id % 1 = 0' + suffix);
+    assert.deepEqual(result.rows, reference.rows, filter);
+    assert.deepEqual(result.columnTypes, reference.columnTypes);
+    assert.deepEqual(result.statistics, reference.statistics);
+    return result.rows.map((row) => row.id);
+  }
+  assert.deepEqual(await compare("label ILIKE 'w_b'"), [1, 2]);
+  assert.deepEqual(await compare("label LIKE 'a\\\\_b'"), [5]);
+  assert.deepEqual(await compare("label LIKE '_'"), [7, 8]);
+  assert.deepEqual(await compare("label NOT ILIKE '%B%'"), [4, 7, 8]);
+  assert.deepEqual(await compare("label IN ('\\xFF', 'ß', 'W😀B')"), [2, 7, 8]);
+  assert.deepEqual(await compare("v IN ('2', 4, 99999999999) OR label IS NULL"), [3, 5, 7, 8]);
+  assert.deepEqual(await compare('v NOT IN (1, 2)'), [4, 6, 7, 8]);
+  assert.deepEqual(await compare('v NOT IN (1, 2)', 1), [2, 4, 6, 7, 8]);
+  assert.deepEqual(await compare('v IN (2, NULL)', 1), [2, 3, 5]);
+  await engine.execute('DELETE FROM t WHERE id IN (1, 7)');
+  assert.deepEqual(await compare("channel IN ('a', 'b') AND label NOT LIKE 's%'"), [2, 6]);
+  const pre = "SELECT id, label FROM t PREWHERE (label ILIKE 'w_b' OR label IS NULL)";
+  const where = " WHERE channel NOT IN ('a', 'c')";
+  const result = await engine.execute(pre + where);
+  const reference = await engine.execute(pre + " AND length(ifNull(label, '')) >= 0" + where + ' AND id % 1 = 0');
+  assert.deepEqual(result.rows, [{ id: 2, label: 'W😀B' }, { id: 3, label: null }]);
+  assert.deepEqual(result.rows, reference.rows);
+  assert.deepEqual(result.statistics, reference.statistics);
+  await assert.rejects(engine.execute("SELECT id FROM t WHERE v IN ('invalid')"), /Cannot convert string/);
+  const oversized = "label LIKE '" + '%'.repeat(65_537) + "'";
+  await assert.rejects(engine.execute('SELECT id FROM t WHERE ' + oversized), /LIKE pattern exceeds/);
+  assert.deepEqual((await engine.execute('SELECT id FROM t WHERE label IS NULL AND ' + oversized)).rows, []);
+}));
 
 test('MergeTree PREWHERE skips rejected granules and preserves WHERE, projections and computed totals', async () => withEngine(async (engine) => {
   await engine.execute('CREATE TABLE t (id UInt32, label Nullable(String), price Nullable(Float64)) ' +

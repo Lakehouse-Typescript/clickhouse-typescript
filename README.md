@@ -1238,8 +1238,11 @@ Boolean and numeric flags, check `IS NULL` and `IS NOT NULL`, or compare
 integer, floating-point and `String` columns with matching literals. This
 includes `BETWEEN`, `NOT BETWEEN` and conditions joined by `AND` or `OR`.
 NULL inputs never match a comparison, even with `!=` or `NOT BETWEEN`.
-The conditional aggregates above use the same comparisons. Other expressions
-use the row evaluator.
+
+`IN` and `NOT IN` with literal lists can reuse a typed set across granules.
+`LIKE`, `ILIKE` and their negations can reuse a literal pattern on a `String`
+column with the default escape character. The conditional aggregates above
+use the same filters. Other expressions use the row evaluator.
 
 After `npm run build`, run `node scripts/benchmark-group-by.mjs 500000` to
 compare results with row evaluation and time five runs after two warmups.

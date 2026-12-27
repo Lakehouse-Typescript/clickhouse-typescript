@@ -333,6 +333,7 @@ function containerKey(value: readonly unknown[], type: DataType): string {
 
 /** A key that is equal for equal values of one type. NaN equals NaN, and 0 does not equal -0, as in ClickHouse sets. */
 export function setKey(value: unknown, type: DataType): unknown {
+  if (type === 'String' && typeof value === 'string') return value;
   if (Array.isArray(value)) return containerKey(value, plainType(type));
   if (typeof value === 'string' && comparisonKind(type) === 'enum') return enumTypeInfo(plainType(type))?.byName.get(value) ?? value;
   if (typeof value === 'bigint') return value >= -9007199254740991n && value <= 9007199254740991n ? Number(value) : value;

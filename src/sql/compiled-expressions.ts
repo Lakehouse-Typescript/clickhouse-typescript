@@ -24,7 +24,7 @@ export interface CompileContext {
   convertBranch(value: unknown, type: DataType | undefined, source: Expression): unknown;
   /** Reads text as a value of a date type, as a comparison with a string literal does. */
   readDate(type: DataType, text: string): ColumnValue;
-  like(value: string, pattern: string, caseInsensitive: boolean): boolean;
+  prepareLike(pattern: string, caseInsensitive: boolean): (value: string) => boolean;
   /** Whether equal arguments always give equal results within a query. */
   isPure(expression: FunctionExpression): boolean;
   /** What calculates a call from the values of its arguments. It throws when the call is wrong. */
@@ -36,6 +36,7 @@ export interface CompileContext {
 type Scalar = 'small' | 'big' | 'float' | 'bool' | 'string' | 'date' | 'datetime' | 'datetime64';
 
 const ARGUMENT = '__compiled_argument';
+export const MAX_LIKE_PATTERN_LENGTH = 65_536;
 const MAX_REMEMBERED = 20_000;
 /** After this many lookups the results are dropped again if they were rarely useful. */
 const TRIAL_LOOKUPS = 2_000;
@@ -139,9 +140,13 @@ function compileUnary(expression: Extract<Expression, { kind: 'unary' }>, contex
   return undefined;
 }
 
+function hasConstantList(expression: MembershipExpression): expression is MembershipExpression & { constants: readonly Expression[] } {
+  return expression.constants !== undefined && expression.preparedSet === undefined && expression.shardValues === undefined &&
+    expression.subquery === undefined;
+}
+
 function compileMembership(expression: MembershipExpression, context: CompileContext): Evaluator | undefined {
-  if (expression.constants === undefined || expression.preparedSet !== undefined || expression.shardValues !== undefined ||
-      expression.subquery !== undefined) return undefined;
+  if (!hasConstantList(expression)) return undefined;
   const operand = evaluatorOf(expression.operand, context);
   const { negated } = expression;
   // The list is only read when there is a row, because a query without rows does not report a wrong constant.
@@ -194,27 +199,36 @@ function compileBinary(expression: BinaryExpression, context: CompileContext): E
   }
 }
 
-function compileLike(expression: BinaryExpression, context: CompileContext): Evaluator | undefined {
+function likeTest(expression: BinaryExpression, context: CompileContext): ((value: unknown) => 0 | 1 | null | undefined) | undefined {
   const { operator, left, right } = expression;
   if (scalarOf(context.typeOf(left)) !== 'string') return undefined;
-  if (right.kind !== 'literal' || typeof right.value !== 'string') return undefined;
+  if (right.kind !== 'literal' || typeof right.value !== 'string' || right.value.length > MAX_LIKE_PATTERN_LENGTH) return undefined;
   const pattern = right.value;
-  const evaluate = evaluatorOf(left, context);
   const caseInsensitive = operator.endsWith('ILIKE');
   const negated = operator.startsWith('NOT ');
   const matches = likeMatcher(pattern, caseInsensitive, context);
-  return (row, groupRows) => {
-    const value = evaluate(row, groupRows);
+  return (value) => {
     if (value === null) return null;
     const text = typeof value === 'string' ? value : value instanceof Uint8Array ? Buffer.from(value).toString('utf8') : undefined;
-    if (text === undefined) return context.interpret(expression, row, groupRows);
+    if (text === undefined) return undefined;
     return matches(text) === negated ? 0 : 1;
+  };
+}
+
+function compileLike(expression: BinaryExpression, context: CompileContext): Evaluator | undefined {
+  const test = likeTest(expression, context);
+  if (!test) return undefined;
+  const evaluate = evaluatorOf(expression.left, context);
+  return (row, groupRows) => {
+    const result = test(evaluate(row, groupRows));
+    return result === undefined ? context.interpret(expression, row, groupRows) : result;
   };
 }
 
 /** Patterns that only use % are answered by searching for the text between the wildcards. */
 function likeMatcher(pattern: string, caseInsensitive: boolean, context: CompileContext): (value: string) => boolean {
-  const general = (value: string) => context.like(value, pattern, caseInsensitive);
+  let prepared: ((value: string) => boolean) | undefined;
+  const general = (value: string) => (prepared ??= context.prepareLike(pattern, caseInsensitive))(value);
   if (/[_\\]/.test(pattern) || caseInsensitive && !ASCII.test(pattern)) return general;
   const parts = (caseInsensitive ? pattern.toLowerCase() : pattern).split('%');
   const search = (value: string): boolean => {
@@ -259,13 +273,44 @@ function compareText(operator: string): (a: string, b: string) => 0 | 1 | undefi
     ? undefined : test(a < b ? -1 : a === b ? 0 : 1, 0);
 }
 
+type ColumnTest = (value: unknown) => boolean;
+export type ColumnTestLookup = (expression: MembershipExpression | BinaryExpression) => ColumnTest | undefined;
+
+/** Reuse the set or pattern across granules, without keeping any decoded columns alive. */
+export function createColumnTestLookup(context: CompileContext): ColumnTestLookup {
+  const tests = new WeakMap<Expression, ColumnTest | undefined>();
+  const prepare: ColumnTestLookup = (expression) => {
+    if (expression.kind === 'membership') {
+      // Only prepare literals early. Functions and conversion errors must still follow row evaluation order.
+      if (!hasConstantList(expression) || !expression.constants.every((item) => item.kind === 'literal')) return undefined;
+      const contains = context.constantMembership(expression);
+      // NULL matches neither IN nor NOT IN unless the query's set explicitly handles it.
+      const expected = !expression.negated;
+      return contains && ((value) => contains(value) === expected);
+    }
+    const test = likeTest(expression, context);
+    return test && ((value) => test(value) === 1);
+  };
+  return (expression) => {
+    if (!tests.has(expression)) {
+      try {
+        tests.set(expression, prepare(expression));
+      } catch {
+        // The interpreter reports errors only if this condition is reached.
+        tests.set(expression, undefined);
+      }
+    }
+    return tests.get(expression);
+  };
+}
+
 /**
  * PREWHERE, WHERE and conditional aggregates only need to know whether a predicate is true.
  * NULL can therefore fail a test inside AND/OR, but NOT must stay on the row evaluator.
  */
 export function bindColumnPredicate(
   expression: Expression, typeOf: (column: Extract<Expression, { kind: 'identifier' }>) => DataType | undefined,
-  columns: ReadonlyMap<string, readonly unknown[]>,
+  columns: ReadonlyMap<string, readonly unknown[]>, lookup?: ColumnTestLookup,
 ): ((index: number) => boolean) | undefined {
   if (expression.kind === 'identifier') {
     const type = scalarOf(typeOf(expression));
@@ -279,11 +324,20 @@ export function bindColumnPredicate(
     const expected = expression.operator === 'IS NULL';
     return values && ((i) => isNull(values[i]) === expected);
   }
+  if (expression.kind === 'membership' || expression.kind === 'binary' &&
+      ['LIKE', 'NOT LIKE', 'ILIKE', 'NOT ILIKE'].includes(expression.operator)) {
+    const operand = expression.kind === 'membership' ? expression.operand : expression.left;
+    if (operand.kind !== 'identifier' || scalarOf(typeOf(operand)) === undefined) return undefined;
+    const values = columns.get(operand.name);
+    if (!values) return undefined;
+    const test = lookup?.(expression);
+    return test && ((i) => test(values[i]));
+  }
   if (expression.kind !== 'binary') return undefined;
   const { operator, left, right } = expression;
   if (operator === 'AND' || operator === 'OR') {
-    const first = bindColumnPredicate(left, typeOf, columns);
-    const second = bindColumnPredicate(right, typeOf, columns);
+    const first = bindColumnPredicate(left, typeOf, columns, lookup);
+    const second = bindColumnPredicate(right, typeOf, columns, lookup);
     if (!first || !second) return undefined;
     return operator === 'AND' ? (i) => first(i) && second(i) : (i) => first(i) || second(i);
   }

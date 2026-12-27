@@ -448,7 +448,9 @@ import { DistributedDdlQueue, type SharedTable } from '../distributed/ddl-queue.
 import type { NativeRemoteResult } from '../protocol/native-client.js';
 import { memoizeByText } from '../storage/memoize.js';
 import { storedValueTest } from '../storage/stored-values.js';
-import { bindColumnPredicate, compileExpression, type CompileContext, type Evaluator } from './compiled-expressions.js';
+import {
+  bindColumnPredicate, compileExpression, createColumnTestLookup, MAX_LIKE_PATTERN_LENGTH, type CompileContext, type Evaluator,
+} from './compiled-expressions.js';
 import { averageOfTotal, createStreamingAggregation, type StreamingAggregation, type StreamingContext } from './streaming-aggregates.js';
 import { createFrameAggregate } from './window-aggregates.js';
 import { checkAggregateArgumentType } from './aggregate-argument-types.js';
@@ -8299,13 +8301,15 @@ export class ClickHouseEngine {
         [statement.prewhere, statement.where].filter((filter): filter is Expression => filter !== undefined), source,
       );
       const prewhere = statement.prewhere;
+      const tests = canFilterColumns && (prewhere || statement.where)
+        ? createColumnTestLookup(compileContext(baseSourceTypes)) : undefined;
       const earlyReadFilter: EarlyReadFilter | undefined = prewhere === undefined
         ? undefined
         : {
             columns: expressionColumnNames(prewhere, baseSourceTypes).filter((name) =>
               !source.columns.some((column) => column.virtual && column.name === name && isConstantVirtualColumn(name))),
             bindColumns: (columns) => canFilterColumns
-              ? bindColumnPredicate(prewhere, (column) => baseSourceTypes.get(column.name), columns) : undefined,
+              ? bindColumnPredicate(prewhere, (column) => baseSourceTypes.get(column.name), columns, tests) : undefined,
             test: (sourceRow) => {
               const materialized = materializeJoinedRow(
                 { sourceRows: [sourceRow], usingValues: {} },
@@ -8356,7 +8360,7 @@ export class ClickHouseEngine {
           return materialized;
         };
         const filter = canFilterColumns && statement.where
-          ? bindColumnPredicate(statement.where, (column) => baseSourceTypes.get(column.name), block.columns) : undefined;
+          ? bindColumnPredicate(statement.where, (column) => baseSourceTypes.get(column.name), block.columns, tests) : undefined;
         const rowFilter = filter || hasArrayJoin ? undefined : statement.where;
         const add: ((index: number) => void | Promise<void>) | undefined = !statement.where || filter
           ? columnStream?.bindColumns(block.columns, rowAt) : undefined;
@@ -18414,6 +18418,7 @@ function planStreamingAggregation(
 
 function streamingContext(columnTypes: ReadonlyMap<string, DataType>): StreamingContext {
   return {
+    columnTest: createColumnTestLookup(compileContext(columnTypes)),
     typeOf: (expression) => inferExpressionType(expression, columnTypes),
     evaluator: (expression) => evaluatorFor(expression, columnTypes),
     compare: compareTypedAggregateValues,
@@ -18808,7 +18813,10 @@ function compileContext(columnTypes: ReadonlyMap<string, DataType>): CompileCont
     convertBranch: (value, type, source) =>
       castCaseResult(value, type, inferExpressionType(source, columnTypes), numericTextOf(source)),
     readDate: (type, text) => normalizeValue(type, text),
-    like: (value, pattern, caseInsensitive) => likeMatches(value, pattern, '\\', caseInsensitive),
+    prepareLike: (pattern, caseInsensitive) => {
+      const tokens = likeTokens(pattern, '\\', caseInsensitive);
+      return (value) => matchLikeTokens(value, tokens);
+    },
     isPure: (expression) => isPureFunction(expression.name),
     directCall: (expression) => directCall(expression, columnTypes),
     commonCall: (expression) => {
@@ -27559,9 +27567,15 @@ function isPatternMatchOperator(operator: string): boolean {
 }
 
 function likeMatches(value: string, pattern: string, escape: string, caseInsensitive: boolean): boolean {
-  if (pattern.length > 65_536) throw new Error('LIKE pattern exceeds the supported size');
+  return matchLikeTokens(value, likeTokens(pattern, escape, caseInsensitive));
+}
+
+type LikeToken = { kind: 'many' | 'one' } | { kind: 'literal'; value: string; matcher?: RegExp };
+
+function likeTokens(pattern: string, escape: string, caseInsensitive: boolean): readonly LikeToken[] {
+  if (pattern.length > MAX_LIKE_PATTERN_LENGTH) throw new Error('LIKE pattern exceeds the supported size');
   const characters = Array.from(pattern);
-  const tokens: ({ kind: 'many' | 'one' } | { kind: 'literal'; value: string; matcher?: RegExp })[] = [];
+  const tokens: LikeToken[] = [];
   const literal = (character: string) => {
     tokens.push(caseInsensitive
       ? { kind: 'literal', value: character, matcher: new RegExp(`^${escapeLikeLiteral(character)}$`, 'iu') }
@@ -27590,6 +27604,10 @@ function likeMatches(value: string, pattern: string, escape: string, caseInsensi
     } else if (character === '_') tokens.push({ kind: 'one' });
     else literal(character);
   }
+  return tokens;
+}
+
+function matchLikeTokens(value: string, tokens: readonly LikeToken[]): boolean {
   let input = 0;
   let token = 0;
   let wildcard = -1;

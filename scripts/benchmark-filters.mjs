@@ -42,7 +42,9 @@ try {
   const suffix = ' GROUP BY bucket ORDER BY bucket';
   // Force row evaluation without changing the matches or the columns read in each stage.
   for (const filter of ['PREWHERE amount >= 50', 'PREWHERE amount >= 100', 'PREWHERE amount >= 0',
-    'WHERE amount BETWEEN 10 AND 34', 'WHERE price >= 512.5', 'WHERE amount >= 50']) {
+    'WHERE amount BETWEEN 10 AND 34', 'WHERE price >= 512.5', 'WHERE amount >= 50',
+    'WHERE amount IN (1, 3, 5, 7, 9)', "WHERE channel IN ('web', 'app')",
+    "WHERE channel LIKE 'st%'", "WHERE channel ILIKE 'ST_R%'"]) {
     const sql = grouped + filter;
     const column = filter.startsWith('PREWHERE') ? 'amount' : 'id';
     await measure(filter, sql + suffix, sql + ' AND ' + column + ' % 1 = 0' + suffix);
@@ -50,6 +52,11 @@ try {
   const early = grouped + "PREWHERE (channel = 'web' OR channel IS NULL)";
   const late = ' WHERE amount >= 50' + suffix;
   await measure('nullable channel', early + late, early + " AND length(ifNull(channel, '')) >= 0" + late);
+  const excluded = grouped + "PREWHERE channel NOT IN ('web', 'app')";
+  await measure('excluded channels', excluded + late, excluded + " AND length(ifNull(channel, '')) >= 0" + late);
+  const conditional = "SELECT bucket, sumIf(id, channel IN ('web', 'app')) AS sales, " +
+    "countIf(channel ILIKE 'ST_R%') AS stores FROM events";
+  await measure('conditional IN and ILIKE', conditional + suffix, conditional + ' WHERE id % 1 = 0' + suffix);
   const projection = 'SELECT id, bucket, amount FROM events WHERE amount = 99';
   await measure('1% projection', projection, projection + ' AND id % 1 = 0');
   const computed = 'SELECT bucket, sum(amount + 1) AS total FROM events WHERE amount >= 95';

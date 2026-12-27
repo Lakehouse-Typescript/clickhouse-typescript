@@ -12,13 +12,13 @@ try {
   await store.open();
   const engine = new ClickHouseEngine(store);
   await engine.execute('CREATE TABLE events (id UInt32, bucket UInt32, amount Int32, channel Nullable(String), ' +
-    'price Float64) ENGINE=MergeTree ORDER BY id');
+    'price Float64, source String) ENGINE=MergeTree ORDER BY id');
   const channels = ['web', 'app', 'pos', 'store', 'test'];
   for (let start = 0; start < size; start += 50_000) {
     const rows = Array.from({ length: Math.min(size - start, 50_000) }, (_, i) => {
       const id = start + i;
       return { id, bucket: id % 17, amount: id % 100, channel: id % 7 === 0 ? null : channels[id % channels.length],
-        price: (id % 4096) / 4 };
+        price: (id % 4096) / 4, source: channels[Math.floor(id / 31) % channels.length] };
     });
     await engine.executeNativeInsert('INSERT INTO events FORMAT Native', rows);
   }
@@ -43,6 +43,7 @@ try {
   // Force row evaluation without changing the matches or the columns read in each stage.
   for (const filter of ['PREWHERE amount >= 50', 'PREWHERE amount >= 100', 'PREWHERE amount >= 0',
     'WHERE amount BETWEEN 10 AND 34', 'WHERE price >= 512.5', 'WHERE amount >= 50',
+    'WHERE amount < bucket', 'PREWHERE amount >= bucket', 'WHERE channel = source',
     'WHERE amount IN (1, 3, 5, 7, 9)', "WHERE channel IN ('web', 'app')",
     "WHERE channel LIKE 'st%'", "WHERE channel ILIKE 'ST_R%'"]) {
     const sql = grouped + filter;
@@ -57,6 +58,8 @@ try {
   const conditional = "SELECT bucket, sumIf(id, channel IN ('web', 'app')) AS sales, " +
     "countIf(channel ILIKE 'ST_R%') AS stores FROM events";
   await measure('conditional IN and ILIKE', conditional + suffix, conditional + ' WHERE id % 1 = 0' + suffix);
+  const comparisons = 'SELECT bucket, sumIf(id, amount >= bucket) AS sales, countIf(price < amount) AS n FROM events';
+  await measure('conditional comparisons', comparisons + suffix, comparisons + ' WHERE id % 1 = 0' + suffix);
   const projection = 'SELECT id, bucket, amount FROM events WHERE amount = 99';
   await measure('1% projection', projection, projection + ' AND id % 1 = 0');
   const computed = 'SELECT bucket, sum(amount + 1) AS total FROM events WHERE amount >= 95';

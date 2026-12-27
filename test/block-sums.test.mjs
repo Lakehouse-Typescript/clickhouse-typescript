@@ -546,6 +546,63 @@ test('bound ranges keep NULL out of both results and compare floats and wide int
   assert.equal(bind('x BETWEEN 1 AND u'), undefined);
 });
 
+test('column comparisons preserve exact numbers, byte order and NULL on either side', () => {
+  const types = {
+    u: 'Nullable(UInt64)', x: 'Nullable(Float64)', s: 'LowCardinality(Nullable(String))', t: 'String',
+    flag: 'Nullable(Bool)', start: 'DateTime64(3)', finish: 'DateTime64(3)', micros: 'DateTime64(6)', missing: 'Int32',
+  };
+  const high = 2n ** 53n;
+  const columns = new Map([
+    ['u', [null, 0n, high, high + 1n, 1n, 0n, 0n]],
+    ['x', [0, null, Number(high), Number(high), 1.5, -0, NaN]],
+    ['flag', [false, true, null, true, false, false, true]],
+    ['s', ['😀', '\uE000', null, Buffer.of(255), Buffer.from('web')]],
+    ['t', ['\uE000', '😀', 'app', 'z', 'web']],
+    ['start', [high, high + 1n]], ['finish', [high + 1n, high]], ['micros', [1n, 2n]],
+  ]);
+  const typeOf = ({ name }) => types[name];
+  const bind = (sql) => bindColumnPredicate(parseExpression(sql), typeOf, columns);
+  function matches(sql) {
+    const expression = parseExpression(sql);
+    const test = bindColumnPredicate(expression, typeOf, columns);
+    assert.equal(typeof test, 'function', sql);
+    return [...columns.get(expression.left.name).keys()].filter(test);
+  }
+  assert.deepEqual(matches('u = x'), [2, 5]);
+  assert.deepEqual(matches('u != x'), [3, 4, 6]);
+  assert.deepEqual(matches('u > x'), [3]);
+  assert.deepEqual(matches('u <= x'), [2, 4, 5]);
+  assert.deepEqual(matches('flag = x'), [0, 5]);
+  assert.deepEqual(matches('s < t'), [1]);
+  assert.deepEqual(matches('s <> t'), [0, 1, 3]);
+  assert.deepEqual(matches('start < finish'), [0]);
+  assert.equal(bind('start < micros'), undefined);
+  assert.equal(bind('u = s'), undefined);
+  assert.equal(bind('x >= missing'), undefined);
+  assert.equal(bind('u NOT BETWEEN 0 AND x'), undefined);
+});
+
+test('MergeTree compares columns in PREWHERE, WHERE and conditional aggregates across deletes', () => withEngine(async (engine) => {
+  await engine.execute('CREATE TABLE t (id UInt32, k UInt32, v Nullable(Int32), actual Nullable(String), target String) ' +
+    'ENGINE=MergeTree ORDER BY id SETTINGS index_granularity=3');
+  await engine.execute("INSERT INTO t VALUES (1,1,-1,'a','b'),(2,1,NULL,'b','a'),(3,1,1,'b','a'),(4,1,0,NULL,'b')");
+  await engine.execute("INSERT INTO t VALUES (5,2,1,'a','a'),(6,2,3,'x','y'),(7,2,2,'z','x'),(8,2,-1,'x','z')");
+  async function compare() {
+    const sql = 'SELECT k, sumIf(id, v < k) AS total, countIf(actual > target) AS n FROM t PREWHERE v <= k';
+    const where = ' WHERE actual != target';
+    const suffix = ' GROUP BY k ORDER BY k';
+    const result = await engine.execute(sql + where + suffix);
+    const reference = await engine.execute(sql + ' AND k % 1 = 0' + where + ' AND id % 1 = 0' + suffix);
+    assert.deepEqual(result.rows, reference.rows);
+    assert.deepEqual(result.columnTypes, reference.columnTypes);
+    assert.deepEqual(result.statistics, reference.statistics);
+    return result.rows;
+  }
+  assert.deepEqual(await compare(), [{ k: 1, total: 1n, n: 1n }, { k: 2, total: 8n, n: 1n }]);
+  await engine.execute('DELETE FROM t WHERE id IN (1,7)');
+  assert.deepEqual(await compare(), [{ k: 1, total: 0n, n: 1n }, { k: 2, total: 8n, n: 0n }]);
+}));
+
 test('column filters prepare a literal set and a wildcard pattern once across granules', () => {
   let sets = 0;
   let patterns = 0;

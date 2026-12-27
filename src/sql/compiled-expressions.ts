@@ -273,6 +273,38 @@ function compareText(operator: string): (a: string, b: string) => 0 | 1 | undefi
     ? undefined : test(a < b ? -1 : a === b ? 0 : 1, 0);
 }
 
+/** Only compare stored date and time values directly when they use the same units. */
+function comparableAsNumbers(
+  left: Scalar, right: Scalar, leftType: DataType | undefined, rightType: DataType | undefined,
+): boolean {
+  const numeric = (kind: Scalar) => isInteger(kind) || kind === 'float' || kind === 'bool';
+  return numeric(left) && numeric(right) ||
+    left === 'datetime' && right === 'datetime' ||
+    left === 'date' && plainType(leftType) === plainType(rightType) ||
+    left === 'datetime64' && leftType === rightType;
+}
+
+function bindStringComparison(
+  operator: string, values: readonly unknown[], other: readonly unknown[] | string | Uint8Array,
+): (index: number) => boolean {
+  const text = compareText(operator);
+  const test = compare(operator);
+  const literal = typeof other === 'string' || other instanceof Uint8Array ? other : undefined;
+  const bytes = typeof literal === 'string' ? Buffer.from(literal) : literal;
+  return (i) => {
+    const a = values[i] as string | Uint8Array | null;
+    const b = (literal ?? other[i]) as string | Uint8Array | null;
+    if (a === null || b === null) return false;
+    if (typeof a === 'string' && typeof b === 'string') {
+      const match = text(a, b);
+      if (match !== undefined) return match === 1;
+    }
+    const left = typeof a === 'string' ? Buffer.from(a) : a;
+    const right = bytes ?? (typeof b === 'string' ? Buffer.from(b) : b);
+    return test(Buffer.compare(left, right), 0) === 1;
+  };
+}
+
 type ColumnTest = (value: unknown) => boolean;
 export type ColumnTestLookup = (expression: MembershipExpression | BinaryExpression) => ColumnTest | undefined;
 
@@ -342,7 +374,8 @@ export function bindColumnPredicate(
     return operator === 'AND' ? (i) => first(i) && second(i) : (i) => first(i) || second(i);
   }
   if (operator === 'BETWEEN' || operator === 'NOT BETWEEN') {
-    if (left.kind !== 'identifier' || right.kind !== 'tuple' || right.elements.length !== 2) return undefined;
+    if (left.kind !== 'identifier' || right.kind !== 'tuple' || right.elements.length !== 2 ||
+        !right.elements.every((bound) => bound.kind === 'literal')) return undefined;
     const values = columns.get(left.name);
     const lower = bindColumnPredicate({ kind: 'binary', operator: '>=', left, right: right.elements[0]! }, typeOf, columns);
     const upper = bindColumnPredicate({ kind: 'binary', operator: '<=', left, right: right.elements[1]! }, typeOf, columns);
@@ -350,32 +383,37 @@ export function bindColumnPredicate(
     // Both bounds are non-null literals. Negating the range must still reject NULL inputs.
     return operator === 'BETWEEN' ? (i) => lower(i) && upper(i) : (i) => values[i] !== null && !(lower(i) && upper(i));
   }
-  if (!['=', '==', '!=', '<>', '<', '<=', '>', '>='].includes(operator) ||
-      left.kind !== 'identifier' || right.kind !== 'literal' || right.dataType !== undefined) return undefined;
+  if (!['=', '==', '!=', '<>', '<', '<=', '>', '>='].includes(operator) || left.kind !== 'identifier') return undefined;
   const values = columns.get(left.name);
   const columnType = typeOf(left);
   if (!values || !columnType) return undefined;
   const type = scalarOf(columnType);
-  const value = right.value;
-  const test = compare(operator);
-  if (type === 'string' && (typeof value === 'string' || value instanceof Uint8Array)) {
-    const text = compareText(operator);
-    const bytes = typeof value === 'string' ? Buffer.from(value) : value;
+  if (right.kind === 'identifier') {
+    const other = columns.get(right.name);
+    const otherType = typeOf(right);
+    const otherScalar = scalarOf(otherType);
+    if (!other || !type || !otherScalar) return undefined;
+    if (type === 'string' && otherScalar === 'string') return bindStringComparison(operator, values, other);
+    if (!comparableAsNumbers(type, otherScalar, columnType, otherType)) return undefined;
+    const test = compare(operator);
     return (i) => {
-      const item = values[i] as string | Uint8Array | null;
-      if (item === null) return false;
-      if (typeof item === 'string' && typeof value === 'string') {
-        const match = text(item, value);
-        if (match !== undefined) return match === 1;
-      }
-      return test(Buffer.compare(typeof item === 'string' ? Buffer.from(item) : item, bytes), 0) === 1;
+      const a = values[i] as number | bigint | boolean | null;
+      const b = other[i] as number | bigint | boolean | null;
+      if (a === null || b === null) return false;
+      return test(typeof a === 'boolean' ? Number(a) : a, typeof b === 'boolean' ? Number(b) : b) === 1;
     };
+  }
+  if (right.kind !== 'literal' || right.dataType !== undefined) return undefined;
+  const value = right.value;
+  if (type === 'string' && (typeof value === 'string' || value instanceof Uint8Array)) {
+    return bindStringComparison(operator, values, value);
   }
   if (type !== 'small' && type !== 'big' && type !== 'float') return undefined;
   if (type === 'float') {
     if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
   } else if (typeof value !== 'bigint' && !(typeof value === 'number' && Number.isSafeInteger(value))) return undefined;
   const limit = type === 'big' ? BigInt(value) : value;
+  const test = compare(operator);
   if (!columnType.includes('Nullable(')) return (i) => test(values[i] as number | bigint, limit) === 1;
   return (i) => {
     const item = values[i] as number | bigint | null;
@@ -393,12 +431,7 @@ function compileComparison(expression: BinaryExpression, context: CompileContext
   const left = operandOf(expression.left, leftScalar, context);
   const right = operandOf(expression.right, rightScalar, context);
   const numbers = compare(operator);
-  const isNumeric = (scalar: Scalar) => scalar === 'small' || scalar === 'big' || scalar === 'float' || scalar === 'bool';
-
-  if (isNumeric(leftScalar) && isNumeric(rightScalar) ||
-      leftScalar === 'datetime' && rightScalar === 'datetime' ||
-      leftScalar === 'date' && plainType(leftType) === plainType(rightType) ||
-      leftScalar === 'datetime64' && leftType === rightType) {
+  if (comparableAsNumbers(leftScalar, rightScalar, leftType, rightType)) {
     return (row, groupRows) => {
       const a = left(row, groupRows);
       const b = right(row, groupRows);

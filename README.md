@@ -1261,8 +1261,13 @@ GROUP BY region;
 On direct MergeTree scans, `PREWHERE` and `WHERE` can filter columns before
 building rows, even for projections and computed aggregates. They can test
 Boolean and numeric flags, check `IS NULL` and `IS NOT NULL`, or compare
-integer, floating-point and `String` columns with matching literals. This
-includes `BETWEEN`, `NOT BETWEEN` and conditions joined by `AND` or `OR`.
+integer, floating-point and `String` columns with matching literals.
+Direct column comparisons support any combination of integers up to 64 bits,
+`Float32`, `Float64` and `Bool`. They also support two `String` columns
+or two columns of the same date or timestamp type. For example,
+`WHERE amount < threshold` and `sumIf(amount, actual > target)` read both
+operands directly from the columns. Filters support `BETWEEN` and
+`NOT BETWEEN` with literal bounds and conditions joined by `AND` or `OR`.
 Comparisons exclude NULL inputs, including `!=` and `NOT BETWEEN`.
 
 `IN` and `NOT IN` with literal lists can reuse a typed set across granules.

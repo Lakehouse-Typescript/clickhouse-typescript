@@ -191,6 +191,17 @@ or call their `return()` method. Then run `await engine.closeReplication()` and
 `await store.close()`. The store waits for active scans, pending part removals,
 merges and other background work to finish before releasing the directory.
 
+### Measure partition pruning
+
+Compare returned IDs with the rows read by the engine. In the fixture, a
+January partition filter reads four rows. Adding a value filter returns two
+of those rows while the scan still reads four.
+
+```sh
+npm run build
+node --test test/mergetree-partition-pruning.test.mjs
+```
+
 ## First SQL surface
 
 The current server supports databases, `Memory`, `Null`, `Alias`, `Merge`, `GenerateRandom`, `Join`, `Set`, `MergeTree`, `ReplicatedMergeTree`,

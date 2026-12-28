@@ -6,7 +6,7 @@
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/clickhouse-typescript.git"
   },
-  "homepage": "https://github.com/Lakehouse-Typescript/clickhouse-typescript",
+  "homepage": "https://github.com/Lakehouse-Typescript/clickhouse-typescript#readme",
   "bugs": {
     "url": "https://github.com/Lakehouse-Typescript/clickhouse-typescript/issues"
   },
@@ -42,6 +42,8 @@
     "assets/snowball/",
     "assets/unicode/",
     "README.md",
+    "FEATURES.md",
+    "GUIDE.md",
     "LICENSE",
     "LICENSE.miniselect.md",
     "LICENSE.fastops",

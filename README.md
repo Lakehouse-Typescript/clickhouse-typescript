@@ -2,11 +2,11 @@
 
 Run ClickHouse SQL in Node.js with a TypeScript database engine. Store tables on disk with MergeTree, query local files and serve results over HTTP or the ClickHouse Native TCP protocol.
 
-[`clickhouse-typescript` on npm](https://www.npmjs.com/package/clickhouse-typescript) · [Features](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/FEATURES.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs)
+Node.js 22.15+ · [`clickhouse-typescript` on npm](https://www.npmjs.com/package/clickhouse-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
-Use Node.js 22.15+ in a source checkout. Build the engine and start the local server.
+From the checkout, build the engine and start the local server.
 
 ```sh
 npm ci
@@ -39,5 +39,3 @@ curl --fail --show-error --data-binary \
 - [Handle a streamed result](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/GUIDE.md#handle-an-execution-result) and process its final batch.
 
 [SQL and server guide](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/GUIDE.md) · [Third-party licenses](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/GUIDE.md#third-party-code)
-
-[Apache 2.0](LICENSE)

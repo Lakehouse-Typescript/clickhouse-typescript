@@ -48,6 +48,9 @@ const queries = [
   'SELECT * FROM t WHERE id IN (1,42,99)',
   'SELECT * FROM t WHERE id BETWEEN 40 AND 45',
   'SELECT * FROM t WHERE id BETWEEN 100 AND 200',
+  'SELECT * FROM t LIMIT 0 OFFSET 50',
+  'SELECT * FROM t WHERE id=42 LIMIT 0',
+  'SELECT * FROM t WHERE 0 LIMIT 0',
 ];
 const estimate = (parts, rows, marks, table = 't') => ({ database: 'default', table, parts, rows, marks });
 
@@ -76,8 +79,7 @@ test('estimates use active parts and index pruning without scanning data', async
     assert.deepEqual(await read(queries[5]), [estimate(1n,4n,1n)]);
     assert.deepEqual(await read(queries[6]), [estimate(0n,0n,0n)]);
     assert.deepEqual(await read(queries[7]), []);
-    assert.deepEqual(await read(queries[8]), [estimate(0n,0n,0n)]);
-    assert.deepEqual(await read('SELECT * FROM t LIMIT 0 OFFSET 50'), [estimate(0n,0n,0n)]);
+    assert.deepEqual(await read(queries[8]), [estimate(1n,100n,25n)]);
     assert.deepEqual(await read('SELECT v, count() FROM t GROUP BY v WITH TOTALS LIMIT 0'), [estimate(1n,100n,25n)]);
     assert.deepEqual(await read(queries[9]), [estimate(2n,8n,2n)]);
     for (const sql of queries.slice(10, 15)) assert.deepEqual(await read(sql), [estimate(0n,0n,0n)]);
@@ -86,6 +88,9 @@ test('estimates use active parts and index pruning without scanning data', async
     assert.deepEqual(await read(queries[17]), [estimate(1n,12n,3n)]);
     assert.deepEqual(await read(queries[18]), [estimate(1n,12n,3n)]);
     assert.deepEqual(await read(queries[19]), [estimate(0n,0n,0n)]);
+    assert.deepEqual(await read(queries[20]), [estimate(1n,100n,25n)]);
+    assert.deepEqual(await read(queries[21]), [estimate(1n,4n,1n)]);
+    assert.deepEqual(await read(queries[22]), [estimate(0n,0n,0n)]);
     assert.deepEqual(await read('SELECT * FROM empty'), []);
     assert.deepEqual(await read('SELECT * FROM mem'), []);
     assert.deepEqual(await read('SELECT * FROM numbers(10)'), []);

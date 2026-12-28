@@ -131,6 +131,24 @@ const parseZoneExpressions = [
   "parseDateTime64('1972-01-07 01:30:00','%F %T','Africa/Monrovia')",
 ];
 
+// text, zone, formatted parser, embedded Joda zone, ordinary conversion
+const transitions = [
+  ['2024-03-10 02:30:00', 'America/New_York', 1710055800, 1710052200, 1710052200],
+  ['2024-03-10 03:30:00', 'America/New_York', 1710059400, 1710055800, 1710055800],
+  ['2024-03-31 02:30:00', 'Europe/Berlin', 1711845000, 1711848600, 1711845000],
+  ['2024-10-27 02:30:00', 'Europe/Berlin', 1729992600, 1729992600, 1729989000],
+];
+const transitionQueries = transitions.map(([text, zone]) => `SELECT
+  toUnixTimestamp(parseDateTime('${text}', '%F %T', '${zone}')) AS formatted,
+  toUnixTimestamp(parseDateTimeInJodaSyntax('${text}', 'yyyy-MM-dd HH:mm:ss', '${zone}')) AS joda,
+  toUnixTimestamp(parseDateTimeInJodaSyntax('${text} ${zone}', 'yyyy-MM-dd HH:mm:ss z', 'UTC')) AS embedded,
+  toUnixTimestamp(toDateTime('${text}', '${zone}')) AS direct`);
+const explicitOffsets = `SELECT
+  toUnixTimestamp(parseDateTime('2024-10-27 02:30:00 +0200', '%F %T %z', 'Europe/Berlin')) AS a,
+  toUnixTimestamp(parseDateTimeInJodaSyntax('2024-10-27 02:30:00 +0200', 'yyyy-MM-dd HH:mm:ss Z', 'Europe/Berlin')) AS b,
+  parseDateTimeInJodaSyntax('2024-09-10 03:30:00 PM America/New_York', 'yyyy-MM-dd hh:mm:ss a z', 'UTC') AS pm,
+  parseDateTimeInJodaSyntaxOrNull('1970-01-01 00:00:00 Europe/Berlin', 'yyyy-MM-dd HH:mm:ss z', 'UTC') AS early`;
+
 const historicalFormatExpression =
   "formatDateTime(toDateTime64('1972-01-07 01:30:00',6,'UTC'),'%F %T %z','Africa/Monrovia')";
 
@@ -449,8 +467,8 @@ test('date parsing preserves reference timezone offsets at transitions and calen
       [expression + ' AS v' + index, 'toUnixTimestamp64Micro(' + expression + ') AS u' + index]).join(','));
     assert.deepEqual(result.rows[0], {
       v0: '2024-03-31 01:30:00.000000', u0: 1711845000000000n,
-      v1: '2024-10-27 02:30:00.000000', u1: 1729989000000000n,
-      v2: '2024-03-10 01:30:00.000000', u2: 1710052200000000n,
+      v1: '2024-10-27 02:30:00.000000', u1: 1729992600000000n,
+      v2: '2024-03-10 03:30:00.000000', u2: 1710055800000000n,
       v3: '2024-10-06 01:45:00.000000', u3: 1728141300000000n,
       v4: '0000-01-01 00:00:00.000000', u4: -62167222408000000n,
       v5: '9999-12-31 23:59:59.999999', u5: 253402318799999999n,
@@ -461,23 +479,14 @@ test('date parsing preserves reference timezone offsets at transitions and calen
   });
 });
 
-test('formatted dates resolve local clock changes and respect explicit offsets', async () => {
+test('formatted dates, embedded Joda zones and ordinary conversions resolve clock changes separately', async () => {
   await withEngine(async (engine) => {
-    for (const [text, zone, expected] of [
-      ['2024-03-10 02:30:00', 'America/New_York', 1710052200],
-      ['2024-03-10 03:30:00', 'America/New_York', 1710055800],
-      ['2024-10-27 02:30:00', 'Europe/Berlin', 1729989000],
-    ]) {
-      const result = await engine.execute(`SELECT
-        toUnixTimestamp(parseDateTime('${text}', '%F %T', '${zone}')) AS a,
-        toUnixTimestamp(parseDateTimeInJodaSyntax('${text}', 'yyyy-MM-dd HH:mm:ss', '${zone}')) AS b,
-        toUnixTimestamp(parseDateTimeInJodaSyntax('${text} ${zone}', 'yyyy-MM-dd HH:mm:ss z', 'UTC')) AS c`);
-      assert.deepEqual(result.rows, [{ a: expected, b: expected, c: expected }]);
+    for (const [index, sql] of transitionQueries.entries()) {
+      const [, , formatted, embedded, direct] = transitions[index];
+      assert.deepEqual((await engine.execute(sql)).rows, [{ formatted, joda: formatted, embedded, direct }], sql);
     }
-    const explicit = await engine.execute(`SELECT
-      toUnixTimestamp(parseDateTime('2024-10-27 02:30:00 +0100', '%F %T %z', 'Europe/Berlin')) AS a,
-      toUnixTimestamp(parseDateTimeInJodaSyntax('2024-10-27 02:30:00 +0100', 'yyyy-MM-dd HH:mm:ss Z', 'Europe/Berlin')) AS b`);
-    assert.deepEqual(explicit.rows, [{ a: 1729992600, b: 1729992600 }]);
+    const explicit = await engine.execute(explicitOffsets);
+    assert.deepEqual(explicit.rows, [{ a: 1729989000, b: 1729989000, pm: '2024-09-11 07:30:00', early: null }]);
   });
 });
 
@@ -614,6 +623,7 @@ test('calendar functions match ClickHouse values and types', { skip: !process.en
       [expression + ' AS v' + index, 'toTypeName(' + expression + ') AS t' + index]).join(','));
     queries.push('SELECT ' + parseZoneExpressions.flatMap((expression, index) =>
       [expression + ' AS v' + index, 'toUnixTimestamp64Micro(' + expression + ') AS u' + index]).join(','));
+    queries.push(...transitionQueries, explicitOffsets);
     queries.push('SELECT ' + historicalFormatExpression + ' AS v');
     queries.push('SELECT ' + timezoneDataExpressions.flatMap((expression, index) =>
       [expression + ' AS v' + index, 'toTypeName(' + expression + ') AS t' + index]).join(','));

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { ClickHouseEngine, MergeTreeStore } from '../dist/index.js';
+import { createFrameAggregate } from '../dist/sql/window-aggregates.js';
 
 async function withEngine(run) {
   const root = await mkdtemp(join(tmpdir(), 'clickhouse-running-window-'));
@@ -68,6 +69,78 @@ test('running aggregates handle a large partition', async () => {
   });
 });
 
+test('conditional windows read each argument once per partition', () => {
+  const value = { kind: 'identifier', name: 'x' };
+  const mask = { kind: 'identifier', name: 'c' };
+  const context = { typeOf: (expr) => expr === mask ? 'Nullable(UInt8)' : 'Nullable(Int64)' };
+  for (const [name, args, expected] of [
+    ['countif', [mask], [3n, 2n, 0n]],
+    ['countif', [value, mask], [2n, 1n, 0n]],
+    ['sumif', [value, mask], [8n, 8n, null]],
+    ['avgif', [value, mask], [4, 8, null]],
+  ]) {
+    const read = [];
+    const frame = createFrameAggregate({ kind: 'windowFunction', name, arguments: args }, context, (expr) => {
+      read.push(expr);
+      return expr === mask ? [1, 2, null, 1, 0] : [0n, null, 7n, 8n, 9n];
+    });
+    assert.deepEqual([frame(0, 4), frame(1, 3), frame(4, 4)], expected, name);
+    assert.deepEqual(read, args);
+  }
+  const call = { kind: 'windowFunction', name: 'sumif', arguments: [value, mask] };
+  assert.equal(createFrameAggregate(call, { typeOf: (expr) => expr === mask ? 'UInt8' : 'Float64' }, assert.fail), undefined);
+});
+
+test('conditional windows keep masked positions and distinguish empty and nullable frames', async () => {
+  await withEngine(async (engine) => {
+    const rows = (await engine.execute(
+      'SELECT number,countIf(c) OVER w AS seen,countIf(x,c) OVER w AS present,' +
+      'sumIf(x,c) OVER w AS s,avgIf(x,c) OVER w AS a,sumIf(number,c) OVER w AS n,avgIf(number,c) OVER w AS mean ' +
+      'FROM (SELECT number,if(number%4=0,NULL,toUInt8(number%3)) AS c,if(number%2=0,NULL,number) AS x FROM numbers(9)) ' +
+      'WINDOW w AS (PARTITION BY number%2 ORDER BY number ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) ORDER BY number',
+    )).rows;
+    const empty = { seen: 0n, present: 0n, s: null, a: null, n: 0n, mean: NaN };
+    assert.deepEqual(rows, [
+      { number: 0n, ...empty }, { number: 1n, ...empty }, { number: 2n, ...empty },
+      { number: 3n, seen: 1n, present: 1n, s: 1n, a: 1, n: 1n, mean: 1 },
+      { number: 4n, seen: 1n, present: 0n, s: null, a: null, n: 2n, mean: 2 },
+      { number: 5n, seen: 1n, present: 1n, s: 1n, a: 1, n: 1n, mean: 1 },
+      { number: 6n, seen: 1n, present: 0n, s: null, a: null, n: 2n, mean: 2 },
+      { number: 7n, seen: 1n, present: 1n, s: 5n, a: 5, n: 5n, mean: 5 },
+      { number: 8n, ...empty },
+    ]);
+  });
+});
+
+test('conditional windows wrap integer totals and preserve decimal scale as the frame slides', async () => {
+  await withEngine(async (engine) => {
+    const max = (1n << 127n) - 1n;
+    const rows = (await engine.execute(
+      'SELECT sumIf(x,c) OVER w AS s,avgIf(x,c) OVER w AS a,sumIf(d,c) OVER w AS ds,avgIf(d,c) OVER w AS da ' +
+      `FROM (SELECT number,toBool(number!=1) AS c,toInt128('${max}') AS x,toDecimal64(number+1,2) AS d FROM numbers(5)) ` +
+      'WINDOW w AS (ORDER BY number ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) ORDER BY number',
+    )).rows;
+    assert.deepEqual(rows, [
+      { s: max, a: Number(max), ds: 100n, da: 1 },
+      { s: max, a: Number(max), ds: 100n, da: 1 },
+      { s: -2n, a: -1, ds: 400n, da: 2 },
+      { s: -2n, a: -1, ds: 700n, da: 3.5 },
+      { s: max - 2n, a: Number(max - 2n) / 3, ds: 1200n, da: 4 },
+    ]);
+  });
+});
+
+test('conditional windows check argument types and evaluate inputs even on rejected rows', async () => {
+  await withEngine(async (engine) => {
+    const query = (expression) => engine.execute('SELECT ' + expression + ' OVER (ORDER BY number) FROM numbers(3)');
+    await assert.rejects(query('sumIf(number,number)'), /UInt8/);
+    await assert.rejects(query('countIf(number,number,number<3)'), /argument count/);
+    for (const name of ['countIf', 'sumIf', 'avgIf']) {
+      await assert.rejects(query(name + '(intDiv(10,number),number>0)'), /Division by zero/);
+    }
+  });
+});
+
 test('running aggregate values agree with ClickHouse', {
   skip: !process.env.CLICKHOUSE_REFERENCE_BINARY,
 }, async () => {
@@ -76,6 +149,9 @@ test('running aggregate values agree with ClickHouse', {
       'toString(count(x) OVER (PARTITION BY p ORDER BY k)) AS c,' +
       'toString(sum(x) OVER (PARTITION BY p ORDER BY k)) AS total,' +
       'toString(avg(x) OVER (PARTITION BY p ORDER BY k)) AS a,' +
+      'toString(countIf(x,number%3!=1) OVER (ORDER BY k)) AS selected,' +
+      'toString(sumIf(x,number%3!=1) OVER (ORDER BY k)) AS subtotal,' +
+      'toString(avgIf(d,number%3!=1) OVER (ORDER BY k)) AS mean,' +
       'toString(min(s) OVER (PARTITION BY p ORDER BY k)) AS lo,' +
       'toString(max(s) OVER (PARTITION BY p ORDER BY k)) AS hi FROM ' + source + ' ORDER BY number';
     const reference = spawnSync(process.env.CLICKHOUSE_REFERENCE_BINARY, [

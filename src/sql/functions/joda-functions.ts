@@ -1,8 +1,8 @@
 import { ClickHouseError } from '../../error-definitions.js';
-import { dateTime64PrecisionOf, dateTimeFromWallSeconds, timeZoneOf, type DataType } from '../../storage/types.js';
+import { dateTime64PrecisionOf, timeZoneOf, type DataType } from '../../storage/types.js';
 import {
   civilFromDays, dateKindOf, dateTime64TypeName, dateTimeTypeName, daysFromCivil, daysInMonth, defaultTimeZone, floorDivideTicks,
-  isoWeek, isoWeekday, wallSecondsReader,
+  isoWeek, isoWeekday, offsetReader, wallSecondsReader,
 } from './civil-time.js';
 import { unixTimestampFormatter } from './date-functions.js';
 import { nullable, type FunctionArgument, type FunctionContext, type ScalarFunction } from './registry.js';
@@ -160,7 +160,6 @@ class ParsedTime {
   private minute = 0;
   private second = 0;
   private offset: number | undefined;
-  private zone: string | undefined;
   fraction = 0;
 
   constructor(private readonly extended: boolean) {}
@@ -245,13 +244,22 @@ class ParsedTime {
   }
 
   setZone(zone: string): void {
-    this.zone = zone;
+    // A z field resolves the parsed timestamp once, then uses the offset at
+    // that instant when the parser finishes the row. Both passes apply PM.
+    const offsetAt = offsetReader(zone);
+    try {
+      this.offset = offsetAt(this.seconds(offsetAt));
+      if (this.halfDay && this.afternoon) this.hour += 12;
+    } catch (error) {
+      if (error instanceof ParseFailure) throw new ParseFailure(`Unable to parse date time from timezone ${zone}`);
+      throw error;
+    }
   }
 
-  seconds(defaultZone: string): number {
+  seconds(offsetAt: (seconds: number) => number): number {
     const hour = this.hour + (this.halfDay && this.afternoon ? 12 : 0);
     const wall = this.dayNumber() * 86_400 + hour * 3600 + this.minute * 60 + this.second;
-    const seconds = this.offset === undefined ? dateTimeFromWallSeconds(wall, this.zone ?? defaultZone) : wall - this.offset;
+    const seconds = wall - (this.offset ?? offsetAt(wall));
     if (!this.extended && seconds < 0) {
       throw new ParseFailure('Seconds since epoch is negative', 'VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE');
     }
@@ -438,7 +446,7 @@ function jodaParser(name: string, extended: boolean, mode: FailureMode): ScalarF
     prepare: (args, context) => {
       const parts = splitPattern(patternOf(args, context));
       const parsers = parts.map(fieldParser);
-      const zone = timeZoneArgument(args, 2, context) ?? defaultTimeZone();
+      const offsetAt = offsetReader(timeZoneArgument(args, 2, context) ?? defaultTimeZone());
       const scale = 10n ** BigInt(precisionOf(parts));
       return ([text]) => {
         const bytes = bytesOf(text);
@@ -449,7 +457,7 @@ function jodaParser(name: string, extended: boolean, mode: FailureMode): ScalarF
           if (position < bytes.length) {
             throw new ParseFailure(`Invalid format input ${bytes.toString('utf8')} is malformed at ${bytes.toString('utf8', position)}`);
           }
-          const seconds = time.seconds(zone);
+          const seconds = time.seconds(offsetAt);
           return extended ? BigInt(seconds) * scale + BigInt(time.fraction) : seconds % 4_294_967_296;
         } catch (error) {
           if (!(error instanceof ParseFailure)) throw error;

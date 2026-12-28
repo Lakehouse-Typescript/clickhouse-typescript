@@ -63,7 +63,9 @@ single line, `single_record=0` for one row per line, or
 `run_query_tree_passes=1` to include query-tree analysis.
 Analyzed syntax evaluates scalar subqueries to check their cardinality.
 `EXPLAIN ESTIMATE` reports the active parts, rows, and marks selected by the
-table's indexes. The row estimate includes complete selected granules.
+table's indexes. The row estimate includes complete selected granules and
+comes before `LIMIT`. For example, a lookup can estimate one four-row granule
+while `SELECT * FROM events WHERE id = 42 LIMIT 0` reads zero rows.
 
 ```sql
 EXPLAIN PLAN indexes=1 SELECT count() FROM events WHERE id > 100;
@@ -1634,6 +1636,9 @@ provide period ends and numeric calendar coordinates.
 `parseDateTime` and `parseDateTime64` read the same fields, including timezone
 offsets and fractional seconds. Their `OrNull` and `OrZero` variants support
 ingesting values that may contain invalid dates.
+For a clock time that occurs twice when daylight saving ends, include the
+numeric offset with `%z` to choose the instant. For example, in Berlin on
+2024-10-27 the first 02:30 uses `+0200` and the second uses `+0100`.
 `parseDateTimeBestEffort` and `parseDateTime64BestEffort` also read ISO, RFC,
 compact, and Unix timestamp formats. The `US` variants interpret numeric dates
 in month-day-year order, and the `OrNull` and `OrZero` variants provide
@@ -2039,6 +2044,10 @@ parameters. Numeric `RANGE` offsets follow the order key's type and precision,
 including Boolean and enum keys.
 `WINDOW name AS (...)` defines reusable partition, ordering, and frame
 specifications that window functions reference with `OVER name`.
+Use `countIf`, `sumIf` and `avgIf` to filter contributions inside each frame.
+For example, `sumIf(cents, paid) OVER (ORDER BY id ROWS 2 PRECEDING)` adds
+the paid amounts among the current row and the previous two rows. Unpaid
+rows still occupy their positions in the frame.
 The default frame is peer aware: `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`.
 `first_value` and `last_value` skip `NULL` values by default and accept
 `RESPECT NULLS` to include them.

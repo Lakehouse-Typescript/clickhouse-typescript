@@ -1,5 +1,5 @@
 import { ClickHouseError } from '../error-definitions.js';
-import { dateTimeFromWallSeconds, dateToDayNumber32 } from '../storage/types.js';
+import { clickHouseTimeZoneOffsetAt, dateToDayNumber32 } from '../storage/types.js';
 import { calendarFormatParts, monthNames, weekdayNames, type CalendarFormatPart } from './calendar-format.js';
 import { expressionSetting } from './expression-settings.js';
 
@@ -210,7 +210,8 @@ export function parseCalendar(
   }
   const hourOfDay = hour + (halfDay && !am ? 12 : 0);
   const wallSeconds = dayNumber * 86400 + hourOfDay * 3600 + minute * 60 + second;
-  const seconds = BigInt(offset === undefined ? dateTimeFromWallSeconds(wallSeconds, zone) : wallSeconds - offset);
+  // Formatted parsing looks up the zone at the parsed fields interpreted as UTC.
+  const seconds = BigInt(wallSeconds - (offset ?? clickHouseTimeZoneOffsetAt(wallSeconds, zone)));
   if (precise) return seconds * 1000000n + BigInt(microsecond);
   if (seconds < 0n) return fail();
   return Number(BigInt.asUintN(32, seconds));

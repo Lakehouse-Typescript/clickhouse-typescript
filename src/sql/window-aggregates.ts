@@ -28,6 +28,18 @@ export function createFrameAggregate(
   const type = types[0];
   const info = aggregateArgument(type);
   if (type === undefined || info === undefined) return undefined;
+  if (name === 'countif' || name === 'sumif' || name === 'avgif') {
+    if (args.length !== 2 && !(name === 'countif' && args.length === 1)) return undefined;
+    const condition = aggregateArgument(types.at(-1));
+    if (condition?.plain !== 'UInt8' && condition?.plain !== 'Bool') return undefined;
+    if (name !== 'countif' && info.kind !== 'integer' && info.kind !== 'wide') return undefined;
+    // Evaluate the whole input before masking. A rejected row can still raise an
+    // expression error and always occupies its original position in the frame.
+    const values = valuesOf(args[0]!);
+    const mask = args.length === 1 ? values : valuesOf(args[1]!);
+    const selected = values.map((value, index) => mask[index] ? value : null);
+    return name === 'countif' ? countFrames(selected) : integerFrames(selected, type, info.nullable, name === 'avgif');
+  }
   if ((name === 'argmin' || name === 'argmax') && args.length === 2) {
     const by = aggregateArgument(types[1]);
     if (by === undefined || by.kind === 'id' || by.kind === 'other') return undefined;
@@ -43,10 +55,7 @@ export function createFrameAggregate(
   }
   if (args.length !== 1) return undefined;
   switch (name) {
-    case 'count': {
-      const counts = countsBefore(valuesOf(args[0]!));
-      return (start, end) => BigInt(start > end ? 0 : counts[end + 1]! - counts[start]!);
-    }
+    case 'count': return countFrames(valuesOf(args[0]!));
     case 'min': case 'max': {
       if (info.kind === 'id' || info.kind === 'other') return undefined;
       const values = valuesOf(args[0]!);
@@ -63,6 +72,11 @@ export function createFrameAggregate(
         ? integerFrames(valuesOf(args[0]!), type, info.nullable, name === 'avg') : undefined;
     default: return undefined;
   }
+}
+
+function countFrames(values: readonly unknown[]): FrameAggregate {
+  const counts = countsBefore(values);
+  return (start, end) => BigInt(start > end ? 0 : counts[end + 1]! - counts[start]!);
 }
 
 /** How many values stand before every position, without the NULL values. */

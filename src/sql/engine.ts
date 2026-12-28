@@ -7206,7 +7206,8 @@ export class ClickHouseEngine {
     const prewhere = query.prewhere === undefined ? undefined : resolve(query.prewhere);
     const where = query.where === undefined ? undefined : resolve(query.where);
     const filters = [prewhere, where].filter((filter): filter is Expression => filter !== undefined);
-    let empty = skipsInputForLimit(query) || filters.some(isConstantFalseFilter);
+    // EXPLAIN ESTIMATE reports index pruning before the execution-time LIMIT.
+    let empty = filters.some(isConstantFalseFilter);
     const hasArrayJoin = query.arrayJoin !== undefined || rewriteArrayJoinFunctions(query, new Map()).clauses.length > 0;
     const canPrune = !read.final && query.joins.length === 0;
     let primary = !canPrune ? undefined : combinePrimaryKeyConditions(

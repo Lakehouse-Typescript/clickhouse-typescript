@@ -18,4 +18,4 @@
 - Set a budget for each operation and consume large results in parts.
 - Distinguish commands, buffered rows and final streamed batches through the result kind.
 
-[Quick start](README.md#quick-start) · [Choose a budget for each operation](README.md#choose-a-budget-for-each-operation) · [Handle an execution result](README.md#handle-an-execution-result) · [Local file tables](README.md#local-file-tables)
+[Quick start](README.md#quick-start) · [Choose a budget for each operation](GUIDE.md#choose-a-budget-for-each-operation) · [Handle an execution result](GUIDE.md#handle-an-execution-result) · [Local file tables](GUIDE.md#local-file-tables)

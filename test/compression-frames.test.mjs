@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { decodeCompressedBlocks, encodeCompressedBlocks } from '../dist/protocol/compressed-block.js';
-import { compressContent, decompressContent } from '../dist/server/http-compression.js';
-import { decompressFile } from '../dist/sql/file-table.js';
+import { compressContent, compressionStream, decompressContent } from '../dist/server/http-compression.js';
+import { compressFile, decompressFile } from '../dist/sql/file-table.js';
 import { xxHash32 } from '../dist/storage/xxhash.js';
 
 const skip = Buffer.from('502a4d1803000000010203', 'hex');
@@ -55,4 +55,27 @@ test('LZ4 linked blocks use earlier bytes and verify block and content checksums
     corrupted[index] ^= 1;
     assert.throws(() => decompressFile(corrupted, 'lz4'));
   }
+});
+
+test('LZ4 file and HTTP writers use independent blocks and store short tails verbatim', async () => {
+  const prefix = Buffer.alloc(65536, 0x61);
+  const tail = Buffer.from('xyz');
+  const data = Buffer.concat([prefix, tail]);
+  const frame = compressFile(data, 'lz4');
+  assert.deepEqual(frame, compressContent(data, 'lz4', 1));
+  assert.equal(frame.subarray(0, 7).toString('hex'), '04224d18604082');
+  const length = frame.readUInt32LE(7);
+  assert.ok(length > 0 && length < prefix.length);
+  assert.equal(frame.readUInt32LE(11 + length), 0x80000000 + tail.length);
+  assert.deepEqual(frame.subarray(15 + length, -4), tail);
+  assert.equal(frame.readUInt32LE(frame.length - 4), 0);
+  assert.deepEqual(decompressFile(frame, 'lz4'), data);
+  assert.equal(compressFile(Buffer.alloc(0), 'lz4').toString('hex'), '04224d1860408200000000');
+
+  const stream = compressionStream('lz4', 1);
+  stream.write(prefix);
+  stream.end(tail);
+  const chunks = [];
+  for await (const chunk of stream) chunks.push(chunk);
+  assert.deepEqual(decompressContent(Buffer.concat(chunks), 'lz4', data.length), data);
 });

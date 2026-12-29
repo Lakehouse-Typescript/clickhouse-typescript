@@ -1,8 +1,7 @@
 import { Transform } from 'node:stream';
 import { brotliCompressSync, constants, createBrotliCompress, createDeflate, createGzip, createZstdCompress, deflateSync, gzipSync, unzipSync,
   brotliDecompressSync, inflateSync, zstdCompressSync } from 'node:zlib';
-import lz4 from 'lz4js';
-import { decompressLz4Frames, decompressZstdFrames } from '../protocol/compression-frames.js';
+import { compressLz4Frame, decompressLz4Frames, decompressZstdFrames } from '../protocol/compression-frames.js';
 import { ClickHouseError } from '../error-definitions.js';
 
 interface Method {
@@ -25,10 +24,10 @@ const METHODS: Readonly<Record<string, Method>> = {
     decompress: (data, maxOutputLength) => brotliDecompressSync(data, { maxOutputLength }),
   },
   lz4: {
-    compress: (data) => Buffer.from(lz4.compress(data)),
+    compress: compressLz4Frame,
     // Several frames one after the other are one LZ4 file.
     stream: () => new Transform({
-      transform: (chunk: Buffer, _encoding, done) => { done(null, Buffer.from(lz4.compress(chunk))); },
+      transform: (chunk: Buffer, _encoding, done) => { done(null, compressLz4Frame(chunk)); },
     }),
     decompress: decompressLz4Frames,
   },

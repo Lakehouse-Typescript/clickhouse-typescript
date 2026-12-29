@@ -6,8 +6,7 @@ import {
   brotliCompressSync, brotliDecompressSync, deflateSync, inflateSync, gzipSync, gunzipSync,
   zstdCompressSync,
 } from 'node:zlib';
-import lz4 from 'lz4js';
-import { decompressLz4Frames, decompressZstdFrames } from '../protocol/compression-frames.js';
+import { compressLz4Frame, decompressLz4Frames, decompressZstdFrames } from '../protocol/compression-frames.js';
 import type { FileTableFunction } from './ast.js';
 
 const formats: Readonly<Record<string, string>> = {
@@ -60,7 +59,7 @@ export function compressFile(data: Buffer, compression: string): Buffer {
     case 'brotli': return brotliCompressSync(data);
     case 'zstd': return zstdCompressSync(data);
     case 'deflate': return deflateSync(data);
-    case 'lz4': return Buffer.from(lz4.compress(data));
+    case 'lz4': return compressLz4Frame(data);
     default: throw new Error('Unsupported file compression ' + compression);
   }
 }

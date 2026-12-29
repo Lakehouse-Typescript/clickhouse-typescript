@@ -1,7 +1,7 @@
 import { constants as bufferConstants } from 'node:buffer';
 import { zstdDecompressSync } from 'node:zlib';
 import { xxHash32 } from '../storage/xxhash.js';
-import { readLz4Block } from './compressed-block.js';
+import { compressLz4Block, readLz4Block } from './compressed-block.js';
 
 function checkSize(size: number, maxBytes: number): void {
   if (size > maxBytes) {
@@ -48,6 +48,26 @@ export function decompressZstdFrames(data: Buffer, maxBytes = bufferConstants.MA
     if (part.length > 0) parts.push(part);
   }
   return parts.length === 1 ? parts[0]! : Buffer.concat(parts, total);
+}
+
+// Version 1, independent 64 KiB blocks. The checksum covers FLG and BD.
+const lz4Header = Buffer.from([0x04, 0x22, 0x4d, 0x18, 0x60, 0x40, 0]);
+lz4Header[6] = (xxHash32(lz4Header.subarray(4, 6)) >>> 8) & 255;
+const lz4End = Buffer.alloc(4);
+
+export function compressLz4Frame(data: Buffer): Buffer {
+  const parts: Buffer[] = [lz4Header];
+  const blockSize = 64 * 1024;
+  for (let pos = 0; pos < data.length; pos += blockSize) {
+    const block = data.subarray(pos, pos + blockSize);
+    const encoded = block.length < 13 ? block : compressLz4Block(block);
+    const raw = encoded.length >= block.length;
+    const header = Buffer.allocUnsafe(4);
+    header.writeUInt32LE(raw ? 0x80000000 + block.length : encoded.length);
+    parts.push(header, raw ? block : encoded);
+  }
+  parts.push(lz4End);
+  return Buffer.concat(parts);
 }
 
 /** LZ4 block capacities can be several MiB even for tiny queries. Allocate only the actual decoded length. */

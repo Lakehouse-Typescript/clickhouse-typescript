@@ -1,12 +1,12 @@
-# ClickHouse TypeScript — Analytical SQL and MergeTree storage
+# ClickHouse TypeScript
 
-Run ClickHouse SQL in Node.js with a TypeScript database engine. Store tables on disk with MergeTree, query local files and serve results over HTTP or the ClickHouse Native TCP protocol.
+Run ClickHouse SQL over local files and MergeTree tables in Node.js. The TypeScript engine stores tables on disk and serves queries over HTTP or the ClickHouse Native TCP protocol.
 
 Node.js 22.15+ · [`clickhouse-typescript` on npm](https://www.npmjs.com/package/clickhouse-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
-From the checkout, build the engine and start the local server.
+Open a terminal at the repository root and start the server.
 
 ```sh
 npm ci
@@ -14,17 +14,15 @@ npm run build
 npm start
 ```
 
-In a second terminal, sum the integers from 0 through 9 over HTTP.
+In a second terminal, send a SQL query over HTTP. `numbers(10)` generates the integers 0–9.
 
 ```sh
 curl --fail --show-error --data-binary 'SELECT sum(number) FROM numbers(10)' http://127.0.0.1:8123/
 ```
 
-The result is `45`. Use HTTP port `8123` for the curl examples and Native TCP
-port `9000` for clients that speak the ClickHouse Native protocol. See [Development](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/GUIDE.md#development) for the port and data directory settings.
+The sum is `45`. Use port `8123` for HTTP and port `9000` for the Native TCP protocol. See [Development](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/GUIDE.md#development) for the port and data directory settings.
 
-To inspect individual rows, ask the server for a bounded result in
-`JSONEachRow` format. This prints three lines with `number` values 0, 1 and 2.
+To see the first three numbers, add `LIMIT 3` and choose `JSONEachRow`. You’ll get one JSON object per line, with `number` set to `0`, `1` and `2` in order.
 
 ```sh
 curl --fail --show-error --data-binary \

@@ -1,3 +1,4 @@
+import { decimalLayout, runValueField } from './arrow-layout.js';
 import * as arrow from 'arrow-typescript';
 import { readParquet } from 'parquet-wasm';
 import { parseDataType } from '../sql/parser.js';
@@ -5,6 +6,8 @@ import { isDataType, type ColumnDefinition, type DataType } from '../storage/typ
 
 function fieldType(field: arrow.Field, nullable = field.nullable): DataType {
   const type = field.type;
+  const run = runValueField(type);
+  if (run) return fieldType(run, nullable || run.nullable);
   const extension = field.metadata['ARROW:extension:name'];
   const extensionType = field.metadata['ARROW:extension:metadata'];
   if (extension === 'clickhouse.opaque' && extensionType === 'Nothing') return 'Nullable(String)';
@@ -19,8 +22,10 @@ function fieldType(field: arrow.Field, nullable = field.nullable): DataType {
     else if (type === 'date32' || type === 'date64') name = 'Date32';
     else name = 'String';
   } else if (type.kind === 'fixedSizeBinary') name = 'FixedString(' + type.byteWidth + ')';
-  else if (type.kind === 'decimal') name = 'Decimal(' + type.precision + ', ' + type.scale + ')';
-  else if (type.kind === 'timestamp') {
+  else if (type.kind === 'decimal') {
+    const { precision, scale } = decimalLayout(type);
+    name = 'Decimal(' + precision + ', ' + scale + ')';
+  } else if (type.kind === 'timestamp') {
     const precision = ({ s: 0, ms: 3, us: 6, ns: 9 })[type.unit];
     const zone = type.timezone ? ", '" + type.timezone.replaceAll("'", "\\'") + "'" : '';
     name = 'DateTime64(' + precision + zone + ')';
@@ -34,7 +39,7 @@ function fieldType(field: arrow.Field, nullable = field.nullable): DataType {
     return parseDataType('Array(' + fieldType(type.child) + ')');
   } else if (type.kind === 'struct') {
     const fields = type.fields.map((child) => '`' + child.name.replaceAll('`', '\\`') + '` ' + fieldType(child));
-    return parseDataType('Tuple(' + fields.join(', ') + ')');
+    name = 'Tuple(' + fields.join(', ') + ')';
   } else throw new Error('Unsupported Arrow schema type ' + type.kind);
   return parseDataType(nullable ? 'Nullable(' + name + ')' : name);
 }

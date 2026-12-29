@@ -2921,3 +2921,43 @@ WHERE reading >= 100;
 Some algorithms and tables follow other projects, so that results are the same as
 in ClickHouse. [LICENSE.third-party.md](LICENSE.third-party.md) names them with
 their licences.
+
+## Transfer Arrow batches over HTTP
+
+Use `FORMAT Arrow` for an IPC file or `FORMAT ArrowStream` for an IPC stream.
+HTTP responses identify the encoding with
+[`application/vnd.apache.arrow.file`](https://www.iana.org/assignments/media-types/application/vnd.apache.arrow.file)
+or [`application/vnd.apache.arrow.stream`](https://www.iana.org/assignments/media-types/application/vnd.apache.arrow.stream).
+Both formats carry column names, nullability and numeric types. A receiving
+service can use the response bytes and media type directly.
+
+Start the [local server](README.md#quick-start), install `arrow-typescript`
+and run this example in a Node.js module.
+
+```js
+import { tableFromIPC } from 'arrow-typescript';
+
+const response = await fetch('http://127.0.0.1:8123/', {
+  method: 'POST',
+  body: `SELECT toInt64('9007199254740993') AS id,
+                CAST('12.3456' AS Decimal(20, 4)) AS amount,
+                [toFloat32(1), toFloat32(0)] AS embedding
+         FORMAT ArrowStream`,
+});
+if (!response.ok) throw new Error(await response.text());
+const bytes = new Uint8Array(await response.arrayBuffer());
+const table = tableFromIPC(bytes);
+console.log(table.get(0));
+```
+
+The ID is `9007199254740993n`. The amount uses coefficient `123456n` and
+scale 4. The embedding is a list with two Float32 elements. Use
+`SETTINGS output_format_arrow_record_batch_size=1024` before `FORMAT`
+to limit the rows in each record batch.
+
+For imports, send the IPC bytes as the body and put
+`INSERT INTO orders FORMAT ArrowStream` in the URL's `query` parameter.
+A fixed-size or variable-size float list maps to `Array(Float32)` or
+`Array(Float64)`. With `arrow-typescript` 0.2 the reader also accepts
+list views and run-end encoded columns. Arrow decimal scales can be
+negative. A coefficient of 123 at scale -2 represents 12,300.

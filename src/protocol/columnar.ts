@@ -11,6 +11,7 @@ import { fixedStringLength, isFixedStringDataType, normalizeFixedStringValue } f
 import { formatFloatText } from '../storage/float-text.js';
 import { blankValueForType } from '../storage/merge-tree.js';
 import { formatTimeValue, time64PrecisionOf } from '../storage/time-value.js';
+import { decimalLayout, listRange, runIndex, runValueField } from './arrow-layout.js';
 import { decodeRowBinaryValue, encodeRowBinaryValue } from './row-binary.js';
 import {
   arrayElementDataType, baseDataType, dateTime64PrecisionOf, dayNumberToDate32,
@@ -161,15 +162,33 @@ function buildColumn(name: string, declared: DataType, values: readonly unknown[
   }
   if (isArrayDataType(type)) {
     const elementType = arrayElementDataType(type);
-    const elements: unknown[] = [];
     const offsets = new Int32Array(length + 1);
+    let size = 0;
     values.forEach((value, index) => {
       if (value !== null && value !== undefined) {
         if (!Array.isArray(value)) throw new Error('Expected an array for ' + declared);
-        elements.push(...value);
+        size += value.length;
+        if (size > 0x7fff_ffff) throw new Error('Array exceeds the Arrow offset limit');
       }
-      offsets[index + 1] = elements.length;
+      offsets[index + 1] = size;
     });
+    // Embeddings go straight into the contiguous child buffer. Other arrays
+    // can exceed the argument count limit of Array.push(...elements).
+    if (elementType === 'Float32' || elementType === 'Float64') {
+      const primitive = elementType === 'Float32' ? 'float32' : 'float64';
+      const data = elementType === 'Float32' ? new Float32Array(size) : new Float64Array(size);
+      values.forEach((value, index) => {
+        if (Array.isArray(value)) data.set(value, offsets[index]!);
+      });
+      const child = arrow.vectorFromBuffers(primitive, { length: size, data });
+      return finish({ kind: 'list', child: arrow.field('element', primitive, false) },
+        { valueOffsets: offsets, children: [child] });
+    }
+    const elements = new Array<unknown>(size);
+    let position = 0;
+    for (const value of values) {
+      if (Array.isArray(value)) for (const item of value) elements[position++] = item;
+    }
     const child = buildColumn('element', elementType, elements, settings, format);
     return finish({ kind: 'list', child: child.field }, { valueOffsets: offsets, children: [child.data] });
   }
@@ -225,7 +244,7 @@ function buildColumn(name: string, declared: DataType, values: readonly unknown[
       groups[variant]!.push(value.value);
     });
     const children = variants.map((variant, index) => buildColumn(variant, variant, groups[index]!, settings, format));
-    children.push({ field: arrow.field('NULL', 'null', false), data: arrow.vectorFromArray([null], 'null') });
+    children.push({ field: arrow.field('NULL', 'null', true), data: arrow.vectorFromArray([null], 'null') });
     const union = arrow.union('denseUnion', children.map((child) => child.field));
     return {
       field: arrow.field(name, union, false),
@@ -424,12 +443,19 @@ function coerceScalar(value: unknown, target: DataType | undefined, source: arro
 }
 
 function readArrowValue(data: arrow.Vector, index: number, target?: DataType, field?: arrow.Field): unknown {
-  if (!data.isValid(index)) return null;
-  const type = data.type;
-  const targetType = target === undefined ? undefined : unwrap(target).type;
   if (data instanceof arrow.DictionaryVector) {
+    if (!data.isValid(index)) return null;
     return readArrowValue(data.dictionary, Number(data.indices.get(index)), target, field);
   }
+  const type = data.type;
+  const run = runValueField(type);
+  if (run) {
+    const [ends, values] = data.children;
+    if (!ends || !values) throw new Error('Arrow run-end encoding requires run ends and values');
+    return readArrowValue(values, runIndex(ends, data.offset + index), target, run);
+  }
+  if (!data.isValid(index)) return null;
+  const targetType = target === undefined ? undefined : unwrap(target).type;
   if (typeof type === 'object' && 'typeIds' in type) {
     const { child: childIndex, row: offset } = data.unionEntry(index);
     const child = data.children[childIndex];
@@ -451,12 +477,17 @@ function readArrowValue(data: arrow.Vector, index: number, target?: DataType, fi
   if (type === 'null') return null;
   if (typeof type === 'object' && 'child' in type && type.kind !== 'map') {
     const child = data.children[0];
-    if (child === undefined) throw new Error('Parquet list is missing its element column');
-    const start = data.valueOffset(index);
-    const end = data.valueOffset(index + 1);
+    if (child === undefined) throw new Error('Arrow list is missing its element column');
+    const { start, size } = listRange(data, index, type.kind);
     const elementType = targetType !== undefined && isArrayDataType(targetType) ? arrayElementDataType(targetType) : undefined;
-    return Array.from({ length: end - start }, (_unused, offset) =>
-      readArrowValue(child, start + offset, elementType, type.child));
+    const elements = new Array<unknown>(size);
+    const direct = (child.type === 'float32' && elementType === 'Float32') ||
+      (child.type === 'float64' && elementType === 'Float64');
+    for (let offset = 0; offset < size; offset++) {
+      elements[offset] = direct ? child.get(start + offset) :
+        readArrowValue(child, start + offset, elementType, type.child);
+    }
+    return elements;
   }
   if (typeof type === 'object' && type.kind === 'map') {
     const item = type.child.type;
@@ -476,17 +507,20 @@ function readArrowValue(data: arrow.Vector, index: number, target?: DataType, fi
   }
   if (typeof type === 'object' && type.kind === 'struct') {
     const fields = targetType !== undefined && isTupleDataType(targetType) ? tupleFields(targetType) : undefined;
-    const values = data.children.map((child, column) => readArrowValue(child, index, fields?.[column]?.type, type.fields[column]));
+    const row = data.offset + index;
+    const values = data.children.map((child, column) => readArrowValue(child, row, fields?.[column]?.type, type.fields[column]));
     if (fields !== undefined) return values;
     return Object.fromEntries(type.fields.map((field, column) => [field.name, values[column]]));
   }
   if (typeof type === 'object' && type.kind === 'decimal') {
-    const value = data.get(index) as bigint;
-    const text = formatDecimalText(value, type.scale, true);
+    const { scale } = decimalLayout(type);
+    const coefficient = data.get(index) as bigint;
+    const value = type.scale < 0 ? coefficient * 10n ** BigInt(-type.scale) : coefficient;
+    const text = formatDecimalText(value, scale, true);
     const base = scalarTarget(target);
-    if (base === 'String' || base !== undefined && isFixedStringDataType(base)) return formatDecimalText(value, type.scale);
+    if (base === 'String' || base !== undefined && isFixedStringDataType(base)) return formatDecimalText(value, scale);
     if (base !== undefined && /^(U?Int)(8|16|32|64|128|256|512)$/.test(base)) {
-      return coerceScalar(value / (10n ** BigInt(type.scale)), target, type);
+      return coerceScalar(value / (10n ** BigInt(scale)), target, type);
     }
     if (base === 'Bool') return value !== 0n;
     if (base === 'Float32' || base === 'Float64' || base === 'BFloat16') return Number(text);
@@ -551,12 +585,16 @@ function readArrowValue(data: arrow.Vector, index: number, target?: DataType, fi
 }
 
 function fillNestedDefaults(value: unknown, declared: DataType): unknown {
+  if (value !== null && !Array.isArray(value)) return value;
   const { type, nullable } = unwrap(declared);
   if (value === null) return nullable || isVariantDataType(type) || type === 'Dynamic' ? null : blankValueForType(declared);
-  if (!Array.isArray(value)) return value;
   if (isArrayDataType(type)) {
     const element = arrayElementDataType(type);
-    return value.map((item) => fillNestedDefaults(item, element));
+    // readArrowValue allocated this array, so nested defaults can be filled in place.
+    for (let i = 0; i < value.length; i++) {
+      if (value[i] === null || Array.isArray(value[i])) value[i] = fillNestedDefaults(value[i], element);
+    }
+    return value;
   }
   if (isTupleDataType(type)) {
     const fields = tupleFields(type);

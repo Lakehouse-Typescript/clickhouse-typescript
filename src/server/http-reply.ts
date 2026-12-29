@@ -186,7 +186,7 @@ export class HttpReply {
     if (result.kind === 'command') return;
     this.response.setHeader('X-ClickHouse-Format', format);
     const file = fileCompression(this.query?.settings.get('compression'));
-    if (file !== undefined || contentType === 'application/octet-stream') {
+    if (file !== undefined || contentType === 'application/octet-stream' || contentType.startsWith('application/vnd.apache.arrow.')) {
       this.response.setHeader('Content-Disposition', `attachment; filename="result.${format}${file === undefined ? '' : `.${file.ending}`}"`);
     }
   }

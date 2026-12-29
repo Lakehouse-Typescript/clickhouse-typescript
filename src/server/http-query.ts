@@ -36,7 +36,8 @@ export async function formatHttpResult(result: QueryResult, format: string, elap
     return { body: (await import('../protocol/parquet.js')).encodeParquet(result), contentType: 'application/octet-stream' };
   }
   if (result.kind !== 'command' && (name === 'ARROW' || name === 'ARROWSTREAM')) {
-    return { body: (await import('../protocol/arrow-ipc.js')).encodeArrow(result, name), contentType: 'application/octet-stream' };
+    const contentType = name === 'ARROW' ? 'application/vnd.apache.arrow.file' : 'application/vnd.apache.arrow.stream';
+    return { body: (await import('../protocol/arrow-ipc.js')).encodeArrow(result, name), contentType };
   }
   return withSessionTimeZone(result.outputSettings?.timeZone, () => formatResult(result, format, elapsedSeconds));
 }

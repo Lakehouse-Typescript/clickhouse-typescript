@@ -10,7 +10,7 @@
 ## Run and inspect SQL
 
 - Execute analytical queries from TypeScript, over HTTP or through the native TCP protocol.
-- Use `FORMAT Arrow` for IPC files and `FORMAT ArrowStream` for streaming results.
+- [Transfer Arrow batches over HTTP](GUIDE.md#transfer-arrow-batches-over-http) with `FORMAT Arrow` for IPC files and `FORMAT ArrowStream` for streams.
 - Inspect parsed SQL and analyzed query trees with `EXPLAIN`.
 
 ## Control result delivery

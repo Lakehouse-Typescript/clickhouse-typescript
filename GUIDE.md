@@ -2705,7 +2705,9 @@ encodings and quality weights. When combining compression options, decode HTTP
 content encoding first, then ClickHouse blocks (`compress=1`), then the file
 encoding selected by `compression`. The same order applies to streamed results.
 
-Parquet reads map columns by name and fill omitted columns with their defaults.
+Parquet uses `parquet-typescript` for reading and writing. Schema inference
+reads the footer. Inserts decode the columns that match the target by name
+and fill omitted columns with their defaults.
 Use `input_format_parquet_case_insensitive_column_matching` and
 `input_format_parquet_allow_missing_columns` to control name matching.
 Parquet output supports `none`, `snappy`, `gzip`, `brotli`, `lz4`, and `zstd`

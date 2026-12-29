@@ -1,6 +1,5 @@
 import { decimalLayout, runValueField } from './arrow-layout.js';
 import * as arrow from 'arrow-typescript';
-import { readParquet } from 'parquet-wasm';
 import { parseDataType } from '../sql/parser.js';
 import { isDataType, type ColumnDefinition, type DataType } from '../storage/types.js';
 
@@ -47,11 +46,14 @@ function fieldType(field: arrow.Field, nullable = field.nullable): DataType {
 export function columnarFileSchema(data: Buffer, format: string): readonly ColumnDefinition[] {
   let table: arrow.Table;
   try {
-    const ipc = format === 'PARQUET' ? readParquet(data).intoIPCStream() : data;
-    table = arrow.tableFromIPC(Uint8Array.from(ipc));
+    table = arrow.tableFromIPC(Uint8Array.from(data));
   } catch (error) {
     throw new Error('Invalid ' + format + ' input: ' + (error instanceof Error ? error.message : String(error)));
   }
+  return columnarTableSchema(table);
+}
+
+export function columnarTableSchema(table: arrow.Table): readonly ColumnDefinition[] {
   return table.schema.fields.map((field, i) => {
     const type = table.batches[0]?.columns[i] instanceof arrow.DictionaryVector
       ? parseDataType('LowCardinality(' + fieldType(field) + ')') : fieldType(field);

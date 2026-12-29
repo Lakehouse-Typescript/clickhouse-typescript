@@ -23,7 +23,7 @@ export async function runHttpQuery(engine: ClickHouseEngine, text: Buffer, optio
     const schema = await engine.prepareColumnarInsert(format === 'PARQUET' ? 'Parquet' : 'Arrow',
       sql, defaultDatabase, currentUser, querySettings, queryParameters, sessionSettings);
     const rows = format === 'PARQUET'
-      ? (await import('../protocol/parquet.js')).decodeParquet(data, schema, schema.settings)
+      ? await (await import('../protocol/parquet.js')).decodeParquet(data, schema, schema.settings)
       : (await import('../protocol/arrow-ipc.js')).decodeArrow(data, format, schema, schema.settings);
     return engine.execute(sql, { ...options, inputRows: rows });
   }

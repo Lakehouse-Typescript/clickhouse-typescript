@@ -114,8 +114,11 @@ export async function readFormatInput(
   const { name, header } = inputFormat(format);
   if (isColumnarFormat(name)) {
     const schema = { columns: columns.map((column) => column.name), columnTypes: columns.map((column) => column.type as DataType) };
-    return name === 'Parquet' ? (await import('../../parquet.js')).decodeParquet(data, schema) as readonly InputRow[] :
-      (await import('../../arrow-ipc.js')).decodeArrow(data, name === 'Arrow' ? 'ARROW' : 'ARROWSTREAM', schema) as readonly InputRow[];
+    if (name === 'Parquet') {
+      const { decodeParquet } = await import('../../parquet.js');
+      return await decodeParquet(data, schema) as readonly InputRow[];
+    }
+    return (await import('../../arrow-ipc.js')).decodeArrow(data, name === 'Arrow' ? 'ARROW' : 'ARROWSTREAM', schema) as readonly InputRow[];
   }
   const table = new InputTable(columns, settings, tableOverrides(name, settings));
   if (name.startsWith('RowBinary')) return readRowBinary(data, table, name);
@@ -390,7 +393,11 @@ async function formatSchema(data: Buffer, format: string, values: SettingsMap): 
     case 'Values': return valuesSchema(reader, settings);
     case 'TSKV': return tskvSchema(reader, settings);
     case 'Regexp': return regexpSchema(data, settings);
-    case 'Parquet':
+    case 'Parquet': {
+      const { readTable } = await import('../../parquet-read.js');
+      const { columnarTableSchema } = await import('../../columnar-schema.js');
+      return [...columnarTableSchema(await readTable(data, { schemaOnly: true }))];
+    }
     case 'Arrow':
     case 'ArrowStream':
       return [...(await import('../../columnar-schema.js')).columnarFileSchema(data, name.toUpperCase())];

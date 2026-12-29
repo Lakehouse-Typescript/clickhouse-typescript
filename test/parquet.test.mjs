@@ -5,7 +5,16 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import * as arrow from 'arrow-typescript';
 import { tableFromIPC } from 'arrow-typescript';
+import { readParquetLayout } from 'parquet-typescript';
+import { parquetFooter } from 'parquet-typescript/internal';
+import { readTable } from '../dist/protocol/parquet-read.js';
+import { writeTable } from '../dist/protocol/parquet-write.js';
+import { decodeParquet } from '../dist/protocol/parquet.js';
+import { encodeRowBinaryValue } from '../dist/protocol/row-binary.js';
+import { DynamicValue } from '../dist/storage/types.js';
+import { columnarTableSchema } from '../dist/protocol/columnar-schema.js';
 import { readParquet } from 'parquet-wasm';
 import { ClickHouseEngine, MergeTreeStore, closeHttpServer, createHttpServer } from '../dist/index.js';
 
@@ -90,6 +99,9 @@ test('Parquet settings control codecs, logical types and missing columns', async
         "CAST('a' AS Enum8('a'=1)) AS e SETTINGS output_format_parquet_compression_method='" + compression +
         "', output_format_parquet_date_as_uint16=1, output_format_parquet_fixed_string_as_fixed_byte_array=0, " +
         'output_format_parquet_enum_as_byte_array=0, output_format_parquet_row_group_size=2 FORMAT Parquet');
+      const codec = { none: 'UNCOMPRESSED', lz4: 'LZ4_RAW' }[compression] ?? compression.toUpperCase();
+      const { metadata } = await readParquetLayout(data);
+      assert.deepEqual(metadata.row_groups[0].columns.map(c => c.meta_data.codec), [codec, codec, codec]);
       const table = tableFromIPC(readParquet(data).intoIPCStream());
       assert.deepEqual(table.schema.fields.map((field) => String(field.type)), ['uint16', 'utf8', 'int8']);
     }
@@ -141,6 +153,70 @@ test('Parquet converts numeric columns to the target types', async () => {
     assert.equal((await request('SELECT * FROM target FORMAT JSONEachRow')).toString(),
       '{"n":44,"f":12,"d":-12,"s":123,"b":1,"ft":"1.25","dt":"12.75"}\n');
   });
+});
+
+test('Parquet preserves unsigned extrema, large decimals, and named timezones across row groups', async () => {
+  const source = arrow.tableFromArrays({
+    id: arrow.vectorFromArray([0n, (1n << 64n) - 1n, 3n], 'uint64'),
+    n: arrow.vectorFromArray([0, 0xffff_ffff, 3], 'uint32'),
+    amount: arrow.vectorFromArray([-(10n ** 59n), 1n, null], arrow.decimal(60, 12, 256)),
+    at: arrow.vectorFromArray([-1n, 1n, 2n], arrow.timestamp('ns', 'Europe/Berlin')),
+  });
+  const file = writeTable(source, { rowGroupSize: 2 });
+  const footer = file.subarray(file.length - 8 - file.readUInt32LE(file.length - 8), -8);
+  const { metadata } = parquetFooter.parseParquetFooter(footer);
+  assert.deepEqual(metadata.row_groups.map(group => group.num_rows), [2n, 1n]);
+  for (const [i, length] of [8, 4].entries()) {
+    const stats = metadata.row_groups[0].columns[i].meta_data.statistics;
+    // A writer can omit bounds. Inverted bounds lose rows in predicate-aware readers.
+    if (stats?.min_value !== undefined || stats?.max_value !== undefined) {
+      // Footer versions return either encoded bytes or the signed physical word.
+      const unsigned = bound => bound instanceof Uint8Array
+        ? BigInt('0x' + Buffer.from(bound).reverse().toString('hex'))
+        : BigInt.asUintN(length * 8, BigInt(bound));
+      assert.equal(unsigned(stats.min_value), 0n);
+      assert.equal(unsigned(stats.max_value), (1n << BigInt(length * 8)) - 1n);
+    }
+  }
+  const decoded = await readTable(file);
+  assert.deepEqual(decoded.batches.map(batch => batch.numRows), [2, 1]);
+  for (const table of [decoded, tableFromIPC(readParquet(file).intoIPCStream())]) {
+    assert.deepEqual(table.schema.fields[3].type, source.schema.fields[3].type);
+    assert.deepEqual(table.toArray(), source.toArray());
+  }
+});
+
+test('Parquet infers the schema from the footer and reads just the requested columns', async () => {
+  const source = arrow.tableFromArrays({ id: [1, 2, 3], payload: ['one', 'two', 'three'] });
+  const file = writeTable(source, { compression: 'none' });
+  const { metadata } = await readParquetLayout(file);
+  const payload = metadata.row_groups[0].columns[1].meta_data;
+  const start = Number(payload.dictionary_page_offset ?? payload.data_page_offset);
+  file.fill(0, start, start + Number(payload.total_compressed_size));
+  const schema = await readTable(file, { schemaOnly: true });
+  assert.deepEqual(schema.schema.fields.map(field => field.name), ['id', 'payload']);
+  assert.equal(schema.numRows, 0);
+  const rows = await decodeParquet(file, { columns: ['ID'], columnTypes: ['UInt32'] }, { caseInsensitiveColumnMatching: true });
+  assert.deepEqual(rows, [{ ID: 1 }, { ID: 2 }, { ID: 3 }]);
+  assert.equal((await decodeParquet(file, { columns: ['missing'], columnTypes: ['String'] })).length, 3);
+  await assert.rejects(readTable(file), /Invalid Parquet input/);
+});
+
+test('Parquet keeps Arrow extension metadata for UUID inference and exact Dynamic values', async () => {
+  const value = new DynamicValue('UInt64', 9007199254740993n);
+  const uuid = { kind: 'fixedSizeBinary', byteWidth: 16 };
+  const schema = arrow.schema([
+    arrow.field('uuid', uuid, false, { 'ARROW:extension:name': 'arrow.uuid' }),
+    arrow.field('x', 'binary', false, { 'ARROW:extension:name': 'clickhouse.opaque', 'ARROW:extension:metadata': 'Dynamic' }),
+  ]);
+  const batch = new arrow.RecordBatch(schema, [
+    arrow.vectorFromArray([Buffer.alloc(16)], uuid),
+    arrow.vectorFromArray([encodeRowBinaryValue('Dynamic', value)], 'binary'),
+  ], 1);
+  const file = writeTable(new arrow.Table(schema, [batch]), {});
+  const inferred = columnarTableSchema(await readTable(file, { schemaOnly: true }));
+  assert.deepEqual(inferred.map(column => column.type), ['UUID', 'Dynamic']);
+  assert.deepEqual(await decodeParquet(file, { columns: ['x'], columnTypes: ['Dynamic'] }), [{ x: value }]);
 });
 
 test('Parquet interoperates with ClickHouse in both directions', { skip: !binary }, async () => {

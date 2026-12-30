@@ -53,7 +53,9 @@
     "vendor/special-math/licenses/"
   ],
   "scripts": {
-    "lint": "npm run lint:errors",
+    "lint": "node scripts/lint.mjs && npm run lint:errors",
+    "lint:folders": "node scripts/lint.mjs --folders",
+    "lint:code": "oxlint . --disable-nested-config --format unix",
     "lint:errors": "node scripts/check-error-contracts.mjs",
     "build": "tsc -p tsconfig.json",
     "postbuild": "node scripts/timezone-data.mjs copy && node scripts/function-catalog.mjs copy && node scripts/settings-catalog.mjs copy && node scripts/url-data.mjs copy && node scripts/special-math.mjs copy",
@@ -67,6 +69,7 @@
   "devDependencies": {
     "@babel/parser": ">=7.29.21",
     "@types/node": "^24.0.0",
+    "oxlint": ">=1.95.0",
     "parquet-wasm": ">=0.9.0",
     "tsx": "^4.20.0",
     "typescript": "^5.9.3"

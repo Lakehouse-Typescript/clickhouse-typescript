@@ -115,6 +115,35 @@ function binaryColumn(
   };
 }
 
+// Build a single data buffer directly for ordinary strings. Binary strings
+// still take the byte-preserving path, which checks UTF-8 one value at a time.
+function stringColumn(
+  name: string, nullable: boolean, values: readonly unknown[], utf8: boolean, valid: ReturnType<typeof validity>,
+): BuiltColumn | undefined {
+  const offsets = new Int32Array(values.length + 1);
+  let size = 0;
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i];
+    if (typeof value === 'string') {
+      size += Buffer.byteLength(value);
+    } else if (value !== null && value !== undefined) {
+      return undefined;
+    }
+    if (size > 0x7fff_ffff) {throw new Error('Columnar binary column exceeds the Arrow offset limit');}
+    offsets[i + 1] = size;
+  }
+  const data = Buffer.allocUnsafe(size);
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i];
+    if (typeof value === 'string' && value.length) {data.write(value, offsets[i]!);}
+  }
+  const type = utf8 ? 'utf8' : 'binary';
+  return {
+    field: arrow.field(name, type, nullable),
+    data: arrow.vectorFromBuffers(type, { length: values.length, ...valid, valueOffsets: offsets, data }),
+  };
+}
+
 function extensionMetadata(name: string, metadata: string): arrow.Metadata {
   return { 'ARROW:extension:name': name, 'ARROW:extension:metadata': metadata };
 }
@@ -353,6 +382,10 @@ function buildColumn(name: string, declared: DataType, values: readonly unknown[
     return format === 'arrow' && base === 'UUID'
       ? { ...column, field: arrow.field(name, column.field.type, nullable, extensionMetadata('arrow.uuid', '')) }
       : column;
+  }
+  if (base === 'String') {
+    const column = stringColumn(name, nullable, values, settings.stringAsString !== false, valid);
+    if (column) {return column;}
   }
   if (base === 'String' || base === 'JSON' || base === 'Enum8' || base === 'Enum16' || fixed !== undefined) {
     const parts = values.map((value) => scalarBytes(type, value));
@@ -609,38 +642,63 @@ function fillNestedDefaults(value: unknown, declared: DataType): unknown {
 }
 
 
+const matchingScalars: Readonly<Record<string, string>> = {
+  Int8: 'int8', Int16: 'int16', Int32: 'int32', Int64: 'int64',
+  UInt8: 'uint8', UInt16: 'uint16', UInt32: 'uint32', UInt64: 'uint64',
+  Float32: 'float32', Float64: 'float64', Bool: 'bool',
+};
+
+// Bind the physical reader once per batch. A dictionary and a plain vector
+// can carry the same logical type with different buffers in successive batches.
+function columnReader(data: arrow.Vector, declared: DataType, field: arrow.Field | undefined): (row: number) => unknown {
+  const { type } = unwrap(declared);
+  if (typeof data.type === 'string' && matchingScalars[type] === data.type) {
+    return (row) => data.get(row);
+  }
+  if (type === 'String' && !(data instanceof arrow.DictionaryVector) && (data.type === 'utf8' || data.type === 'largeUtf8')) {
+    const bytes = data.buffers[2]!;
+    return (row) => data.isValid(row)
+      ? decodeByteString(bytes.subarray(data.valueOffset(row), data.valueOffset(row + 1))) : null;
+  }
+  return (row) => readArrowValue(data, row, declared, field);
+}
+
 export function rowsFromArrowTable(
   table: arrow.Table,
   schema: ColumnarInsertSchema,
   settings: ColumnarInputSettings = {},
+  format: 'Parquet' | 'Arrow' | 'ArrowStream' = 'Parquet',
 ): readonly Readonly<Record<string, unknown>>[] {
   const normalize = (name: string) => settings.caseInsensitiveColumnMatching ? name.toLowerCase() : name;
   const indices = new Map(table.schema.fields.map((field, index) => [normalize(field.name), index]));
   const mappings = schema.columns.map((name, index) => {
     const source = indices.get(normalize(name));
     if (source === undefined && settings.allowMissingColumns === false) {
-      throw new Error('Column ' + name + ' was not found in Parquet schema');
+      throw new Error('Column ' + name + ' was not found in ' + format + ' schema');
     }
-    return { name, source, type: schema.columnTypes[index]! };
+    const type = schema.columnTypes[index]!;
+    const unwrapped = unwrap(type);
+    const acceptsNull = unwrapped.nullable || isVariantDataType(unwrapped.type) || unwrapped.type === 'Dynamic';
+    return { name, source, type, acceptsNull };
   });
   const rows: Record<string, unknown>[] = [];
+  const defaults = settings.nullAsDefault !== false;
   for (const batch of table.batches) {
+    const readers = mappings.map(({ name, source, type, acceptsNull }) => {
+      if (source === undefined) {return { name, read: () => DEFAULT_INSERT_VALUE };}
+      const data = batch.columns[source];
+      if (data === undefined) {throw new Error('Columnar column ' + name + ' is missing');}
+      const get = columnReader(data, type, table.schema.fields[source]);
+      return { name, read: (row: number) => {
+        const value = get(row);
+        if (!defaults) {return value;}
+        if (value === null && !acceptsNull) {return DEFAULT_INSERT_VALUE;}
+        return Array.isArray(value) ? fillNestedDefaults(value, type) : value;
+      } };
+    });
     for (let row = 0; row < batch.numRows; row++) {
       const result: Record<string, unknown> = {};
-      for (const { name, source, type } of mappings) {
-        if (source === undefined) {
-          result[name] = DEFAULT_INSERT_VALUE;
-          continue;
-        }
-        const data = batch.columns[source];
-        if (data === undefined) throw new Error('Columnar column ' + name + ' is missing');
-        const value = readArrowValue(data, row, type, table.schema.fields[source]);
-        const unwrapped = unwrap(type);
-        const acceptsNull = unwrapped.nullable || isVariantDataType(unwrapped.type) || unwrapped.type === 'Dynamic';
-        result[name] = value === null && !acceptsNull && settings.nullAsDefault !== false
-          ? DEFAULT_INSERT_VALUE
-          : settings.nullAsDefault === false ? value : fillNestedDefaults(value, type);
-      }
+      for (const { name, read } of readers) {result[name] = read(row);}
       rows.push(result);
     }
   }

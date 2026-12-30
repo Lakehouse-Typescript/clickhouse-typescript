@@ -412,7 +412,7 @@ import {
 import { createDatabaseText, createMaterializedViewText, createTableText, createViewText } from './create-table-text.js';
 import type { CreateTableStatement, TableElements } from './create-table.js';
 import type { CreateMaterializedViewStatement, CreateViewStatement, ViewSecurity } from './create-view.js';
-import { refreshText, resolvedRefresh } from './refresh-schedule.js';
+import { resolvedRefresh } from './refresh-schedule.js';
 import { checkRefreshTarget, RefreshableViews, type RefreshableView } from './refreshable-views.js';
 import { runViewAction } from './view-actions.js';
 import type { AlterDatabaseStatement, CreateDatabaseStatement } from './database-statements.js';
@@ -449,7 +449,8 @@ import type { NativeRemoteResult } from '../protocol/native-client.js';
 import { memoizeByText } from '../storage/memoize.js';
 import { storedValueTest } from '../storage/stored-values.js';
 import {
-  bindColumnPredicate, compileExpression, createColumnTestLookup, MAX_LIKE_PATTERN_LENGTH, type CompileContext, type Evaluator,
+  bindColumnPredicate, compileExpression, createColumnTestLookup, type CompileContext,
+  type Evaluator,
 } from './compiled-expressions.js';
 import { averageOfTotal, createStreamingAggregation, type StreamingAggregation, type StreamingContext } from './streaming-aggregates.js';
 import { createFrameAggregate } from './window-aggregates.js';
@@ -464,6 +465,33 @@ import { estimateBytes } from './value-size.js';
 import { isRequestedJsonType, jsonSubcolumnMark, jsonSubcolumnType, parseJsonSubcolumn, requestedJsonType } from './json-subcolumns.js';
 import { VaryingCalls, type VaryingCall } from './varying-calls.js';
 import { createKeySorter, sortByKeys, type KeyComparator } from './sorting.js';
+import {
+  type ViewColumns, clusterViewText, incrementalViewQuery, inferredViewColumns,
+  materializedViewSource, qualifiedViewQuery, quoteIdentifier, viewSchemaQuery,
+} from './engine/view-definitions.js';
+import {
+  ARROW_COMPRESSION_SETTING, ARROW_UNSUPPORTED_SETTING, BLOCK_SIZE_SETTING,
+  CAST_DATE_TIME_MODE, DATE_TIME_OVERFLOW_SETTING, DEFAULT_BLOCK_SIZE, DEFAULT_RANGE_LIMIT,
+  DISTRIBUTED_DDL_OUTPUT_MODE, DISTRIBUTED_DDL_TASK_TIMEOUT, DISTRIBUTED_PRODUCT_MODE,
+  GROUP_LIMIT_SETTING, GROUP_OVERFLOW_SETTING, INPUT_DATE_TIME_MODE, JOIN_DEFAULT_STRICTNESS,
+  JSON_OBJECT_NAME_SETTING, MATERIALIZED_CTE_SETTING, NAMED_MEMBERSHIP_FUNCTIONS,
+  PARQUET_COMPRESSION_SETTING, type QuerySettingValue, type QuerySettings,
+  RANGE_LIMIT_SETTING, RECURSIVE_DEPTH_SETTING, RECURSIVE_TYPE_STEPS_SETTING,
+  REVERSE_DICTIONARY_CACHE_SETTING, TOTALS_MODE_SETTING, TOTALS_THRESHOLD_SETTING,
+  UNION_DEFAULT_MODE, booleanSettingNames, isDateTimeModeSetting, numericSettingNames,
+  parseArrowSetting, parseParquetCompression,
+} from './engine/query-settings.js';
+import {
+  integerFunctionArgument, splitFunctionMaximum, splitStringFunctionValue,
+  stringSearchPosition, substringFunctionValue, trimStringValue,
+} from './engine/string-functions.js';
+import {
+  isPatternMatchOperator, likeMatches, likeTokens, matchLikeTokens,
+} from './engine/like-patterns.js';
+import { ntileBucket, windowFrameBoundIndex } from './engine/window-bounds.js';
+import { isMissingValue, missingValueRank, partialArraySortIndexes } from './engine/array-sorting.js';
+export { quoteIdentifier } from './engine/view-definitions.js';
+
 
 // Results of functions that queries call for every row with the same few types and names.
 const displayDataTypeNameCache = memoizeByText((type: DataType) => computeDisplayDataTypeName(type));
@@ -572,82 +600,6 @@ function remoteDeduplicationSettings(deduplication: InsertDeduplication | undefi
 /** Whether ClickHouse expects the same rows in the same order from a query each time. */
 function isRepeatableSelect({ unionHead, union, orderBy }: SelectStatement): boolean {
   return unionHead === undefined && union === undefined && orderBy.length === 1 && orderBy[0]!.all === true;
-}
-
-type QuerySettingValue = SettingValue;
-type QuerySettings = ReadonlyMap<string, QuerySettingValue>;
-
-type ViewColumns = readonly Pick<ColumnDefinition, 'name' | 'type'>[];
-
-function viewColumnSql(columns: ViewColumns | undefined): string {
-  return columns === undefined ? '' : ` (${columns.map(({ name, type }) => `${quoteIdentifier(name)} ${type}`).join(', ')})`;
-}
-
-function inferredViewColumns(result: QueryResult): ViewColumns | undefined {
-  if (new Set(result.columns).size !== result.columns.length) {
-    throw new ClickHouseError('ILLEGAL_COLUMN', 'View columns must have unique names');
-  }
-  const types = result.columnTypes;
-  if (result.columns.length === 0 || types === undefined || result.columns.some((_name, index) =>
-    types[index] === undefined || !isDataType(types[index]!))) return undefined;
-  return result.columns.map((name, index) => ({ name, type: types[index] as DataType }));
-}
-
-function qualifiedViewQuery(view: Pick<StoredView, 'query' | 'database' | 'queryDatabase'>): string {
-  return qualifySelectTables(view.query, view.queryDatabase ?? view.database);
-}
-
-/** The statement that creates a view on the other servers of a cluster. */
-function clusterViewText(
-  command: string, statement: CreateViewStatement | CreateMaterializedViewStatement, database: string, defaultDatabase: string,
-): string {
-  const { definer, security, comment } = statement;
-  const name = `${command}${statement.ifNotExists ? ' IF NOT EXISTS' : ''} ${quoteIdentifier(database)}.${quoteIdentifier(statement.name)}`;
-  const clauses = statement.kind === 'createView'
-    ? [viewColumnSql(statement.columns).trim(), definer === undefined ? '' : `DEFINER = ${quoteIdentifier(definer)}`,
-      security === undefined ? '' : `SQL SECURITY ${security}`, comment === undefined ? '' : `COMMENT ${quoteText(comment)}`]
-    : [statement.refresh === undefined ? '' : refreshText(resolvedRefresh(statement.refresh, defaultDatabase)), statement.target === undefined ? '' :
-      `TO ${quoteIdentifier(statement.target.database ?? defaultDatabase)}.${quoteIdentifier(statement.target.name)}`, statement.definitionSql];
-  return [name, ...clauses.filter((clause) => clause !== ''), 'AS', qualifySelectTables(statement.querySql, defaultDatabase)].join(' ');
-}
-
-function viewSchemaQuery(statement: SelectStatement): SelectStatement {
-  const { limitWithTies: _ties, withTotals: _totals, ...query } = statement;
-  if (query.union !== undefined && query.union.length > 0) {
-    const head = query.unionHead ?? { ...query, ctes: [], union: [] };
-    return { ...query, unionHead: viewSchemaQuery(head),
-      union: query.union.map((branch) => ({ ...branch, query: viewSchemaQuery(branch.query) })) };
-  }
-  return { ...query, limit: 0, offset: 0 };
-}
-
-function materializedViewSource(statement: SelectStatement, database: string): { database: string; table: string } | undefined {
-  type Binding = { readonly query: SelectStatement; readonly scope: ReadonlyMap<string, Binding> };
-  const visit = (query: SelectStatement, scope: ReadonlyMap<string, Binding>, visited: ReadonlySet<Binding>):
-    { database: string; table: string } | undefined => {
-    const local = new Map(scope);
-    for (const cte of query.ctes ?? []) local.set(cte.name, { query: cte.query, scope: local });
-    if (query.final) throw new Error('FINAL is not supported in materialized view sources');
-    if (query.unionHead !== undefined) return visit(query.unionHead, local, visited);
-    if (query.subquery !== undefined) return visit(query.subquery, local, visited);
-    if (query.tableFunction !== undefined) throw new Error('Materialized views cannot use a table function as their source');
-    if (query.table === undefined) return undefined;
-    const binding = query.database === undefined ? local.get(query.table) : undefined;
-    if (binding !== undefined) {
-      if (visited.has(binding)) throw new Error('Recursive materialized view sources are not supported');
-      return visit(binding.query, binding.scope, new Set([...visited, binding]));
-    }
-    return { database: query.database ?? database, table: query.table };
-  };
-  return visit(statement, new Map(), new Set());
-}
-
-function incrementalViewQuery(statement: SelectStatement): SelectStatement {
-  if ((statement.union?.length ?? 0) === 0) return statement;
-  const { union: _union, unionHead, ...first } = statement;
-  if (unionHead === undefined) return first;
-  return { ...first, ...unionHead, ctes: [...statement.ctes ?? [], ...unionHead.ctes ?? []],
-    withExpressions: [...statement.withExpressions ?? [], ...unionHead.withExpressions ?? []] };
 }
 
 function applyViewColumns(result: QueryResult, columns: ViewColumns | undefined): QueryResult {
@@ -809,115 +761,6 @@ function mutationReferencedColumns(
     collectExpressionColumns(expression, names, new Set(), new Set(), types);
   }
   return [...names];
-}
-
-const RANGE_LIMIT_SETTING = 'function_range_max_elements_in_block';
-const BLOCK_SIZE_SETTING = 'max_block_size';
-const REVERSE_DICTIONARY_CACHE_SETTING = 'max_reverse_dictionary_lookup_cache_size_bytes';
-const RECURSIVE_DEPTH_SETTING = 'max_recursive_cte_evaluation_depth';
-const RECURSIVE_TYPE_STEPS_SETTING = 'recursive_cte_max_steps_in_type_inference';
-const MATERIALIZED_CTE_SETTING = 'enable_materialized_cte';
-const TOTALS_MODE_SETTING = 'totals_mode';
-const TOTALS_THRESHOLD_SETTING = 'totals_auto_threshold';
-const GROUP_LIMIT_SETTING = 'max_rows_to_group_by';
-const GROUP_OVERFLOW_SETTING = 'group_by_overflow_mode';
-const DATE_TIME_OVERFLOW_SETTING = 'date_time_overflow_behavior';
-const DEFAULT_RANGE_LIMIT = 500_000_000n;
-const DEFAULT_BLOCK_SIZE = 65_409n;
-const booleanSettingNames = new Set([
-  'enable_time_series_aggregate_functions', 'enable_time_series_table',
-  'materialize_ttl_after_modify',
-  'mutations_execute_subqueries_on_initiator',
-  'allow_nondeterministic_mutations',
-  'mutations_execute_nondeterministic_on_initiator',
-  'kill_throw_if_noop',
-  'allow_distributed_ddl',
-  'extremes',
-  'engine_file_truncate_on_insert', 'engine_file_empty_if_not_exists', 'engine_file_skip_empty_files',
-  'function_json_value_return_type_allow_nullable', 'function_json_value_return_type_allow_complex',
-  'any_join_distinct_right_table_keys', 'join_any_take_last_row', 'join_use_nulls', 'group_by_use_nulls', 'transform_null_in',
-  'input_format_values_interpret_expressions', 'truncate_removes_parts_immediately',
-  'input_format_defaults_for_omitted_fields', 'input_format_csv_empty_as_default', 'input_format_tsv_empty_as_default',
-  'input_format_with_names_use_header', 'input_format_with_types_use_header',
-  'input_format_skip_unknown_fields', 'input_format_null_as_default',
-  'input_format_json_read_numbers_as_strings', 'input_format_json_read_bools_as_strings',
-  'input_format_json_read_arrays_as_strings', 'input_format_json_read_objects_as_strings',
-  'optimize_trivial_count_query',
-  'least_greatest_legacy_null_behavior',
-  'decimal_check_overflow',
-  'sql_compatible_division_for_integers',
-  'count_matches_stop_at_empty_match',
-  'explain_syntax_single_record', 'splitby_max_substrings_includes_remaining_string', 'use_skip_indexes',
-  'enable_order_by_all', 'enable_positional_arguments', MATERIALIZED_CTE_SETTING,
-  'optimize_group_by_function_keys', 'optimize_syntax_fuse_functions', 'optimize_arithmetic_operations_in_aggregate_functions',
-  'optimize_injective_functions_inside_uniq', 'optimize_on_insert', 'do_not_merge_across_partitions_select_final',
-  'output_format_csv_serialize_tuple_into_separate_columns', 'output_format_decimal_trailing_zeros',
-  'output_format_values_escape_quote_with_quote',
-  'use_variant_as_common_type', 'allow_suspicious_variant_types', 'allow_suspicious_low_cardinality_types',
-  'allow_nonconst_timezone_arguments',
-  'variant_throw_on_type_mismatch',
-  'enable_time_time64_type', 'allow_experimental_time_time64_type', 'allow_experimental_bfloat16_type',
-  'input_format_try_infer_dates', 'input_format_try_infer_datetimes',
-  'input_format_try_infer_datetimes_only_datetime64', 'input_format_json_try_infer_numbers_from_strings',
-  'json_type_escape_dots_in_keys', 'type_json_skip_duplicated_paths', 'type_json_skip_null_typed_paths',
-  'type_json_skip_invalid_typed_paths',
-  'type_json_allow_duplicated_key_with_literal_and_nested_object',
-  'output_format_json_quote_64bit_integers', 'output_format_json_quote_64bit_floats',
-  'output_format_json_quote_decimals', 'output_format_json_quote_denormals', 'output_format_json_escape_forward_slashes',
-  'output_format_json_validate_utf8', 'output_format_json_named_tuples_as_objects',
-  'output_format_json_skip_null_value_in_named_tuples', 'output_format_json_map_as_array_of_tuples',
-  'output_format_native_write_json_as_string', 'output_format_native_use_flattened_dynamic_and_json_serialization',
-  'output_format_parquet_string_as_string', 'output_format_parquet_fixed_string_as_fixed_byte_array',
-  'output_format_parquet_date_as_uint16', 'output_format_parquet_datetime_as_uint32',
-  'output_format_parquet_enum_as_byte_array',
-  'input_format_parquet_allow_missing_columns', 'input_format_parquet_case_insensitive_column_matching',
-  'input_format_arrow_allow_missing_columns', 'input_format_arrow_case_insensitive_column_matching',
-  'output_format_arrow_date_as_uint16', 'output_format_arrow_fixed_string_as_fixed_byte_array',
-  'output_format_arrow_string_as_string', 'output_format_arrow_low_cardinality_as_dictionary',
-  'output_format_arrow_use_64_bit_indexes_for_dictionary', 'output_format_arrow_use_signed_indexes_for_dictionary',
-  'output_format_arrow_unsupported_types_as_binary',
-]);
-const numericSettingNames = new Set([
-  'function_date_trunc_return_type_behavior',
-  'mutations_sync',
-  'receive_timeout',
-  RANGE_LIMIT_SETTING, BLOCK_SIZE_SETTING, REVERSE_DICTIONARY_CACHE_SETTING,
-  'preferred_block_size_bytes',
-  RECURSIVE_DEPTH_SETTING, RECURSIVE_TYPE_STEPS_SETTING, GROUP_LIMIT_SETTING,
-  'output_format_parquet_row_group_size', 'output_format_parquet_data_page_size',
-  'output_format_arrow_record_batch_size', 'output_format_arrow_record_batch_size_bytes',
-  'extract_key_value_pairs_max_pairs_per_row',
-]);
-const PARQUET_COMPRESSION_SETTING = 'output_format_parquet_compression_method';
-const ARROW_COMPRESSION_SETTING = 'output_format_arrow_compression_method';
-const ARROW_UNSUPPORTED_SETTING = 'output_format_arrow_unsupported_types';
-const JSON_OBJECT_NAME_SETTING = 'format_json_object_each_row_column_for_object_name';
-
-function parseParquetCompression(value: unknown): string {
-  if (typeof value === 'string' && ['none', 'snappy', 'gzip', 'brotli', 'lz4', 'zstd'].includes(value)) return value;
-  throw new Error(`Invalid value ${String(value)} for setting ${PARQUET_COMPRESSION_SETTING}`);
-}
-
-function parseArrowSetting(value: unknown, name: string): string {
-  const allowed = name === ARROW_COMPRESSION_SETTING ? ['none', 'lz4_frame', 'zstd'] : ['binary', 'throw'];
-  if (typeof value === 'string' && allowed.includes(value)) return value;
-  throw new Error(`Invalid value ${String(value)} for setting ${name}`);
-}
-const CAST_DATE_TIME_MODE = 'cast_string_to_date_time_mode';
-const INPUT_DATE_TIME_MODE = 'date_time_input_format';
-const JOIN_DEFAULT_STRICTNESS = 'join_default_strictness';
-const UNION_DEFAULT_MODE = 'union_default_mode';
-const DISTRIBUTED_PRODUCT_MODE = 'distributed_product_mode';
-const DISTRIBUTED_DDL_OUTPUT_MODE = 'distributed_ddl_output_mode';
-const DISTRIBUTED_DDL_TASK_TIMEOUT = 'distributed_ddl_task_timeout';
-const NAMED_MEMBERSHIP_FUNCTIONS: Readonly<Record<string, string>> = {
-  in: 'in', notin: 'notIn', nullin: 'nullIn', notnullin: 'notNullIn',
-  globalin: 'globalIn', globalnotin: 'globalNotIn',
-  globalnullin: 'globalNullIn', globalnotnullin: 'globalNotNullIn',
-};
-
-function isDateTimeModeSetting(name: string): boolean {
-  return name === CAST_DATE_TIME_MODE || name === INPUT_DATE_TIME_MODE;
 }
 
 interface RangeBlock {
@@ -12273,10 +12116,6 @@ function combineNativeRemoteResults(
   };
 }
 
-export function quoteIdentifier(value: string): string {
-  return `\`${value.replaceAll('`', '``')}\``;
-}
-
 function remoteClusterReplicas(cluster: RemoteCluster): readonly RemoteReplica[] {
   return cluster.shards.flatMap((shard) => shard.replicas);
 }
@@ -17371,39 +17210,8 @@ function windowGroupFrameBoundIndex(
   return side === 'start' ? targetGroup.start : targetGroup.end;
 }
 
-function windowFrameBoundIndex(
-  bound: WindowFrameBound,
-  side: 'start' | 'end',
-  unit: 'ROWS' | 'RANGE',
-  position: number,
-  peerStart: number,
-  peerEnd: number,
-  partitionSize: number,
-): number {
-  const last = partitionSize - 1;
-  if (bound.kind === 'unbounded') return bound.direction === 'PRECEDING' ? 0 : last;
-  if (bound.kind === 'currentRow') {
-    if (unit === 'RANGE') return side === 'start' ? peerStart : peerEnd;
-    return position;
-  }
-  if (bound.kind === 'interval') throw new Error('INTERVAL offsets require a RANGE frame');
-  const index = bound.direction === 'PRECEDING' ? position - bound.offset : position + bound.offset;
-  return side === 'start'
-    ? Math.max(0, Math.min(partitionSize, index))
-    : Math.max(-1, Math.min(last, index));
-}
-
 function windowValueKey(window: WindowFunctionExpression): string {
   return `\0window:${expressionKey(window)}`;
-}
-
-function ntileBucket(position: number, rowCount: number, bucketCount: number): number {
-  const smallerBucketSize = Math.floor(rowCount / bucketCount);
-  const largerBucketCount = rowCount % bucketCount;
-  const largerBucketSize = smallerBucketSize + 1;
-  const largerBucketRows = largerBucketCount * largerBucketSize;
-  if (position < largerBucketRows) return Math.floor(position / largerBucketSize) + 1;
-  return largerBucketCount + Math.floor((position - largerBucketRows) / smallerBucketSize) + 1;
 }
 
 function resolveSelectPositions(
@@ -27208,12 +27016,6 @@ function evaluateCompoundArithmetic(
   });
 }
 
-function integerFunctionArgument(value: unknown, functionName: string): bigint {
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'number' && Number.isSafeInteger(value)) return BigInt(value);
-  throw new Error(`${functionName} expects an integer offset or length`);
-}
-
 function stringArgumentValue(
   value: unknown,
   expression: Expression,
@@ -27241,103 +27043,6 @@ function stringArgumentBytes(
     if (type === undefined || !isAggregateFunctionDataType(type)) return Buffer.from(value);
   }
   return Buffer.from(stringArgumentValue(value, expression, columnTypes, functionName), 'utf8');
-}
-
-function splitFunctionMaximum(value: unknown, functionName: string): number | undefined {
-  const maximum = integerFunctionArgument(value, functionName);
-  if (maximum <= 0n) return undefined;
-  return Number(maximum > BigInt(Number.MAX_SAFE_INTEGER) ? BigInt(Number.MAX_SAFE_INTEGER) : maximum);
-}
-
-function splitStringFunctionValue(input: string, separator: string, maximum: number | undefined): string[] {
-  const parts = separator === ''
-    ? input === '' ? [] : Array.from(input)
-    : input.split(separator);
-  return maximum === undefined ? parts : parts.slice(0, maximum);
-}
-
-function substringFunctionValue(
-  input: string | Uint8Array,
-  offset: bigint,
-  requestedLength: bigint | undefined,
-  utf8: boolean,
-): string | Buffer {
-  if (offset === 0n) return '';
-  const units = utf8 ? Array.from(typeof input === 'string' ? input : Buffer.from(input).toString('utf8')) :
-    typeof input === 'string' ? Buffer.from(input, 'utf8') : Buffer.from(input);
-  const unitCount = BigInt(units.length);
-  const rawStart = offset > 0n ? offset - 1n : unitCount + offset;
-  const rawEnd = requestedLength === undefined ? unitCount :
-    requestedLength < 0n ? unitCount + requestedLength : rawStart + requestedLength;
-  const clamp = (value: bigint): bigint => value < 0n ? 0n : value > unitCount ? unitCount : value;
-  const start = clamp(rawStart);
-  const end = clamp(rawEnd);
-  if (end <= start) return '';
-  if (utf8) return (units as string[]).slice(Number(start), Number(end)).join('');
-  return decodeByteString((units as Buffer).subarray(Number(start), Number(end)));
-}
-
-function stringSearchPosition(
-  haystack: string | Uint8Array,
-  needle: string | Uint8Array,
-  startPosition: bigint,
-  utf8: boolean,
-  caseInsensitive: boolean,
-): number {
-  const start = startPosition <= 1n ? 0n : startPosition - 1n;
-  if (utf8) {
-    const haystackCharacters = Array.from(typeof haystack === 'string' ? haystack : Buffer.from(haystack).toString('utf8'));
-    const needleCharacters = Array.from(typeof needle === 'string' ? needle : Buffer.from(needle).toString('utf8'));
-    if (start > BigInt(haystackCharacters.length)) return 0;
-    const firstCandidate = Number(start);
-    if (needleCharacters.length === 0) return firstCandidate + 1;
-    const needleText = needleCharacters.join('');
-    for (let index = firstCandidate; index + needleCharacters.length <= haystackCharacters.length; index += 1) {
-      const candidate = haystackCharacters.slice(index, index + needleCharacters.length).join('');
-      if (caseInsensitive
-        ? candidate.toLowerCase() === needleText.toLowerCase()
-        : candidate === needleText) return index + 1;
-    }
-    return 0;
-  }
-
-  let haystackBytes: Uint8Array = typeof haystack === 'string' ? Buffer.from(haystack, 'utf8') : Buffer.from(haystack);
-  let needleBytes: Uint8Array = typeof needle === 'string' ? Buffer.from(needle, 'utf8') : Buffer.from(needle);
-  if (caseInsensitive) {
-    haystackBytes = asciiLowercaseBytes(haystackBytes);
-    needleBytes = asciiLowercaseBytes(needleBytes);
-  }
-  const haystackBuffer = Buffer.from(haystackBytes);
-  const needleBuffer = Buffer.from(needleBytes);
-  if (start > BigInt(haystackBuffer.length)) return 0;
-  const startIndex = Number(start);
-  if (needleBuffer.length === 0) return startIndex + 1;
-  const position = haystackBuffer.indexOf(needleBuffer, startIndex);
-  return position < 0 ? 0 : position + 1;
-}
-
-function asciiLowercaseBytes(value: Uint8Array): Buffer {
-  const result = Buffer.from(value);
-  for (let index = 0; index < result.length; index += 1) {
-    const byte = result[index]!;
-    if (byte >= 0x41 && byte <= 0x5a) result[index] = byte + 0x20;
-  }
-  return result;
-}
-
-function trimStringValue(
-  input: string,
-  trimCharacters: readonly string[],
-  leftOnly: boolean,
-  rightOnly: boolean,
-): string {
-  const characters = Array.from(input);
-  const trimSet = new Set(trimCharacters);
-  let start = 0;
-  let end = characters.length;
-  if (!rightOnly) while (start < end && trimSet.has(characters[start]!)) start += 1;
-  if (!leftOnly) while (end > start && trimSet.has(characters[end - 1]!)) end -= 1;
-  return characters.slice(start, end).join('');
 }
 
 function truthy(value: unknown): boolean {
@@ -27501,9 +27206,6 @@ function compareVaryingValues(left: unknown, right: unknown, leftType?: DataType
   return compareValues(a, b, typeOfA as DataType | undefined, typeOfB as DataType | undefined);
 }
 
-/** Whether a value is NULL, also inside of Dynamic or Variant. */
-const isMissingValue = (value: unknown): boolean => value === null || value === undefined || isDynamicValue(value) && value.value === null;
-
 function compareValues(left: unknown, right: unknown, leftType?: DataType, rightType?: DataType): number {
   if (left === null || left === undefined) {
     return right === null || right === undefined ? 0 : -1;
@@ -27561,82 +27263,6 @@ function compareZeroPaddedBytes(left: Uint8Array, right: Uint8Array): number {
     if (leftByte !== rightByte) return leftByte < rightByte ? -1 : 1;
   }
   return 0;
-}
-
-function isPatternMatchOperator(operator: string): boolean {
-  return ['LIKE', 'NOT LIKE', 'ILIKE', 'NOT ILIKE'].includes(operator);
-}
-
-function likeMatches(value: string, pattern: string, escape: string, caseInsensitive: boolean): boolean {
-  return matchLikeTokens(value, likeTokens(pattern, escape, caseInsensitive));
-}
-
-type LikeToken = { kind: 'many' | 'one' } | { kind: 'literal'; value: string; matcher?: RegExp };
-
-function likeTokens(pattern: string, escape: string, caseInsensitive: boolean): readonly LikeToken[] {
-  if (pattern.length > MAX_LIKE_PATTERN_LENGTH) throw new Error('LIKE pattern exceeds the supported size');
-  const characters = Array.from(pattern);
-  const tokens: LikeToken[] = [];
-  const literal = (character: string) => {
-    tokens.push(caseInsensitive
-      ? { kind: 'literal', value: character, matcher: new RegExp(`^${escapeLikeLiteral(character)}$`, 'iu') }
-      : { kind: 'literal', value: character });
-  };
-  for (let index = 0; index < characters.length; index += 1) {
-    const character = characters[index]!;
-    if (character === escape) {
-      const next = characters[index + 1];
-      if (next === undefined) {
-        if (escape !== '\\') throw new Error('LIKE ESCAPE must precede %, _, or itself');
-        literal(escape);
-        continue;
-      }
-      if (next === '%' || next === '_' || next === escape) {
-        literal(next);
-        index += 1;
-        continue;
-      }
-      if (escape !== '\\') throw new Error('LIKE ESCAPE must precede %, _, or itself');
-      literal(escape);
-      continue;
-    }
-    if (character === '%') {
-      if (tokens.at(-1)?.kind !== 'many') tokens.push({ kind: 'many' });
-    } else if (character === '_') tokens.push({ kind: 'one' });
-    else literal(character);
-  }
-  return tokens;
-}
-
-function matchLikeTokens(value: string, tokens: readonly LikeToken[]): boolean {
-  let input = 0;
-  let token = 0;
-  let wildcard = -1;
-  let retry = 0;
-  let steps = 0;
-  while (input < value.length) {
-    if (++steps > 20_000_000) throw new Error('LIKE matching exceeds the supported work limit');
-    const point = String.fromCodePoint(value.codePointAt(input)!);
-    const current = tokens[token];
-    if (current?.kind === 'many') {
-      wildcard = token++;
-      retry = input;
-    } else if (current?.kind === 'one' || current?.kind === 'literal' &&
-        (current.matcher?.test(point) ?? current.value === point)) {
-      input += point.length;
-      token++;
-    } else if (wildcard >= 0) {
-      retry += String.fromCodePoint(value.codePointAt(retry)!).length;
-      input = retry;
-      token = wildcard + 1;
-    } else return false;
-  }
-  while (tokens[token]?.kind === 'many') token++;
-  return token === tokens.length;
-}
-
-function escapeLikeLiteral(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function castMembershipCandidate(value: unknown, targetType: DataType | undefined): ColumnValue | null {
@@ -33013,67 +32639,12 @@ function flattenedArrayElementCount(values: readonly unknown[], arrayType: DataT
   return count;
 }
 
-function missingValueRank(value: unknown): number {
-  if (isMissingValue(value)) return 2;
-  return typeof value === 'number' && Number.isNaN(value) ? 1 : 0;
-}
-
 const compareArraySortKeys = (left: unknown, right: unknown): number => compareForSorting(left, right, 1);
 
 function compareArraySortKeysDescending(left: unknown, right: unknown): number {
   const leftRank = missingValueRank(left);
   const rightRank = missingValueRank(right);
   return leftRank !== 0 || rightRank !== 0 ? leftRank - rightRank : compareForSorting(right, left, -1);
-}
-
-// Floyd–Rivest selection adapted from miniselect by Danila Kutenin.
-// Distributed under Boost Software License 1.0. See LICENSE.miniselect.md.
-function partialArraySortIndexes(
-  length: number,
-  limit: number,
-  compare: (left: number, right: number) => number,
-): number[] {
-  const indexes = Array.from({ length }, (_, index) => index);
-  const order = (left: number, right: number): number => compare(indexes[left]!, indexes[right]!);
-  const swap = (left: number, right: number): void => {
-    [indexes[left], indexes[right]] = [indexes[right]!, indexes[left]!];
-  };
-  const select = (start: number, end: number, target: number): void => {
-    let left = start;
-    let right = end;
-    while (right > left) {
-      if (right - left > 600) {
-        const size = right - left + 1;
-        const rank = target - left + 1;
-        const log = Math.log(size);
-        const sample = 0.5 * Math.exp(2 * log / 3);
-        let deviation = 0.5 * Math.sqrt(log * sample * (size - sample) / size);
-        if (rank < Math.floor(size / 2)) deviation = -deviation;
-        select(Math.max(left, Math.trunc(target - rank * sample / size + deviation)),
-          Math.min(right, Math.trunc(target + (size - rank) * sample / size + deviation)), target);
-      }
-      let i = left;
-      let j = right;
-      swap(left, target);
-      const reversed = order(left, right) < 0;
-      if (reversed) swap(left, right);
-      const pivot = reversed ? left : right;
-      while (i < j) {
-        swap(i, j);
-        i += 1;
-        j -= 1;
-        while (i <= right && order(i, pivot) < 0) i += 1;
-        while (j >= left && order(pivot, j) < 0) j -= 1;
-      }
-      if (reversed) swap(left, j);
-      else { j += 1; swap(right, j); }
-      if (j <= target) left = j + 1;
-      if (target <= j) right = j - 1;
-    }
-  };
-  if (limit <= 0 || limit >= length) return indexes.sort(compare);
-  select(0, length - 1, limit - 1);
-  return [...indexes.slice(0, limit).sort(compare), ...indexes.slice(limit)];
 }
 
 function comparisonContainsNaN(value: unknown, type?: DataType): boolean {

@@ -59,5 +59,5 @@ export function decodeArrow(
   } catch (error) {
     throw new Error('Invalid ' + format + ' input: ' + (error instanceof Error ? error.message : String(error)));
   }
-  return rowsFromArrowTable(table, schema, settings);
+  return rowsFromArrowTable(table, schema, settings, isFile ? 'Arrow' : 'ArrowStream');
 }

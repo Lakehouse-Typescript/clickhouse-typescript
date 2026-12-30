@@ -2,7 +2,7 @@
 
 Run ClickHouse SQL over local files and MergeTree tables in Node.js. The TypeScript engine stores tables on disk and serves queries over HTTP or the ClickHouse Native TCP protocol.
 
-Node.js 22.15+ · [`clickhouse-typescript` on npm](https://www.npmjs.com/package/clickhouse-typescript) · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [`clickhouse-typescript` on npm](https://www.npmjs.com/package/clickhouse-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -35,5 +35,9 @@ curl --fail --show-error --data-binary \
 - [Create a MergeTree table](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/GUIDE.md#standalone-mergetree-tables) and inspect how rows are stored.
 - [Set query budgets](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/GUIDE.md#choose-a-budget-for-each-operation) for time, rows and bytes.
 - [Handle a streamed result](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/GUIDE.md#handle-an-execution-result) and process its final batch.
+
+## Command line
+
+Run `npm start -- --help` after building to check the server settings. Use `npm start -- --version` to identify the build. The [ledger example](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/ledger-search.md) passes a ClickHouse export to Doris and Lance for two different searches.
 
 [SQL and server guide](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/GUIDE.md) · [Third-party licenses](https://github.com/Lakehouse-Typescript/clickhouse-typescript/blob/main/GUIDE.md#third-party-code)

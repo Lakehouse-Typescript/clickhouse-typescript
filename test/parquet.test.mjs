@@ -11,7 +11,7 @@ import { readParquetLayout } from 'parquet-typescript';
 import { parquetFooter } from 'parquet-typescript/internal';
 import { readTable } from '../dist/protocol/parquet-read.js';
 import { writeTable } from '../dist/protocol/parquet-write.js';
-import { decodeParquet } from '../dist/protocol/parquet.js';
+import { decodeParquet, encodeParquet } from '../dist/protocol/parquet.js';
 import { encodeRowBinaryValue } from '../dist/protocol/row-binary.js';
 import { DynamicValue } from '../dist/storage/types.js';
 import { columnarTableSchema } from '../dist/protocol/columnar-schema.js';
@@ -140,6 +140,24 @@ test('Parquet fills nested nulls and rejects invalid files', async () => {
     await assert.rejects(() => request('INSERT INTO target FORMAT Parquet', Buffer.from('not a parquet file')));
     await assert.rejects(() => request('INSERT INTO target FORMAT Parquet', Buffer.alloc(0)));
   });
+});
+
+test('Parquet preserves nested maps, duplicate keys and empty entries across row groups', async () => {
+  const columns = ['tuples', 'arrays', 'maps', 'nested'];
+  const columnTypes = ['Map(UInt8, Tuple(UInt8, String))', 'Map(String, Array(Nullable(Int32)))',
+    'Array(Map(String, Nullable(Int32)))', 'Map(String, Map(String, UInt8))'];
+  const rows = [
+    {
+      tuples: [[2, [3, 'x']], [2, [4, 'y']]], arrays: [['a', [3, null]], ['a', []]],
+      maps: [[['b', 2], ['b', null]], []], nested: [['x', [['y', 1], ['y', 2]]]],
+    },
+    { tuples: [], arrays: [], maps: [], nested: [] },
+    { tuples: [[1, [0, '']]], arrays: [['c', [1]]], maps: [[['d', -7]]], nested: [['z', []]] },
+  ];
+  const file = encodeParquet({ columns, columnTypes, rows, outputSettings: { parquet: { rowGroupSize: 2 } } });
+  assert.deepEqual(await decodeParquet(file, { columns, columnTypes }), rows);
+  assert.deepEqual(await decodeParquet(file, { columns: ['nested'], columnTypes: [columnTypes[3]] }),
+    rows.map(({ nested }) => ({ nested })));
 });
 
 test('Parquet converts numeric columns to the target types', async () => {

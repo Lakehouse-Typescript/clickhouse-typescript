@@ -16,16 +16,36 @@ function decimalCoefficient(value: unknown): bigint {
   return result;
 }
 
-function pairs(value: unknown): [unknown, unknown][] {
-  if (value instanceof Map) { return Array.from(value); }
-  if (Array.isArray(value)) { return value as [unknown, unknown][]; }
-  // The column decoder retains alternating keys and values before map materialization.
-  if (value && typeof value === 'object' && 'pairs' in value && Array.isArray(value.pairs)) {
-    const data = value.pairs;
-    if (data.length % 2 !== 0) { throw new Error('Incomplete Parquet map entry'); }
-    return Array.from({ length: data.length / 2 }, (_, i) => [data[2 * i], data[2 * i + 1]]);
-  }
-  throw new Error('Invalid Parquet map');
+function mapDecoder(group: string, key: Plan, value: Plan): Plan['decode'] {
+  const pair = (k: unknown, v: unknown) => {
+    if (k == null || v === undefined || v === null && !value.field.nullable) {
+      throw new Error('Incomplete Parquet map entry');
+    }
+    return [key.decode(k), value.decode(v)];
+  };
+  const entry = (item: unknown) => {
+    if (Array.isArray(item)) { return pair(item[0], item[1]); }
+    if (!item || typeof item !== 'object') { throw new Error('Invalid Parquet map entry'); }
+    const row = item as Record<string, unknown>;
+    return pair(row[key.field.name], row[value.field.name]);
+  };
+  return data => {
+    if (data instanceof Map) { return Array.from(data, entry); }
+    if (Array.isArray(data)) { return data.map(entry); }
+    if (!data || typeof data !== 'object') { throw new Error('Invalid Parquet map'); }
+
+    // Nested maps use a repeated group of records. Keep entry order and duplicate keys.
+    const record = data as Record<string, unknown>;
+    const entries = record[group];
+    if (Array.isArray(entries) && (group !== 'pairs' || !entries.length || Object.hasOwn(entries[0], key.field.name))) {
+      return entries.map(entry);
+    }
+    // Primitive columns can instead supply alternating keys and values.
+    const flat = record.pairs;
+    if (!Array.isArray(flat)) { throw new Error('Invalid Parquet map'); }
+    if (flat.length % 2 !== 0) { throw new Error('Incomplete Parquet map entry'); }
+    return Array.from({ length: flat.length / 2 }, (_, i) => pair(flat[2 * i], flat[2 * i + 1]));
+  };
 }
 
 const identity = (value: unknown) => value;
@@ -49,8 +69,9 @@ function column(node: Node, hint?: arrow.Field): Plan {
     return field({ kind: 'list', child: item.field }, value => (value as unknown[]).map(item.decode));
   }
   if (annotation === 'MAP') {
-    const [key, value] = children[0]?.children ?? [];
-    if (!key || !value) { throw new Error('Invalid Parquet map'); }
+    const group = children[0];
+    const [key, value] = group?.children ?? [];
+    if (!group || !key || !value) { throw new Error('Invalid Parquet map'); }
     const entry = original?.kind === 'map' ? original.child.type : undefined;
     const hints = typeof entry === 'object' && entry.kind === 'struct' ? entry.fields : [];
     const k = column(key, hints[0]);
@@ -58,7 +79,7 @@ function column(node: Node, hint?: arrow.Field): Plan {
     return field({
       kind: 'map', keysSorted: false,
       child: arrow.field('entries', arrow.struct([k.field, v.field]), false),
-    }, data => pairs(data).map(([key, value]) => [k.decode(key), v.decode(value)]));
+    }, mapDecoder(group.element.name, k, v));
   }
   if (type === undefined) {
     const fields = children.map(child => column(child, original?.kind === 'struct' ?

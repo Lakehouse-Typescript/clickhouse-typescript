@@ -2048,6 +2048,26 @@ Use `countIf`, `sumIf` and `avgIf` to filter contributions inside each frame.
 For example, `sumIf(cents, paid) OVER (ORDER BY id ROWS 2 PRECEDING)` adds
 the paid amounts among the current row and the previous two rows. Unpaid
 rows still occupy their positions in the frame.
+
+To find the largest paid order and count distinct paying customers in the
+last 100 orders, use the same frame for both aggregates. Include a unique
+order key so that orders with the same timestamp have a consistent order.
+
+```sql
+SELECT order_id,
+       argMaxIf(order_id, cents, paid) OVER recent AS largest_paid_order_id,
+       uniqExactIf(customer_id, paid) OVER recent AS paying_customers
+FROM orders
+WINDOW recent AS (ORDER BY created_at, order_id ROWS 99 PRECEDING);
+```
+
+For supported types, `minIf`, `maxIf`, `argMinIf`, `argMaxIf`, `any`, `anyLast`,
+`anyIf`, `anyLastIf`, `uniqExact` and `uniqExactIf` reuse work as the frame
+moves forward. Each input expression runs over the whole partition, so an
+error can surface even for a row outside the frame. After building, run
+`node scripts/benchmark-windows.mjs 4096 1024` to check sampled results and
+time five runs over 4,096 rows with a 1,024-row window after two warmups.
+
 The default frame is peer aware: `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`.
 `first_value` and `last_value` skip `NULL` values by default and accept
 `RESPECT NULLS` to include them.

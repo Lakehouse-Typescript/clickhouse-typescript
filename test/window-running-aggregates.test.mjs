@@ -141,6 +141,84 @@ test('conditional windows check argument types and evaluate inputs even on rejec
   });
 });
 
+test('sliding windows keep the first equal key and skip missing arguments without shifting the frame', async () => {
+  await withEngine(async (engine) => {
+    const { rows, columnTypes } = await engine.execute(
+      'SELECT minIf(k,c) OVER w AS lo,maxIf(k,c) OVER w AS hi,' +
+      'argMinIf(x,k,c) OVER w AS amin,argMaxIf(x,k,c) OVER w AS amax,' +
+      'anyIf(x,c) OVER w AS first,anyLastIf(x,c) OVER w AS last,' +
+      'uniqExactIf(x,c) OVER w AS users,uniqExact(x,k) OVER w AS pairs ' +
+      "FROM values('i UInt8,x Nullable(String),k Nullable(Int32),c Nullable(UInt8)'," +
+      "(0,'a',7,1),(1,NULL,9,1),(2,'b',7,1),(3,'c',2,2),(4,'d',0,NULL),(5,'e',NULL,1),(6,'b',7,1),(7,'f',1,0)) " +
+      'WINDOW w AS (ORDER BY i ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING) ORDER BY i',
+    );
+    assert.deepEqual(columnTypes, ['Nullable(Int32)', 'Nullable(Int32)', 'Nullable(String)', 'Nullable(String)',
+      'Nullable(String)', 'Nullable(String)', 'UInt64', 'UInt64']);
+    assert.deepEqual(rows.map(Object.values), [
+      [null, null, null, null, null, null, 0n, 0n],
+      [7, 7, 'a', 'a', 'a', 'a', 1n, 1n],
+      [7, 9, 'a', 'a', 'a', 'a', 1n, 1n],
+      [7, 9, 'a', 'a', 'a', 'b', 2n, 2n],
+      [2, 9, 'c', 'b', 'b', 'c', 2n, 2n],
+      [2, 7, 'c', 'b', 'b', 'c', 2n, 3n],
+      [2, 2, 'c', 'c', 'c', 'e', 2n, 2n],
+      [7, 7, 'b', 'b', 'e', 'b', 2n, 2n],
+    ]);
+  });
+});
+
+test('selection and distinct windows read inputs once and handle gaps, repeats and backward jumps', () => {
+  const x = { kind: 'identifier', name: 'x' };
+  const k = { kind: 'identifier', name: 'k' };
+  const c = { kind: 'identifier', name: 'c' };
+  const columns = new Map([[x, [4, 4, 3, 5, 6, 9, 8]], [k, [2, 1, 1, 3, 0, 7, 6]], [c, [1, 1, 1, 0, null, 1, 1]]]);
+  const context = { typeOf: (expr) => expr === c ? 'Nullable(UInt8)' : 'UInt32', defaultValue: () => 0 };
+  const bounds = [[0, 2], [1, 3], [1, 3], [2, 4], [3, 4], [5, 6], [7, 6], [0, 1]];
+  for (const [name, args, expected] of [
+    ['minif', [x, c], [3, 3, 3, 3, 0, 8, 0, 4]],
+    ['maxif', [x, c], [4, 4, 4, 3, 0, 9, 0, 4]],
+    ['argminif', [x, k, c], [4, 4, 4, 3, 0, 8, 0, 4]],
+    ['argmaxif', [x, k, c], [4, 4, 4, 3, 0, 9, 0, 4]],
+    ['any', [x], [4, 4, 4, 3, 5, 9, 0, 4]],
+    ['anylast', [x], [3, 5, 5, 6, 6, 8, 0, 4]],
+    ['anyif', [x, c], [4, 4, 4, 3, 0, 9, 0, 4]],
+    ['anylastif', [x, c], [3, 3, 3, 3, 0, 8, 0, 4]],
+    ['uniqexact', [x], [2n, 3n, 3n, 3n, 2n, 2n, 0n, 1n]],
+    ['uniqexactif', [x, c], [2n, 2n, 2n, 1n, 0n, 2n, 0n, 1n]],
+  ]) {
+    const read = [];
+    const frame = createFrameAggregate({ kind: 'windowFunction', name, arguments: args }, context, (expr) => {
+      read.push(expr);
+      return columns.get(expr);
+    });
+    assert.deepEqual(bounds.map(([start, end]) => frame(start, end)), expected, name);
+    assert.deepEqual(read, args, name);
+  }
+});
+
+test('rolling distinct counts preserve signed zeros and expire duplicate NaNs one at a time', async () => {
+  await withEngine(async (engine) => {
+    const { rows } = await engine.execute(
+      'SELECT uniqExact(x) OVER w AS n,count(DISTINCT x) OVER w AS d,uniqExactIf(x,number!=1) OVER w AS selected ' +
+      "FROM (SELECT number,arrayElement([toFloat64('0'),toFloat64('-0'),toFloat64('nan'),toFloat64('nan')," +
+      "toFloat64('0')],number+1) AS x FROM numbers(5)) WINDOW w AS (ORDER BY number ROWS 2 PRECEDING) ORDER BY number",
+    );
+    assert.deepEqual(rows.map(Object.values), [
+      [1n, 1n, 1n], [2n, 2n, 1n], [3n, 3n, 2n], [2n, 2n, 1n], [2n, 2n, 2n],
+    ]);
+  });
+});
+
+test('window arguments still raise errors on rows outside every frame', async () => {
+  await withEngine(async (engine) => {
+    for (const expression of ['minIf(intDiv(10,number),number>0)', 'argMaxIf(number,intDiv(10,number),number>0)',
+      'anyLast(intDiv(10,number))', 'uniqExactIf(intDiv(10,number),number>0)']) {
+      await assert.rejects(engine.execute('SELECT ' + expression +
+        ' OVER (ORDER BY number ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) FROM numbers(3)'), /Division by zero/, expression);
+    }
+  });
+});
+
 test('running aggregate values agree with ClickHouse', {
   skip: !process.env.CLICKHOUSE_REFERENCE_BINARY,
 }, async () => {
@@ -152,8 +230,16 @@ test('running aggregate values agree with ClickHouse', {
       'toString(countIf(x,number%3!=1) OVER (ORDER BY k)) AS selected,' +
       'toString(sumIf(x,number%3!=1) OVER (ORDER BY k)) AS subtotal,' +
       'toString(avgIf(d,number%3!=1) OVER (ORDER BY k)) AS mean,' +
+      'toString(minIf(x,number%4!=1) OVER w) AS selected_min,' +
+      'toString(maxIf(f,number%4!=1) OVER w) AS selected_max,' +
+      'toString(argMaxIf(s,x,number%4!=1) OVER w) AS latest,' +
+      'toString(argMinIf(s,x,number%4!=1) OVER w) AS earliest,' +
+      'toString(anyIf(s,number%4!=1) OVER w) AS first,' +
+      'toString(anyLastIf(s,number%4!=1) OVER w) AS last,' +
+      'toString(uniqExact(s,k) OVER w) AS pairs,toString(uniqExactIf(s,number%4!=1) OVER w) AS users,' +
       'toString(min(s) OVER (PARTITION BY p ORDER BY k)) AS lo,' +
-      'toString(max(s) OVER (PARTITION BY p ORDER BY k)) AS hi FROM ' + source + ' ORDER BY number';
+      'toString(max(s) OVER (PARTITION BY p ORDER BY k)) AS hi FROM ' + source +
+      ' WINDOW w AS (PARTITION BY p ORDER BY number DESC ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) ORDER BY number';
     const reference = spawnSync(process.env.CLICKHOUSE_REFERENCE_BINARY, [
       'local', '--max_threads', '2', '--query', sql + ' FORMAT JSONEachRow',
     ], { encoding: 'utf8', timeout: 60_000 });

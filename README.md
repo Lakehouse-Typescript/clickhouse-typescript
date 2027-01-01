@@ -6,7 +6,7 @@ Node.js 22.15+ · [`clickhouse-typescript` on npm](https://www.npmjs.com/package
 
 ## Quick start
 
-Open a terminal at the repository root and start the server.
+Sum the integers from 0 to 9 over HTTP, then request the first three rows as JSON. Start the server from the repository root in the first terminal.
 
 ```sh
 npm ci

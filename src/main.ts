@@ -21,7 +21,7 @@ if (option === undefined) {
 Start the ClickHouse HTTP and Native TCP servers.
 
   -h, --help  Show this help
-  --version   Print the package version
+  --version   Print the installed version
 
 Environment:
   CLICKHOUSE_DATA_DIR                          Storage directory (./data)

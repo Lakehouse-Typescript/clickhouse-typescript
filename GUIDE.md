@@ -1,6 +1,8 @@
 # ClickHouse SQL, storage and server guide
 
-[Quick start](README.md) · [Query settings](#query-settings) · [MergeTree](#standalone-mergetree-tables) · [Local files](#local-file-tables) · [Development](#development)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Features](FEATURES.md)
+
+[Query settings](#query-settings) · [MergeTree](#standalone-mergetree-tables) · [Local files](#local-file-tables) · [Development](#development)
 
 <details>
 <summary>Contents</summary>

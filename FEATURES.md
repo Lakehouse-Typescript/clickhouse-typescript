@@ -1,10 +1,10 @@
 # ClickHouse TypeScript features
 
-[Quick start](README.md#quick-start) · [clickhouse-typescript](README.md)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [CLI](README.md#command-line) · [Guide](GUIDE.md)
 
 ## Store analytical data
 
-- Create persistent MergeTree tables and query local files alongside them.
+- Store recurring data in MergeTree tables and query it alongside local files.
 - Manage users, roles and access to stored data.
 
 ## Run and inspect SQL

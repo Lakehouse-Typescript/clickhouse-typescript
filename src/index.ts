@@ -4,9 +4,15 @@ export {
   type ExecuteOptions,
   type ExternalTableInput,
   type NativeTableReference,
+  type CommandResult,
   type QueryResult,
+  type RowsResult,
+  type StreamedResult,
   type QuerySettingInput,
 } from './sql/engine.js';
+export type { Statement } from './sql/ast.js';
+export type { QueryControl, QueryOrigin } from './sql/query-control.js';
+export type { ResultStream } from './sql/result-stream.js';
 export { parseStatement } from './sql/parser.js';
 export {
   loadClickHouseConfiguration,

@@ -1,4 +1,4 @@
-import type { QueryResult } from './engine.js';
+import type { QueryResult, RowsResult } from './engine.js';
 import type { QueryControl } from './query-control.js';
 
 type Row = Readonly<Record<string, unknown>>;
@@ -13,7 +13,7 @@ export interface ResultStream {
   /** Whether results of a format can be written in parts. */
   accepts(format: string | undefined): boolean;
   /** Takes the next rows. The query goes on when there is room for more. */
-  write(part: QueryResult): Promise<void>;
+  write(part: RowsResult): Promise<void>;
 }
 
 /** The size of the blocks that ClickHouse sends. */
@@ -78,7 +78,7 @@ export interface StreamedQuery<Source extends Row> {
   /** Applies the filters that need the result of ARRAY JOIN. */
   accepts(row: Source): boolean;
   project(row: Source): Row;
-  result(rows: readonly Row[]): Promise<QueryResult>;
+  result(rows: readonly Row[]): Promise<RowsResult>;
 }
 
 /** Turns the rows that a query reads into parts of its result, one batch after the other. */

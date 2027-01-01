@@ -985,6 +985,8 @@ function applySelectQuerySettings(
   return settings;
 }
 
+function applyQueryOutputSettings(result: RowsResult, settings: QuerySettings): RowsResult;
+function applyQueryOutputSettings(result: QueryResult, settings: QuerySettings): QueryResult;
 function applyQueryOutputSettings(result: QueryResult, settings: QuerySettings): QueryResult {
   const csv = settings.get('output_format_csv_serialize_tuple_into_separate_columns');
   const decimal = settings.get('output_format_decimal_trailing_zeros');
@@ -1186,11 +1188,25 @@ export interface NativeTableReference {
   readonly table: string;
 }
 
-export type QueryResult = QueryResultFields & (
-  | { readonly kind: 'command'; readonly rowsStreamed?: never }
-  | { readonly kind: 'rows'; readonly rowsStreamed?: never }
-  | { readonly kind: 'streamed'; readonly rowsStreamed: number }
-);
+export type QueryResult = CommandResult | RowsResult | StreamedResult;
+
+export interface CommandResult extends QueryResultFields {
+  readonly kind: 'command';
+  readonly rowsAffected?: number;
+  readonly rowsStreamed?: never;
+}
+
+export interface RowsResult extends QueryResultFields {
+  readonly kind: 'rows';
+  readonly rowsAffected?: never;
+  readonly rowsStreamed?: never;
+}
+
+export interface StreamedResult extends QueryResultFields {
+  readonly kind: 'streamed';
+  readonly rowsAffected?: never;
+  readonly rowsStreamed: number;
+}
 
 interface QueryResultFields {
   readonly columns: readonly string[];
@@ -1220,8 +1236,8 @@ interface QueryResultFields {
     readonly arrow?: ArrowOutputSettings;
     readonly timeZone?: string;
   };
+  /** INSERT reports this count with both command results and RETURNING rows. */
   readonly rowsWritten?: number;
-  readonly rowsAffected?: number;
   readonly statistics?: {
     readonly rowsRead: number;
     readonly bytesRead: number;
@@ -7673,7 +7689,7 @@ export class ClickHouseEngine {
       });
     };
     const control = currentQuery();
-    const projectedResult = async (results: readonly Pick<EvaluatedResult, 'values'>[]): Promise<QueryResult> => {
+    const projectedResult = async (results: readonly Pick<EvaluatedResult, 'values'>[]): Promise<RowsResult> => {
       const columnValues = hasDuplicateNames ? results.map(projectedValues) : undefined;
       const rows: Record<string, unknown>[] = [];
       for (const [rowIndex, result] of results.entries()) {

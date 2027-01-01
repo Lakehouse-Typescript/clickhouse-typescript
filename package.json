@@ -1,6 +1,6 @@
 {
   "name": "clickhouse-typescript",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Run analytical SQL queries with a TypeScript implementation of the ClickHouse database engine.",
   "repository": {
     "type": "git",

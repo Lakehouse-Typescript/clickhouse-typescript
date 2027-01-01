@@ -218,7 +218,7 @@ queue. Each host processes its entries after reconnecting, and
 `system.distributed_ddl_queue` reports their status. The
 `distributed_ddl` configuration accepts `path`, `replicas_path`, `host_name`,
 `task_max_lifetime`, `max_tasks_in_queue`, and `cleanup_delay_period`.
-Configurations without Keeper dispatch DDL directly to the configured hosts.
+When Keeper is omitted, the server dispatches DDL directly to the configured hosts.
 `CREATE TABLE ... ENGINE = ... AS SELECT` creates a table with declared or
 inferred columns and inserts the SELECT result into it.
 `CREATE TEMPORARY TABLE` creates a session-scoped table with the `Memory` engine
@@ -304,7 +304,7 @@ SELECT toUUIDOrDefault('invalid', toUUID('550e8400-e29b-41d4-a716-446655440000')
 
 The accurate cast functions check numeric range and precision. They can also
 convert nested values, with `OrNull` and `OrDefault` providing a result when
-exact conversion is unavailable.
+a value falls outside the exact conversion range.
 
 `positiveModulo` and `pmod` return a nonnegative integer or decimal remainder.
 Their `OrNull` variants return NULL for invalid division. `moduloOrZero`
@@ -778,7 +778,7 @@ An `INNER ANY JOIN` returns one matching row per key. Set
 the order in which the right side is read. `FULL ANY JOIN` uses
 `any_join_distinct_right_table_keys = 1` to select the first matching right row
 for each left row and retain unmatched right rows. Set `join_default_strictness = 'ANY'` to use `ANY`
-for joins without an explicit strictness. The default is `ALL`.
+as the default join strictness. The initial setting is `ALL`.
 
 Set `union_default_mode = 'ALL'` or `'DISTINCT'` to choose how bare
 `UNION` combines rows. The default requires an explicit mode.
@@ -1033,7 +1033,7 @@ endpoint. A newly added replica starts with the parts that are current and goes
 on with the log from there. Entries that every replica has read are removed from
 the log. Active Keeper membership authorizes each part transfer.
 Keeper retains recent insert block fingerprints so retrying an accepted block
-returns success without writing it again, on any replica. The
+returns success on any replica while keeping a single copy of that block. The
 [rules for repeated inserts](#repeated-inserts) are the ones of ClickHouse.
 
 Each node loads a Keeper endpoint and table macros from its ClickHouse XML
@@ -1096,7 +1096,7 @@ default), for all of them (`2`), or for none (`0`). As in ClickHouse,
 the local replica only; add `ON CLUSTER` to change them everywhere.
 
 With `ON CLUSTER`, one server changes a replicated table and the others take the
-change from its log, while tables without replicas change on each server.
+change from its log, while unreplicated tables change on each server.
 `OPTIMIZE TABLE` of a replicated table takes `PARTITION`, `FINAL`, and
 `DEDUPLICATE [BY ...]`. It waits up to ten seconds while another replica merges
 or still catches up.
@@ -1174,7 +1174,7 @@ This builds one row per group, including groups with NULL keys.
 `GROUP BY` keys and aggregate inputs can also use numeric expressions with
 `+`, `-`, `*`, `/` and `%` on integer columns up to 64 bits, floating-point
 columns and numeric literals. For example, this query computes the revenue
-for each bucket without building a row for every sale.
+for each bucket directly from the columns.
 
 ```sql
 SELECT product_id % 16 AS bucket, sum(price * quantity) AS revenue
@@ -1814,8 +1814,8 @@ form supports finite-limit queries. Arguments can be constant numeric expression
 including `WITH` aliases and typed query parameters. `numbers_mt` uses the same
 range syntax, and `zeros` and `zeros_mt` generate a `UInt8` `zero` column.
 Numeric comparisons, `BETWEEN`, and `IN` can narrow generated ranges. A bounded
-filter such as `numbers() WHERE number BETWEEN 100 AND 105` can complete without
-a query `LIMIT`. Simple `count()`, `sum()`, `min()`, and `max()` queries calculate
+filter such as `numbers() WHERE number BETWEEN 100 AND 105` can supply
+its own stopping point, so `LIMIT` is optional. Simple `count()`, `sum()`, `min()`, and `max()` queries calculate
 proven ranges directly, including stepped and descending series.
 The zero generators accept an unsigned length. `zeros()` and `zeros(0)` both
 produce an unbounded stream that can be used with a finite `LIMIT`.
@@ -1874,7 +1874,7 @@ Parenthesized SQL row sources also support alias lists such as
 `AS people(id, name)`.
 
 `ARRAY JOIN` expands arrays in parallel by position. An alias names the expanded
-element while preserving the source array; without an alias, the source column
+element while preserving the source array. By default, the source column
 name refers to the expanded element. `LEFT ARRAY JOIN` keeps rows with empty
 arrays and supplies the element type's default value.
 
@@ -1883,8 +1883,8 @@ multi-parameter lambdas such as `(x, y) -> x + y`. `arrayMap` transforms array
 elements, `arrayFilter` keeps matching elements from its first array, and
 `arrayExists`, `arrayAll`, and `arrayCount` summarize predicate results. These
 functions accept multiple arrays of equal length and pair their elements by
-position. `arrayExists`, `arrayAll`, and `arrayCount` also accept one array
-without a lambda and use each element as the predicate value.
+position. `arrayExists`, `arrayAll`, and `arrayCount` also accept a single array
+argument and use each element as the predicate value.
 `arrayFold((acc, x) -> acc + x, [1, 2, 3], toUInt64(0))` carries an accumulator
 across the array. Multiple arrays can be supplied before the initial value.
 `arrayReduce('sum', [1, 2, 3])` applies an aggregate to array elements. Multiple
@@ -2164,7 +2164,7 @@ aggregate state signatures use the underlying value type.
 
 `groupConcat` joins values using an optional delimiter. Use
 `groupConcat(', ', 3)(value)` to limit the number of values, or
-`groupConcat(value, ', ')` for a delimiter without a limit.
+`groupConcat(value, ', ')` to join all values with a delimiter.
 `group_concat` and `string_agg` are aliases. The aggregate supports
 conditional aggregation and ClickHouse-compatible state merging.
 
@@ -2879,7 +2879,7 @@ compression header, with Zstandard frames by default and raw bytes for
 signed 32-bit day numbers, and `DateTime` values use 32-bit Unix seconds.
 `DateTime64` values use signed 64-bit ticks at the column's declared precision.
 `Time` uses signed 32-bit seconds, and `Time64` uses signed 64-bit ticks.
-Explicit timezones control text conversion. Types without a timezone use the
+Explicit timezones control text conversion. Types with an implicit timezone use the
 session timezone when set and the server timezone otherwise.
 Table metadata records each column's codec so inserts and part merges write
 granules consistently. Part metadata records the storage encoding version, so

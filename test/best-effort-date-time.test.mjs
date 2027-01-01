@@ -7,6 +7,13 @@ import test from 'node:test';
 import { ClickHouseEngine, MergeTreeStore } from '../dist/index.js';
 import { parseBestEffortDateTime } from '../dist/sql/best-effort-date-time.js';
 
+test('yearless timestamps use the most recent matching day across New Year', (t) => {
+  t.mock.method(Date, 'now', () => Date.UTC(2027, 0, 1, 12));
+  const parse = (input) => parseBestEffortDateTime(input, undefined, false, 'UTC');
+  assert.equal(parse('Dec 31 23:59:59'), Date.UTC(2026, 11, 31, 23, 59, 59) / 1000);
+  assert.equal(parse('Jan 1 00:00:00'), Date.UTC(2027, 0, 1) / 1000);
+});
+
 async function withEngine(run) {
   const root = await mkdtemp(join(tmpdir(), 'clickhouse-best-effort-'));
   try {

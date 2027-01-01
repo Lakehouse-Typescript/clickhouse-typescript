@@ -1,7 +1,13 @@
 import test from 'node:test';
 import { checkAnswers } from './helpers/answers.mjs';
 
-test('settings for times change what is read and written', () => checkAnswers([
+test('settings for times change what is read and written', (t) => {
+  // The zero-year input below falls back to the year of the recorded answer.
+  t.mock.method(Date, 'now', () => Date.UTC(2026, 11, 31, 12));
+  return checkAnswers(answers);
+});
+
+const answers = [
   ["SELECT toStartOfYear(toDate32('1950-05-05')), toStartOfQuarter(toDate32('1950-05-05')), toMonday(toDate32('1950-05-05')), toLastDayOfMonth(toDate32('1950-05-05')), toStartOfWeek(toDate32('1950-05-05')), toLastDayOfWeek(toDate32('1950-05-05')), toStartOfISOYear(toDate32('1950-05-05')) SETTINGS enable_extended_results_for_datetime_functions = 1", '1950-01-01 1950-04-01 1950-05-01 1950-05-31 1950-04-30 1950-05-06 1950-01-02'],
   ["SELECT toStartOfYear(toDateTime64('1950-05-05 10:20:30', 3)), toMonday(toDateTime64('1950-05-05 10:20:30', 3)), toStartOfDay(toDateTime64('1950-05-05 10:20:30', 3)), toStartOfHour(toDateTime64('1950-05-05 10:20:30', 3)), toStartOfMinute(toDateTime64('1950-05-05 10:20:30', 3)) SETTINGS enable_extended_results_for_datetime_functions = 1", '1950-01-01 1950-05-01 1950-05-05 00:00:00.000 1950-05-05 10:00:00.000 1950-05-05 10:20:00.000'],
   ["SELECT toStartOfDay(toDate32('1950-05-05')), toStartOfFiveMinutes(toDateTime64('1950-05-05 10:23:30', 3)), toStartOfTenMinutes(toDateTime64('1950-05-05 10:23:30', 3)), toStartOfFifteenMinutes(toDateTime64('1950-05-05 10:23:30', 3)), timeSlot(toDateTime64('1950-05-05 10:43:30', 3)) SETTINGS enable_extended_results_for_datetime_functions = 1", '1950-05-05 00:00:00.000 1950-05-05 10:20:00.000 1950-05-05 10:20:00.000 1950-05-05 10:15:00.000 1950-05-05 10:30:00.000'],
@@ -49,4 +55,4 @@ test('settings for times change what is read and written', () => checkAnswers([
   ["SELECT concat(toDateTime64('2026-01-01 00:00:00.120000', 6), 'x') SETTINGS date_time_64_output_format_cut_trailing_zeros_align_to_groups_of_thousands=1", '2026-01-01 00:00:00.120000x'],
   ["SELECT toString(toDateTime64('2026-01-01 00:00:00.000000', 6)), toString(toDateTime64('2026-01-01 00:00:00', 0)) SETTINGS date_time_64_output_format_cut_trailing_zeros_align_to_groups_of_thousands=1", '2026-01-01 00:00:00 2026-01-01 00:00:00'],
   ["SELECT toDateTime('2026-01-01 00:00:00') - INTERVAL 1 SECOND, toDateTime64('2026-01-01 00:00:00.5', 3), dateDiff('day', toDateTime(0), toDateTime(86400)) SETTINGS date_time_output_format='iso'", '2025-12-31T23:59:59Z 2026-01-01T00:00:00.500Z 1'],
-]));
+];

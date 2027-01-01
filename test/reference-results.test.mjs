@@ -10,7 +10,9 @@ import { ClickHouseEngine, closeHttpServer, createHttpServer, MergeTreeStore } f
 const directory = new URL('./fixtures/reference/', import.meta.url);
 
 for (const file of await readdir(directory)) {
-  test(`queries about ${file.slice(0, -5).replaceAll('-', ' ')} answer like ClickHouse`, async () => {
+  test(`queries about ${file.slice(0, -5).replaceAll('-', ' ')} answer like ClickHouse`, async (t) => {
+    // Yearless inputs use the query date. Replay them in the reference capture year.
+    t.mock.method(Date, 'now', () => Date.UTC(2026, 11, 31, 12));
     const expected = JSON.parse(await readFile(new URL(file, directory), 'utf8'));
     const root = await mkdtemp(join(tmpdir(), 'clickhouse-reference-'));
     const store = new MergeTreeStore(root);

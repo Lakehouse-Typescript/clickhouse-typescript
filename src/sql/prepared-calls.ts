@@ -36,6 +36,8 @@ export interface CallSite {
   readonly args: readonly Expression[];
   /** Undefined: the type of the argument is not known. */
   readonly types: readonly (DataType | undefined)[];
+  readonly sourceType: DataType | undefined;
+  readonly constants: readonly boolean[];
   readonly hasParameters: boolean;
   isConstant(argument: Expression): boolean;
   /** The value of a constant argument. */
@@ -45,15 +47,17 @@ export interface CallSite {
   /** The text that toString gives, which some settings change. */
   convertedText(value: unknown, type: DataType): Buffer;
   /** The type that is hashed, and the bytes of the intervals in a value. */
-  hashedType(argument: Expression, type: DataType | undefined): DataType | undefined;
+  readonly hashedTypes: readonly (DataType | undefined)[];
   intervalBytes(value: unknown, type: DataType | undefined): unknown;
-  checkConcat(): void;
+  concatType(): DataType | undefined;
 }
 
 interface CallFamily {
   handles(name: string): boolean;
+  /** Type inference and row preparation use the same argument checks. */
+  result(call: CallSite): DataType | undefined;
   /** Undefined: another function calculates this call. */
-  prepare(call: CallSite): PreparedCall | undefined;
+  prepare(call: CallSite, result: DataType | undefined): PreparedCall | undefined;
 }
 
 function knownTypes({ name, types }: CallSite): readonly DataType[] {
@@ -68,8 +72,8 @@ function isNullLiteral(argument: Expression | undefined): boolean {
 const FAMILIES: readonly CallFamily[] = [
   {
     handles: isBitFunction,
-    prepare(call) {
-      const result = bitFunctionType(call.name, call.types, call.hasParameters);
+    result: (call) => bitFunctionType(call.name, call.types, call.hasParameters),
+    prepare(call, result) {
       const types = knownTypes(call);
       if (result === undefined) throw new Error(`${call.name} cannot infer its argument types`);
       return (values) => evaluateBitFunction(call.name, values, types, result);
@@ -77,20 +81,22 @@ const FAMILIES: readonly CallFamily[] = [
   },
   {
     handles: isIpFunction,
-    prepare(call) {
-      ipFunctionType(call.name, call.types, call.hasParameters);
-      if (call.name === 'cutipv6' && !call.args.slice(1).every((argument) => call.isConstant(argument))) {
+    result(call) {
+      if (call.name === 'cutipv6' && call.args.slice(1).some((argument) => !call.isConstant(argument))) {
         throw new Error('cutIPv6 tail lengths must be constant');
       }
+      return ipFunctionType(call.name, call.types, call.hasParameters);
+    },
+    prepare(call) {
       const types = knownTypes(call);
       return (values) => evaluateIpFunction(call.name, values, types);
     },
   },
   {
     handles: isStringPatternFunction,
+    result: (call) => stringPatternFunctionType(call.name, call.types, call.hasParameters),
     prepare(call) {
       const { name, args } = call;
-      stringPatternFunctionType(name, call.types, call.hasParameters);
       const constant = name === 'extract' || name === 'extractall' ? 1 : name === 'splitbyregexp' ? 0 : undefined;
       if (constant !== undefined && !call.isConstant(args[constant]!)) {
         throw new Error(`${name} requires a constant regular expression`);
@@ -104,67 +110,67 @@ const FAMILIES: readonly CallFamily[] = [
   },
   {
     handles: isStringSlicingFunction,
+    result: (call) => stringSlicingFunctionType(call.name, call.types, call.constants, call.hasParameters),
     prepare(call) {
-      const constants = call.args.map((argument) => call.isConstant(argument));
-      stringSlicingFunctionType(call.name, call.types, constants, call.hasParameters);
+      const constants = call.constants;
       const types = knownTypes(call);
       return (values) => evaluateStringSlicingFunction(call.name, values, types, constants);
     },
   },
   {
     handles: isStringPaddingFunction,
+    result: (call) => stringPaddingFunctionType(call.name, call.types, call.constants, call.hasParameters),
     prepare(call) {
-      stringPaddingFunctionType(call.name, call.types, call.args.map((argument) => call.isConstant(argument)), call.hasParameters);
       knownTypes(call);
       return (values) => evaluateStringPaddingFunction(call.name, values);
     },
   },
   {
     handles: isStringTranslateFunction,
+    result: (call) => stringTranslateFunctionType(call.name, call.types, call.constants, call.hasParameters),
     prepare(call) {
-      stringTranslateFunctionType(call.name, call.types, call.args.map((argument) => call.isConstant(argument)), call.hasParameters);
       const types = knownTypes(call);
       return (values) => evaluateStringTranslateFunction(call.name, values, types);
     },
   },
   {
     handles: isStringOverlayFunction,
+    result: (call) => stringOverlayFunctionType(call.name, call.types, call.constants, call.hasParameters),
     prepare(call) {
-      stringOverlayFunctionType(call.name, call.types, call.args.map((argument) => call.isConstant(argument)), call.hasParameters);
       knownTypes(call);
       return (values) => evaluateStringOverlayFunction(call.name, values);
     },
   },
   {
     handles: isStringRepeatFunction,
+    result: (call) => stringRepeatFunctionType(call.name, call.types, call.constants, call.hasParameters),
     prepare(call) {
-      stringRepeatFunctionType(call.name, call.types, call.args.map((argument) => call.isConstant(argument)), call.hasParameters);
       const types = knownTypes(call);
       return (values) => evaluateStringRepeatFunction(call.name, values, types);
     },
   },
   {
     handles: isStringCompareFunction,
+    result: (call) => stringCompareFunctionType(call.name, call.types, call.constants, call.hasParameters),
     prepare(call) {
-      stringCompareFunctionType(call.name, call.types, call.args.map((argument) => call.isConstant(argument)), call.hasParameters);
       return evaluateStringCompareFunction;
     },
   },
   {
     handles: isStringCapitalizationFunction,
+    result: (call) => stringCapitalizationFunctionType(call.name, call.types, call.hasParameters),
     prepare(call) {
-      stringCapitalizationFunctionType(call.name, call.types, call.hasParameters);
       const [type] = knownTypes(call);
       return (values) => evaluateStringCapitalizationFunction(call.name, values[0], type!);
     },
   },
   {
     handles: isStringConcatFunction,
+    result: (call) => call.concatType(),
     prepare(call) {
-      call.checkConcat();
       if (stringConcatMode(call.name, call.types) !== 'text' && !call.types.includes('Nullable(Nothing)')) return undefined;
       const types = knownTypes(call);
-      const constants = call.args.map((argument) => call.isConstant(argument));
+      const constants = call.constants;
       // One argument is only converted.
       const text = types.length === 1 ? call.convertedText : call.text;
       return (values) => evaluateStringConcat(call.name, values, types, constants, text);
@@ -172,32 +178,32 @@ const FAMILIES: readonly CallFamily[] = [
   },
   {
     handles: isStringFormatFunction,
+    result: (call) => stringFormatFunctionType(call.types, call.constants, call.hasParameters),
     prepare(call) {
-      stringFormatFunctionType(call.types, call.args.map((argument) => call.isConstant(argument)), call.hasParameters);
       const types = knownTypes(call);
       return (values) => evaluateStringFormat(values, types, call.text);
     },
   },
   {
     handles: (name) => name === 'printf',
+    result: (call) => stringPrintfFunctionType(call.types, call.constants, call.hasParameters),
     prepare(call) {
-      stringPrintfFunctionType(call.types, call.args.map((argument) => call.isConstant(argument)), call.hasParameters);
       const types = knownTypes(call);
       return (values) => evaluateStringPrintf(values, types);
     },
   },
   {
     handles: isStringValidityFunction,
+    result: (call) => stringValidityFunctionType(call.name, call.types, call.hasParameters),
     prepare(call) {
-      stringValidityFunctionType(call.name, call.types, call.hasParameters);
       const [type] = knownTypes(call);
       return (values) => evaluateStringValidityFunction(call.name, values[0], type!);
     },
   },
   {
     handles: isStringCountingFunction,
+    result: (call) => stringCountingFunctionType(call.name, call.types, call.constants, call.hasParameters),
     prepare(call) {
-      stringCountingFunctionType(call.name, call.types, call.args.map((argument) => call.isConstant(argument)), call.hasParameters);
       const types = knownTypes(call);
       const stopAtEmptyMatch = call.isEnabled('count_matches_stop_at_empty_match');
       return (values) => evaluateStringCountingFunction(call.name, values, types, stopAtEmptyMatch);
@@ -205,27 +211,29 @@ const FAMILIES: readonly CallFamily[] = [
   },
   {
     handles: isStringDistanceFunction,
+    result: (call) => stringDistanceFunctionType(call.name, call.types, call.constants, call.hasParameters),
     prepare(call) {
-      const constants = call.args.map((argument) => call.isConstant(argument));
-      stringDistanceFunctionType(call.name, call.types, constants, call.hasParameters);
+      const constants = call.constants;
       return (values) => evaluateStringDistanceFunction(call.name, values, constants);
     },
   },
   {
     handles: isStringShingleHash,
-    prepare(call) {
-      const constants = call.args.map((argument) => call.isConstant(argument));
+    result(call) {
+      const constants = call.constants;
       const options = call.args.map((argument, index) =>
         index === 0 || !constants[index] || call.types.includes('Nullable(Nothing)') ? undefined : call.constant(argument));
-      stringShingleHashType(call.name, call.types, constants, options, call.hasParameters);
+      return stringShingleHashType(call.name, call.types, constants, options, call.hasParameters);
+    },
+    prepare(call) {
       return (values) => evaluateStringShingleHash(call.name, values);
     },
   },
   {
     handles: isHashFunction,
+    result: (call) => hashFunctionType(call.name, call.hashedTypes, call.constants, call.hasParameters),
     prepare(call) {
-      const types = call.args.map((argument, index) => call.hashedType(argument, call.types[index]));
-      hashFunctionType(call.name, types, call.args.map((argument) => call.isConstant(argument)), call.hasParameters);
+      const types = call.hashedTypes;
       if (!call.types.some((type) => type?.includes('Interval'))) return (values) => evaluateHashFunction(call.name, values, types);
       return (values) => evaluateHashFunction(call.name, values.map((value, index) =>
         call.intervalBytes(value, call.types[index])), types);
@@ -233,21 +241,24 @@ const FAMILIES: readonly CallFamily[] = [
   },
   {
     handles: isReinterpretFunction,
-    prepare(call) {
+    result(call) {
       const [argument, target] = call.args;
+      const source = call.sourceType;
       const name = target === undefined || !call.isConstant(target) ? undefined : call.constant(target);
-      const result = reinterpretFunctionType(call.name, call.types[0], isNullLiteral(argument), call.args.length,
+      return reinterpretFunctionType(call.name, source, isNullLiteral(argument), call.args.length,
         typeof name === 'string' ? name : undefined, call.hasParameters);
-      if (argument === undefined) throw new Error(`${call.name} expects an argument`);
-      return (values) => evaluateReinterpretation(values[0], call.types[0], result);
+    },
+    prepare(call, result) {
+      const type = call.types[0];
+      return (values) => evaluateReinterpretation(values[0], type, result);
     },
   },
   {
     handles: isEncodingFunction,
+    result: (call) => encodingFunctionType(call.name, call.sourceType, isNullLiteral(call.args[0]), call.args.length, call.hasParameters),
     prepare(call) {
-      encodingFunctionType(call.name, call.types[0], isNullLiteral(call.args[0]), call.args.length, call.hasParameters);
-      if (call.args.length === 0) throw new Error(`${call.name} expects one argument`);
-      return (values) => evaluateEncodingFunction(call.name, values[0], call.types[0]);
+      const type = call.types[0];
+      return (values) => evaluateEncodingFunction(call.name, values[0], type);
     },
   },
 ];
@@ -267,10 +278,15 @@ export function isPreparedFunction(name: string): boolean {
   return familyOf(name) !== undefined;
 }
 
+export function preparedCallType(call: CallSite): DataType | undefined {
+  return familyOf(call.name)?.result(call);
+}
+
 /**
  * Checks a call once and returns what calculates it for each row. Undefined for a function that no family here handles.
  * Throws the error of the call when its arguments are wrong.
  */
 export function prepareCall(call: CallSite): PreparedCall | undefined {
-  return familyOf(call.name)?.prepare(call);
+  const family = familyOf(call.name);
+  return family?.prepare(call, family.result(call));
 }

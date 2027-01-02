@@ -1,3 +1,4 @@
+import { ARRAY_TRANSFORMS } from './array-transforms.js';
 import { ClickHouseError } from '../../error-definitions.js';
 import { arrayElementDataType, isArrayDataType, type DataType } from '../../storage/types.js';
 import { identityKey } from '../../storage/value-identity.js';
@@ -136,6 +137,7 @@ function enumerateRanked(name: string, dense: boolean): ScalarFunction {
 }
 
 export const ARRAY_FUNCTIONS: readonly ScalarFunction[] = [
+  ...ARRAY_TRANSFORMS,
   enumerate('arrayEnumerateUniq', false),
   enumerate('arrayEnumerateDense', true),
   enumerateRanked('arrayEnumerateUniqRanked', false),

@@ -52,6 +52,9 @@ export interface FunctionContext {
   shared<T>(key: string, create: () => T): T;
   /** The least common supertype, or `undefined` when there is none. */
   commonType(types: readonly DataType[]): DataType | undefined;
+  /** A shared element type for arrays, with the array rules for NULL and incompatible types. */
+  commonElementType(left: DataType, right: DataType): DataType | undefined;
+  elementConverter(from: DataType, to: DataType): (value: unknown) => unknown;
   /** Prepares an expression over named columns. Aggregate functions in it see all the given rows. */
   expression(expression: Expression, columns: ReadonlyMap<string, DataType>): PreparedExpression;
   /** Prepares a writer that turns one row into the text of an output format. */

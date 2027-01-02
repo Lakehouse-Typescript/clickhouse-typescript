@@ -20,6 +20,22 @@ async function withEngine(run) {
   }
 }
 
+test('prepared functions agree on types and validate calls even for empty input', async () => {
+  await withEngine(async (engine) => {
+    const query = 'SELECT left(toString(number + 10), 1) AS prefix, hex(toString(number)) AS encoded, ' +
+      'bitAnd(number, 1) AS low, reinterpretAsUInt8(toString(number)) AS byte FROM numbers(2)';
+    const description = await engine.execute(`DESCRIBE TABLE (${query})`);
+    assert.deepEqual(description.rows.map(({ type }) => type), ['String', 'String', 'UInt64', 'UInt8']);
+    assert.deepEqual((await engine.execute(query)).rows, [
+      { prefix: '1', encoded: '30', low: 0n, byte: 48 },
+      { prefix: '1', encoded: '31', low: 1n, byte: 49 },
+    ]);
+    for (const count of [0, 2]) {
+      await assert.rejects(engine.execute(`SELECT left(42, 1) FROM numbers(${count})`), /left expects a String/);
+    }
+  });
+});
+
 test('Base64 and Unicode normalization preserve bytes and handle invalid input', async () => {
   await withEngine(async (engine) => {
     const result = await engine.execute(

@@ -46,6 +46,8 @@ test('arrayRemoveAt supports positive and negative indexes with bounds checks', 
     assert.deepEqual(result.rows[0], {
       second: [1,3,4], last: [1,2,3], outside: [1,2,3,4], negative_outside: [1,2,3,4], empty_array: [],
     });
+    const missing = await engine.execute('SELECT arrayRemoveAt(NULL,1) AS v, toTypeName(arrayRemoveAt(NULL,1)) AS t');
+    assert.deepEqual(missing.rows, [{ v: null, t: 'Nullable(Nothing)' }]);
     await assert.rejects(engine.execute('SELECT arrayRemoveAt([1,2,3],0)'), /1-based/);
     await assert.rejects(engine.execute('SELECT arrayRemoveAt([1,2,3],CAST(1 AS Nullable(Int64)))'), /non-nullable/);
   });

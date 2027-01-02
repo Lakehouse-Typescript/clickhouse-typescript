@@ -72,6 +72,25 @@ test('array transform functions validate counts and shift defaults', async () =>
   });
 });
 
+test('prepared array transforms reuse types while counts and defaults change per row', async () => {
+  await withEngine(async (engine) => {
+    const { rows } = await engine.execute(
+      'SELECT arrayRotateRight([1,2,3],toInt64(number)-1) AS rotated, ' +
+      'arrayShiftLeft([1,2],number,toUInt8(number+4)) AS shifted, ' +
+      'arrayResize([1],number+1,NULL) AS resized, ' +
+      'arrayRemoveAt([1,2,3],number+1) AS removed FROM numbers(3)',
+    );
+    assert.deepEqual(rows, [
+      { rotated: [2,3,1], shifted: [1,2], resized: [1], removed: [2,3] },
+      { rotated: [1,2,3], shifted: [2,5], resized: [1,null], removed: [1,3] },
+      { rotated: [3,1,2], shifted: [6,6], resized: [1,null,null], removed: [1,2] },
+    ]);
+    const result = await engine.execute('SELECT toTypeName(arrayShiftLeft([],1)) AS type');
+    assert.equal(result.rows[0].type, 'Array(Nothing)');
+    await assert.rejects(engine.execute('SELECT arrayShiftLeft([],1)'), /cannot fill an Array/);
+  });
+});
+
 test('array rotations, shifts, and resizing match ClickHouse values and types', { skip: !binary }, async () => {
   const expressions = [
     'arrayRotateLeft([1,2,3,4,5],7)',

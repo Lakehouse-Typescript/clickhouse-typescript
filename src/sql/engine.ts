@@ -1,3 +1,4 @@
+import { arrayTransformCount, checkArrayResizeAllocation, isArrayTransformCountType } from './array-size.js';
 import {
   checkQuantileParameters, nonConstantArgument, nonConstantParameter, nonConstantTimeZone, numericParameter, quantileLevel,
   withoutParameters, wrongIntervalSize, wrongParameterCount,
@@ -157,29 +158,10 @@ import {
 import { windowOnlyError } from '../storage/aggregates/registry.js';
 import { expandSqlFunctions, SqlFunctionStore, sqlFunctionCatalogRows, substituteSqlFunction } from './sql-functions.js';
 import { randomFunctionType, randomFunctionValue, type RandomFunctionState } from './random-functions.js';
-import { encodingFunctionType, isEncodingFunction } from './encoding-functions.js';
-import { isStringPatternFunction, stringPatternFunctionType } from './string-pattern-functions.js';
-import { isStringSlicingFunction, stringSlicingFunctionType } from './string-slicing-functions.js';
-import { isStringCountingFunction, stringCountingFunctionType } from './string-count-functions.js';
-import { isStringPaddingFunction, stringPaddingFunctionType } from './string-padding-functions.js';
-import { isStringTranslateFunction, stringTranslateFunctionType } from './string-translate-functions.js';
-import { isStringOverlayFunction, stringOverlayFunctionType } from './string-overlay-functions.js';
-import { isStringRepeatFunction, stringRepeatFunctionType } from './string-repeat-functions.js';
-import { isStringCompareFunction, stringCompareFunctionType } from './string-compare-functions.js';
-import { isStringCapitalizationFunction, stringCapitalizationFunctionType } from './string-capitalization-functions.js';
 import { isStringConcatFunction, stringConcatFunctionType, stringConcatMode } from './string-concat-functions.js';
-import { isStringFormatFunction, stringFormatFunctionType } from './string-format-functions.js';
-import { stringPrintfFunctionType } from './string-printf-functions.js';
-import { isStringValidityFunction, stringValidityFunctionType } from './string-validity-functions.js';
 import { evaluateStringBoundarySearch, isStringBoundarySearch, stringBoundarySearchType } from './string-boundary-search.js';
-import { isStringDistanceFunction, stringDistanceFunctionType } from './string-distance-functions.js';
-import { isStringShingleHash, stringShingleHashType } from './string-shingle-hash.js';
-import { ipFunctionType, isIpFunction } from './ip-functions.js';
-import { bitFunctionType, isBitFunction } from './bit-functions.js';
-import { isPreparedFunction, prepareCall, type PreparedCall } from './prepared-calls.js';
+import { isPreparedFunction, prepareCall, preparedCallType, type CallSite, type PreparedCall } from './prepared-calls.js';
 import { isVectorFunction, vectorFunctionResult, vectorFunctionUsesPower, type VectorArithmetic } from './vector-functions.js';
-import { isReinterpretFunction, reinterpretFunctionType } from './reinterpret-functions.js';
-import { hashFunctionType, isHashFunction } from './hash-functions.js';
 import { evaluateTimeZoneFunction, isTimeZoneFunction, timeZoneFunctionType } from './timezone-functions.js';
 import { timeZoneNames } from '../storage/timezone-data.js';
 import { sessionTimeZone, withSessionTimeZone } from '../storage/timezone-context.js';
@@ -21008,12 +20990,6 @@ function validateOperatorFunction(expression: Expression, columns: ReadonlyMap<s
   }
 }
 
-function reinterpretTypeName(expression: Expression | undefined, columnTypes: ReadonlyMap<string, DataType>): string | undefined {
-  if (expression === undefined || !isConstantWindowArgument(expression)) return undefined;
-  const value = evaluate(expression, {}, [], columnTypes);
-  return typeof value === 'string' ? value : undefined;
-}
-
 function hashArgumentTypes(args: readonly Expression[], columnTypes: ReadonlyMap<string, DataType>): readonly (DataType | undefined)[] {
   const types = args.map((argument) => argument.kind === 'literal' && argument.value === null
     ? 'Nullable(Nothing)' : inferExpressionType(argument, columnTypes));
@@ -21432,7 +21408,7 @@ const COMMON_FUNCTIONS: ReadonlySet<string> = new Set([
   'arraylast', 'arraylastindex', 'arraylastornull', 'arrayfill', 'arrayreversefill', 'arraysplit', 'arrayreversesplit',
   'arraysum', 'arrayavg', 'arraymin', 'arraymax', 'arrayproduct', 'arraycumsum', 'arraydifference', 'arraycompact',
   'arraysort', 'arrayreversesort', 'arrayreverse', 'arraydistinct', 'arrayslice', 'arrayuniq', 'arrayzip', 'arrayflatten',
-  'arrayenumerate', 'arrayelement', 'arraypushback', 'arraypushfront', 'arraypopback', 'arraypopfront', 'arrayresize', 'arrayconcat',
+  'arrayenumerate', 'arrayelement', 'arraypushback', 'arraypushfront', 'arraypopback', 'arraypopfront', 'arrayconcat',
   'arrayremove', 'arrayintersect', 'arrayexcept', 'arrayunion', 'has', 'hasall', 'hasany', 'hassubstr', 'indexof', 'countequal',
   'empty', 'notempty', 'isnull', 'isnotnull', 'splitbychar', 'splitbystring', 'position', 'positioncaseinsensitive',
   'replace', 'replaceall', 'replaceone', 'substring', 'substr', 'trim', 'trimboth', 'trimleft', 'trimright', 'reverse',
@@ -21466,19 +21442,30 @@ function preparedCall(
 function prepareFamilyCall(
   name: string, args: readonly Expression[], columnTypes: ReadonlyMap<string, DataType>, hasParameters: boolean,
 ): PreparedCall | undefined {
-  return prepareCall({
+  return prepareCall(familyCallSite(name, args, columnTypes, hasParameters));
+}
+
+function familyCallSite(
+  name: string, args: readonly Expression[], columnTypes: ReadonlyMap<string, DataType>, hasParameters: boolean,
+): CallSite {
+  // Some families only inspect the source type. Avoid resolving the target or unused arguments.
+  let types: readonly (DataType | undefined)[] | undefined;
+  let constants: readonly boolean[] | undefined;
+  let hashedTypes: readonly (DataType | undefined)[] | undefined;
+  return {
     name, args, hasParameters,
-    types: args.map((argument) => inferExpressionType(argument, columnTypes)),
+    get types() { return types ??= args.map((argument) => inferExpressionType(argument, columnTypes)); },
+    get constants() { return constants ??= args.map(isConstantWindowArgument); },
+    get hashedTypes() { return hashedTypes ??= hashArgumentTypes(args, columnTypes); },
+    get sourceType() { return args[0] === undefined ? undefined : inferExpressionType(args[0], columnTypes); },
     isConstant: isConstantWindowArgument,
     constant: (argument) => evaluate(argument, {}, [], columnTypes),
     isEnabled: (setting) => expressionSettings.getStore()?.settings.get(setting) === true,
     text: (value, type) => formatClickHouseText(value, type, false),
     convertedText: (value, type) => formatSqlValueText(value, type, false),
-    hashedType: (argument, type) => argument.kind === 'literal' && argument.value === null ? 'Nullable(Nothing)'
-      : type?.includes('Interval') ? withIntervalBytes(type) : type,
     intervalBytes,
-    checkConcat: () => { stringConcatResultType(name, args, columnTypes, hasParameters); },
-  });
+    concatType: () => stringConcatResultType(name, args, columnTypes, hasParameters),
+  };
 }
 
 function isStringType(type: DataType | undefined): boolean {
@@ -21641,6 +21628,8 @@ function scalarFunctionContext(name: string): FunctionContext {
       };
     },
     commonType: (types) => commonUnionTypes(types),
+    commonElementType: arraySetElementType,
+    elementConverter,
     expression: (expression, columns) => {
       const type = inferExpressionType(expression, columns);
       if (type === undefined) throw new Error(`Cannot infer the type of ${expressionName(expression)}`);
@@ -23439,96 +23428,6 @@ function evaluateCommonFunction(
     };
     return extract ? entries.filter(matches) : Number(entries.some(matches));
   }
-  if (name === 'arrayrotateleft' || name === 'arrayrotateright') {
-    if (args.length !== 2) throw new Error(`${name} expects an Array and a count`);
-    const value = evaluate(args[0]!, row, groupRows, columnTypes);
-    const count = evaluate(args[1]!, row, groupRows, columnTypes);
-    const sourceType = inferExpressionType(args[0]!, columnTypes);
-    const countType = inferExpressionType(args[1]!, columnTypes);
-    if (sourceType === undefined || !isArrayDataType(sourceType)) throw new Error(`${name} expects an Array`);
-    if (!isArrayTransformCountType(countType)) throw new Error(`${name} expects a non-nullable integer count`);
-    if (value === null) return null;
-    if (!Array.isArray(value)) throw new Error(`${name} expects an Array`);
-    const amount = arrayTransformCount(count, countType, name);
-    if (value.length === 0) return [];
-    const length = BigInt(value.length);
-    const signedLeft = name === 'arrayrotateleft' ? amount : -amount;
-    const offset = Number(((signedLeft % length) + length) % length);
-    return [...value.slice(offset), ...value.slice(0, offset)];
-  }
-  if (name === 'arrayshiftleft' || name === 'arrayshiftright') {
-    if (args.length < 2 || args.length > 3) throw new Error(`${name} expects an Array, a count, and an optional default`);
-    const value = evaluate(args[0]!, row, groupRows, columnTypes);
-    const count = evaluate(args[1]!, row, groupRows, columnTypes);
-    const sourceType = inferExpressionType(args[0]!, columnTypes);
-    const countType = inferExpressionType(args[1]!, columnTypes);
-    if (sourceType === undefined || !isArrayDataType(sourceType)) throw new Error(`${name} expects an Array`);
-    if (!isArrayTransformCountType(countType)) throw new Error(`${name} expects a non-nullable integer count`);
-    const elementType = removeLowCardinalityFromType(arrayElementDataType(sourceType));
-    let fill: unknown;
-    if (args[2] === undefined) {
-      if (elementType === 'Nothing') throw new Error(`${name} cannot fill an Array(Nothing)`);
-      fill = defaultValueForStorageType(elementType);
-    } else {
-      const fillValue = evaluate(args[2], row, groupRows, columnTypes);
-      if (fillValue === null) return null;
-      const fillType = inferExpressionType(args[2], columnTypes) ??
-        (args[2].kind === 'literal' && args[2].value === null ? 'Nullable(Nothing)' : undefined);
-      const commonType = fillType === undefined ? undefined : arraySetElementType(elementType, fillType);
-      if (commonType !== elementType) throw new Error(`${name} default must have the Array element type ${elementType}`);
-      fill = elementConverter(fillType, elementType)(fillValue);
-    }
-    if (value === null) return null;
-    if (!Array.isArray(value)) throw new Error(`${name} expects an Array`);
-    const amount = arrayTransformCount(count, countType, name);
-    if (value.length === 0 || amount === 0n) return [...value];
-    const shiftLeft = name === 'arrayshiftleft' ? amount >= 0n : amount < 0n;
-    const countMagnitude = amount < 0n ? -amount : amount;
-    const shifted = Number(countMagnitude > BigInt(value.length) ? BigInt(value.length) : countMagnitude);
-    const fillValues = Array.from({ length: shifted }, () => fill);
-    if (shiftLeft) return [...value.slice(shifted), ...fillValues];
-    return [...fillValues, ...value.slice(0, value.length - shifted)];
-  }
-  if (name === 'arrayresize') {
-    if (args.length < 2 || args.length > 3) throw new Error('arrayResize expects an Array, a size, and an optional extender');
-    const value = evaluate(args[0]!, row, groupRows, columnTypes);
-    const size = evaluate(args[1]!, row, groupRows, columnTypes);
-    const sourceType = inferExpressionType(args[0]!, columnTypes);
-    const sizeType = inferExpressionType(args[1]!, columnTypes);
-    if (sourceType === undefined || !isArrayDataType(sourceType)) throw new Error('arrayResize expects an Array');
-    if (!isArrayTransformCountType(sizeType, true)) throw new Error('arrayResize expects a numeric size');
-    if (value === null) return null;
-    if (!Array.isArray(value)) throw new Error('arrayResize expects an Array');
-    const signedSize = arrayTransformCount(size, sizeType, 'arrayResize', true);
-    const targetLength = signedSize < 0n ? -signedSize : signedSize;
-    const sourceElementType = arrayElementDataType(sourceType);
-    let outputElementType = sourceElementType;
-    let extenderValue: unknown;
-    let extenderType: DataType | undefined;
-    if (args[2] !== undefined) {
-      extenderValue = evaluate(args[2], row, groupRows, columnTypes);
-      extenderType = inferExpressionType(args[2], columnTypes) ??
-        (args[2].kind === 'literal' && args[2].value === null ? 'Nullable(Nothing)' : undefined);
-      const commonType = extenderType === undefined ? undefined : arraySetElementType(sourceElementType, extenderType);
-      if (commonType === undefined) throw new Error('arrayResize extender has an incompatible type');
-      outputElementType = commonType;
-    }
-    checkArrayResizeAllocation(targetLength, outputElementType);
-    if (targetLength > BigInt(value.length) && outputElementType === 'Nothing' && extenderValue === undefined) {
-      throw new Error('Cannot resize Array(Nothing) because it has no default element value');
-    }
-    const output = value.map(elementConverter(sourceElementType, outputElementType));
-    const currentLength = BigInt(output.length);
-    const target = Number(targetLength);
-    const fillValue = args[2] === undefined
-      ? defaultValueForType(outputElementType)
-      : elementConverter(extenderType, outputElementType)(extenderValue);
-    if (targetLength <= currentLength) {
-      return signedSize < 0n ? output.slice(output.length - target) : output.slice(0, target);
-    }
-    const extension = Array.from({ length: target - output.length }, () => fillValue);
-    return signedSize < 0n ? [...extension, ...output] : [...output, ...extension];
-  }
   if (name === 'arrayconcat') {
     if (args.length < 1) throw new Error('arrayConcat expects at least one Array argument');
     const arrays = args.map((argument) => evaluate(argument, row, groupRows, columnTypes));
@@ -23559,27 +23458,6 @@ function evaluateCommonFunction(
     return value.filter((item) => !arrayFunctionValuesEqual(
       convertItem(item), convertedCandidate, commonType,
     ));
-  }
-  if (name === 'arrayremoveat') {
-    if (args.length !== 2) throw new Error('arrayRemoveAt expects an Array and an index');
-    const value = evaluate(args[0]!, row, groupRows, columnTypes);
-    const index = evaluate(args[1]!, row, groupRows, columnTypes);
-    const sourceType = inferExpressionType(args[0]!, columnTypes);
-    const indexType = inferExpressionType(args[1]!, columnTypes);
-    if (isNullExpression(args[0]!, sourceType)) return null;
-    if (sourceType === undefined || !isArrayDataType(sourceType)) throw new Error('arrayRemoveAt expects an Array');
-    if (indexType === undefined || isNullableType(indexType) ||
-        !/^(?:U?Int(?:8|16|32|64)|Bool)$/.test(indexType)) {
-      throw new Error('arrayRemoveAt expects a non-nullable integer index');
-    }
-    if (value === null) return null;
-    if (!Array.isArray(value)) throw new Error('arrayRemoveAt expects an Array');
-    if (index === null) throw new Error('arrayRemoveAt expects a non-nullable integer index');
-    const indexValue = arrayTransformCount(index, indexType, 'arrayRemoveAt');
-    if (indexValue === 0n) throw new Error('Array indices are 1-based');
-    const zeroBasedIndex = indexValue > 0n ? indexValue - 1n : BigInt(value.length) + indexValue;
-    if (zeroBasedIndex < 0n || zeroBasedIndex >= BigInt(value.length)) return [...value];
-    return value.filter((_item, position) => BigInt(position) !== zeroBasedIndex);
   }
   if (name === 'arrayrocauc' || name === 'arrayauc' || name === 'arrayaucpr' || name === 'arrayprauc') {
     const resolved = resolveArrayAucFunction(name, args, columnTypes);
@@ -28850,16 +28728,6 @@ function isConstantWindowArgument(expression: Expression): boolean {
   }
 }
 
-function stringShingleCallType(
-  name: string, args: readonly Expression[], columns: ReadonlyMap<string, DataType>, hasParameters: boolean,
-): DataType | undefined {
-  const types = args.map((argument) => inferExpressionType(argument, columns));
-  const constants = args.map(isConstantWindowArgument);
-  const options = args.map((argument, index) => index === 0 || !constants[index] || types.includes('Nullable(Nothing)')
-    ? undefined : evaluate(argument, {}, [], columns));
-  return stringShingleHashType(name, types, constants, options, hasParameters);
-}
-
 function isConstantTableArgument(expression: Expression): boolean {
   switch (expression.kind) {
     case 'literal':
@@ -30063,101 +29931,11 @@ function ownFunctionCallType(
     return textSearchCallType(expression.name, expression.arguments, expression.arguments.map((argument) =>
       inferExpressionType(argument, columnTypes)), columnTypes, expression.parameters !== undefined);
   }
-  if (isBitFunction(expression.name)) {
-    return bitFunctionType(expression.name, expression.arguments.map((argument) =>
-      inferExpressionType(argument, columnTypes)), expression.parameters !== undefined);
-  }
-  if (isIpFunction(expression.name)) {
-    if (expression.name === 'cutipv6' && expression.arguments.slice(1).some((argument) => !isConstantWindowArgument(argument))) {
-      throw new Error('cutIPv6 tail lengths must be constant');
-    }
-    return ipFunctionType(expression.name, expression.arguments.map((argument) =>
-      inferExpressionType(argument, columnTypes)), expression.parameters !== undefined);
-  }
-  if (isStringPatternFunction(expression.name)) {
-    return stringPatternFunctionType(expression.name, expression.arguments.map((argument) =>
-      inferExpressionType(argument, columnTypes)), expression.parameters !== undefined);
-  }
-  if (isStringSlicingFunction(expression.name)) {
-    return stringSlicingFunctionType(expression.name, expression.arguments.map((argument) =>
-      inferExpressionType(argument, columnTypes)), expression.arguments.map(isConstantWindowArgument),
-    expression.parameters !== undefined);
-  }
-  if (isStringPaddingFunction(expression.name)) {
-    return stringPaddingFunctionType(expression.name, expression.arguments.map((argument) =>
-      inferExpressionType(argument, columnTypes)), expression.arguments.map(isConstantWindowArgument),
-    expression.parameters !== undefined);
-  }
-  if (isStringTranslateFunction(expression.name)) {
-    return stringTranslateFunctionType(expression.name, expression.arguments.map((argument) =>
-      inferExpressionType(argument, columnTypes)), expression.arguments.map(isConstantWindowArgument),
-    expression.parameters !== undefined);
-  }
-  if (isStringOverlayFunction(expression.name)) {
-    return stringOverlayFunctionType(expression.name, expression.arguments.map((argument) =>
-      inferExpressionType(argument, columnTypes)), expression.arguments.map(isConstantWindowArgument),
-    expression.parameters !== undefined);
-  }
-  if (isStringRepeatFunction(expression.name)) {
-    return stringRepeatFunctionType(expression.name, expression.arguments.map((argument) =>
-      inferExpressionType(argument, columnTypes)), expression.arguments.map(isConstantWindowArgument),
-    expression.parameters !== undefined);
-  }
-  if (isStringCompareFunction(expression.name)) {
-    return stringCompareFunctionType(expression.name, expression.arguments.map((argument) =>
-      inferExpressionType(argument, columnTypes)), expression.arguments.map(isConstantWindowArgument),
-    expression.parameters !== undefined);
-  }
-  if (isStringCapitalizationFunction(expression.name)) {
-    return stringCapitalizationFunctionType(expression.name, expression.arguments.map((argument) =>
-      inferExpressionType(argument, columnTypes)), expression.parameters !== undefined);
-  }
-  if (isStringConcatFunction(expression.name)) {
-    return stringConcatResultType(expression.name, expression.arguments, columnTypes, expression.parameters !== undefined);
-  }
-  if (isStringFormatFunction(expression.name)) {
-    return stringFormatFunctionType(expression.arguments.map((argument) => inferExpressionType(argument, columnTypes)),
-      expression.arguments.map(isConstantWindowArgument), expression.parameters !== undefined);
-  }
-  if (expression.name === 'printf') {
-    return stringPrintfFunctionType(expression.arguments.map((argument) => inferExpressionType(argument, columnTypes)),
-      expression.arguments.map(isConstantWindowArgument), expression.parameters !== undefined);
-  }
-  if (isStringValidityFunction(expression.name)) {
-    return stringValidityFunctionType(expression.name,
-      expression.arguments.map((argument) => inferExpressionType(argument, columnTypes)), expression.parameters !== undefined);
-  }
   if (isStringBoundarySearch(expression.name)) {
     return stringBoundaryCallType(expression.name, expression.arguments, columnTypes, expression.parameters !== undefined);
   }
-  if (isStringCountingFunction(expression.name)) {
-    return stringCountingFunctionType(expression.name, expression.arguments.map((argument) =>
-      inferExpressionType(argument, columnTypes)), expression.arguments.map(isConstantWindowArgument),
-    expression.parameters !== undefined);
-  }
-  if (isStringDistanceFunction(expression.name)) {
-    return stringDistanceFunctionType(expression.name, expression.arguments.map((argument) =>
-      inferExpressionType(argument, columnTypes)), expression.arguments.map(isConstantWindowArgument),
-    expression.parameters !== undefined);
-  }
-  if (isStringShingleHash(expression.name)) {
-    return stringShingleCallType(expression.name, expression.arguments, columnTypes, expression.parameters !== undefined);
-  }
-  if (isHashFunction(expression.name)) {
-    return hashFunctionType(expression.name, hashArgumentTypes(expression.arguments, columnTypes),
-      expression.arguments.map(isConstantWindowArgument), expression.parameters !== undefined);
-  }
-  if (isReinterpretFunction(expression.name)) {
-    const argument = expression.arguments[0];
-    const type = argument === undefined ? undefined : inferExpressionType(argument, columnTypes);
-    return reinterpretFunctionType(expression.name, type, argument?.kind === 'literal' && argument.value === null,
-      expression.arguments.length, reinterpretTypeName(expression.arguments[1], columnTypes), expression.parameters !== undefined);
-  }
-  if (isEncodingFunction(expression.name)) {
-    const argument = expression.arguments[0];
-    const type = argument === undefined ? undefined : inferExpressionType(argument, columnTypes);
-    return encodingFunctionType(expression.name, type, argument?.kind === 'literal' && argument.value === null,
-      expression.arguments.length, expression.parameters !== undefined);
+  if (isPreparedFunction(expression.name)) {
+    return preparedCallType(familyCallSite(expression.name, expression.arguments, columnTypes, expression.parameters !== undefined));
   }
   if (expression.name === 'generaterandomstructure') {
     validateRandomStructureArguments(expression.arguments, expression.parameters !== undefined);
@@ -30917,16 +30695,6 @@ function ownFunctionCallType(
       : new ClickHouseError('NO_COMMON_TYPE', `There is no supertype for types ${elementType}, ${candidateType} ` +
         'because some of them are String/FixedString/Enum and some of them are not');
   }
-  if (expression.name === 'arrayremoveat') {
-    if (expression.arguments.length !== 2) return undefined;
-    const sourceType = inferExpressionType(expression.arguments[0]!, columnTypes);
-    const indexType = inferExpressionType(expression.arguments[1]!, columnTypes);
-    if (isNullExpression(expression.arguments[0]!, sourceType)) return 'Nullable(Nothing)';
-    return sourceType !== undefined && isArrayDataType(sourceType) && indexType !== undefined &&
-      !isNullableType(indexType) && /^(?:U?Int(?:8|16|32|64)|Bool)$/.test(indexType)
-      ? sourceType
-      : undefined;
-  }
   if (expression.name === 'arraylevenshteindistance' || expression.name === 'arraylevenshteindistanceweighted') {
     const weighted = expression.name === 'arraylevenshteindistanceweighted';
     if (expression.arguments.length !== (weighted ? 4 : 2)) return undefined;
@@ -30947,47 +30715,6 @@ function ownFunctionCallType(
   if (['arrayrocauc', 'arrayauc', 'arrayaucpr', 'arrayprauc'].includes(expression.name)) {
     resolveArrayAucFunction(expression.name, expression.arguments, columnTypes);
     return 'Float64';
-  }
-  if (expression.name === 'arrayrotateleft' || expression.name === 'arrayrotateright') {
-    if (expression.arguments.length !== 2) return undefined;
-    const sourceType = inferExpressionType(expression.arguments[0]!, columnTypes);
-    const countType = inferExpressionType(expression.arguments[1]!, columnTypes);
-    return sourceType !== undefined && isArrayDataType(sourceType) && isArrayTransformCountType(countType)
-      ? sourceType
-      : undefined;
-  }
-  if (expression.name === 'arrayshiftleft' || expression.name === 'arrayshiftright') {
-    if (expression.arguments.length < 2 || expression.arguments.length > 3) return undefined;
-    const sourceType = inferExpressionType(expression.arguments[0]!, columnTypes);
-    const countType = inferExpressionType(expression.arguments[1]!, columnTypes);
-    if (sourceType === undefined || !isArrayDataType(sourceType) || !isArrayTransformCountType(countType)) return undefined;
-    if (expression.arguments[2] === undefined) return sourceType;
-    const fill = expression.arguments[2]!;
-    if (fill.kind === 'literal' && fill.value === null) return 'Nullable(Nothing)';
-    const fillType = inferExpressionType(fill, columnTypes) ??
-      (fill.kind === 'literal' && fill.value === null ? 'Nullable(Nothing)' : undefined);
-    const element = removeLowCardinalityFromType(arrayElementDataType(sourceType));
-    return fillType !== undefined && arraySetElementType(element, fillType) === element ? sourceType : undefined;
-  }
-  if (expression.name === 'arrayresize') {
-    if (expression.arguments.length < 2 || expression.arguments.length > 3) return undefined;
-    const sourceType = inferExpressionType(expression.arguments[0]!, columnTypes);
-    const sizeType = inferExpressionType(expression.arguments[1]!, columnTypes);
-    if (sourceType === undefined || !isArrayDataType(sourceType) || !isArrayTransformCountType(sizeType, true)) {
-      return undefined;
-    }
-    let elementType = arrayElementDataType(sourceType);
-    const extender = expression.arguments[2];
-    if (extender !== undefined) {
-      const extenderType = inferExpressionType(extender, columnTypes) ??
-        (extender.kind === 'literal' && extender.value === null ? 'Nullable(Nothing)' : undefined);
-      if (extenderType === undefined) return undefined;
-      const commonType = arraySetElementType(elementType, extenderType);
-      if (commonType === undefined) return undefined;
-      elementType = commonType;
-    }
-    const resultType = `Array(${elementType})`;
-    return isDataType(resultType) ? resultType : undefined;
   }
   if (['arrayintersect', 'arrayexcept', 'arrayunion', 'array_union', 'arraysymmetricdifference', 'arrayjaccardindex']
     .includes(expression.name)) {
@@ -32128,37 +31855,6 @@ function arraySetCommonElementType(types: readonly DataType[]): DataType | undef
     if (common === undefined) return undefined;
   }
   return common;
-}
-
-/** Whether a function takes the type as a number of elements. A size can be a fraction, a number of places can be missing. */
-function isArrayTransformCountType(type: DataType | undefined, allowFloat = false): type is DataType {
-  if (type === undefined) return false;
-  const plain = removeLowCardinalityFromType(type);
-  return allowFloat ? /^(?:U?Int(?:8|16|32|64)|Bool|Float32|Float64)$/.test(plain)
-    : /^(?:Nullable\()?(?:U?Int(?:8|16|32|64)|Bool)\)?$/.test(plain);
-}
-
-function arrayTransformCount(value: unknown, type: DataType, label: string, allowFloat = false): bigint {
-  if (!isArrayTransformCountType(type, allowFloat)) throw new Error(`${label} expects a non-nullable integer`);
-  if (value === null) return 0n;
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'boolean') return BigInt(value);
-  if (typeof value === 'number' && Number.isFinite(value) && (allowFloat || Number.isSafeInteger(value))) {
-    return BigInt(allowFloat ? Math.trunc(value) : value);
-  }
-  throw new Error(`${label} expects a non-nullable integer`);
-}
-
-function checkArrayResizeAllocation(length: bigint, elementType: DataType): void {
-  if (length > 0xffff_ffffn) throw new Error('arrayResize exceeds the maximum supported JavaScript array length');
-  if (length <= 10_000n) return;
-  const heap = getHeapStatistics();
-  const available = Math.min(heap.heap_size_limit - heap.used_heap_size, process.availableMemory());
-  const baseType = nullableTypeBase(elementType);
-  const wide = /^(?:U?Int)(?:64|128|256|512)$/.test(baseType) || decimalTypeInfo(baseType) !== undefined;
-  if (length * (wide ? 24n : 8n) > BigInt(Math.max(0, Math.floor(available / 2)))) {
-    throw new Error('arrayResize exceeds available runtime memory');
-  }
 }
 
 function checkNestedArrayAllocation(rows: number, width: number, elementType: DataType): void {

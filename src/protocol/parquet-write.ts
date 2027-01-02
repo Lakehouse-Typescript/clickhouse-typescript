@@ -1,10 +1,16 @@
 import * as arrow from 'arrow-typescript';
+import { readCompactStruct, wireList, wireStructures, type SchemaElement } from 'parquet-typescript/format';
 import {
-  parquetThrift, type parquetTypes, parquetWriteByte, parquetWriteCompression, parquetWriteFile, parquetWriteFragments,
-} from 'parquet-typescript/internal';
+  appendColumnFragments,
+  ByteWriter,
+  encodeColumnFragment,
+  finishParquetFile,
+  parquetWriteCompression,
+  ParquetWriter,
+} from 'parquet-typescript/write';
 import type { ColumnarOutputSettings } from './columnar.js';
 
-type Element = parquetTypes.SchemaElement;
+type Element = SchemaElement;
 type Conversion = (value: unknown) => unknown;
 interface ColumnPlan {
   schema: Element[];
@@ -107,9 +113,9 @@ function primitiveColumn(type: arrow.Primitive, column: PrimitiveColumn): Column
 function checkEmptyFooter(data: Buffer): void {
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const offset = data.length - 8 - data.readUInt32LE(data.length - 8);
-  const footer = parquetThrift.readCompactStruct({ view, offset });
-  const key = parquetThrift.wireStructures(footer.field_5, 'key_value_metadata')[0]?.field_1;
-  if (!(key instanceof Uint8Array) || footer.field_3 !== 0n || parquetThrift.wireList(footer.field_4)?.length !== 0) { return; }
+  const footer = readCompactStruct({ view, offset });
+  const key = wireStructures(footer.field_5, 'key_value_metadata')[0]?.field_1;
+  if (!(key instanceof Uint8Array) || footer.field_3 !== 0n || wireList(footer.field_4)?.length !== 0) { return; }
   const end = key.byteOffset - data.byteOffset;
   // num_rows = 0, row_groups = [], key_value_metadata = [{key: "ARROW:schema", ...}]
   if (data.subarray(end - 8, end).equals(Buffer.from([0x16, 0, 0x19, 3, 0x19, 0x1c, 0x18, 12]))) {
@@ -125,11 +131,11 @@ export function writeTable(table: arrow.Table, settings: ColumnarOutputSettings)
   const plans = table.schema.fields.map(plan);
   const schema: Element[] = [{ name: 'schema', num_children: plans.length }, ...plans.flatMap(p => p.schema)];
   const leaves = schema.filter(element => element.type);
-  const output = new parquetWriteByte.ByteWriter();
+  const output = new ByteWriter();
   // The standard Arrow schema message preserves timezone names absent from Parquet timestamps.
   const message = arrow.tableToIPC(new arrow.Table(table.schema, []), 'stream').subarray(0, -8);
-  const writer = new parquetWriteFile.ParquetWriter({
-    writer: output, schema, ...parquetWriteCompression.parquetWriteCompression(properties, false).file,
+  const writer = new ParquetWriter({
+    writer: output, schema, ...parquetWriteCompression(properties, false).file,
     kvMetadata: [{ key: 'ARROW:schema', value: Buffer.from(message).toString('base64') }],
   });
   for (const batch of table.batches) {
@@ -142,7 +148,7 @@ export function writeTable(table: arrow.Table, settings: ColumnarOutputSettings)
         for (let j = 0; j < count; j++) { data[j] = encode(vector.get(start + j)); }
         return { name: table.schema.fields[i]!.name, data };
       });
-      const group = parquetWriteFragments.encodeColumnFragment({ schema, columns, count, properties });
+      const group = encodeColumnFragment({ schema, columns, count, properties });
       // Older writers compare signed words. An inverted unsigned range would
       // cause predicate pushdown to skip matching rows. Keep the null count.
       group.group.columns.forEach(({ meta_data }, i) => {
@@ -155,10 +161,10 @@ export function writeTable(table: arrow.Table, settings: ColumnarOutputSettings)
           meta_data.statistics = { null_count: stats.null_count };
         }
       });
-      parquetWriteFragments.appendColumnFragments(writer, [group], count, BigInt(group.bytes.length), false);
+      appendColumnFragments(writer, [group], count, BigInt(group.bytes.length), false);
     }
   }
-  parquetWriteFragments.finishParquetFile(writer, [], properties);
+  finishParquetFile(writer, [], properties);
   const data = Buffer.from(output.takeBuffer());
   if (!table.numRows) { checkEmptyFooter(data); }
   return data;

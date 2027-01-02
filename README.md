@@ -1,4 +1,4 @@
-# ClickHouse TypeScript
+# ClickHouse TypeScript - Run analytical SQL on files and MergeTree tables
 
 Run ClickHouse SQL over local files and MergeTree tables in Node.js. The TypeScript engine stores tables on disk and serves queries over HTTP or the ClickHouse Native TCP protocol.
 

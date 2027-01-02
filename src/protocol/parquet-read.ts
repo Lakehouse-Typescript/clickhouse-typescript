@@ -1,6 +1,7 @@
 import * as arrow from 'arrow-typescript';
 import { readParquetLayout, type ParquetFileLayout } from 'parquet-typescript';
-import { parquetReadBuffer, parquetReadChunks, parquetSchema, type parquetTypes } from 'parquet-typescript/internal';
+import { parquetListElement, type ColumnData } from 'parquet-typescript/format';
+import { parquetBytesBuffer, readParquetChunks } from 'parquet-typescript/read';
 
 type Node = ParquetFileLayout['tree'];
 interface Plan {
@@ -63,7 +64,7 @@ function column(node: Node, hint?: arrow.Field): Plan {
   });
   const original = typeof hint?.type === 'object' ? hint.type : undefined;
   if (annotation === 'LIST') {
-    const child = parquetSchema.parquetListElement(node);
+    const child = parquetListElement(node);
     if (!child) { throw new Error('Invalid Parquet list'); }
     const item = column(child, original && 'child' in original ? original.child : undefined);
     return field({ kind: 'list', child: item.field }, value => (value as unknown[]).map(item.decode));
@@ -181,7 +182,7 @@ function arrowHints(layout: ParquetFileLayout): ReadonlyMap<string, arrow.Field>
 }
 
 function recordBatches(
-  schema: arrow.Schema, plans: Plan[], columns: parquetTypes.ColumnData[][], count: number,
+  schema: arrow.Schema, plans: Plan[], columns: ColumnData[][], count: number,
 ): arrow.RecordBatch[] {
   const first = columns[0]!;
   let aligned = true;
@@ -239,9 +240,9 @@ export async function readTable(input: Uint8Array, options: ReadOptions = {}): P
     const count = Number(layout.metadata.num_rows);
     if (!Number.isSafeInteger(count) || count < 0) { throw new Error('Invalid Parquet row count'); }
     if (!plans.length) { return new arrow.Table(schema, [new arrow.RecordBatch(schema, [], count)]); }
-    const chunks = await parquetReadChunks.readParquetChunks({
+    const chunks = await readParquetChunks({
       columns: plans.map(({ field }) => field.name),
-      file: parquetReadBuffer.parquetBytesBuffer(input), metadata: layout.metadata,
+      file: parquetBytesBuffer(input), metadata: layout.metadata,
     });
     const columns = plans.map(({ field }) => chunks.get(field.name) ?? []);
     return new arrow.Table(schema, recordBatches(schema, plans, columns, count));

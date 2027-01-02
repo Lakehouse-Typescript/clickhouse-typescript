@@ -8,7 +8,7 @@ import test from 'node:test';
 import * as arrow from 'arrow-typescript';
 import { tableFromIPC } from 'arrow-typescript';
 import { readParquetLayout } from 'parquet-typescript';
-import { parquetFooter } from 'parquet-typescript/internal';
+import { parseParquetFooter } from 'parquet-typescript/read';
 import { readTable } from '../dist/protocol/parquet-read.js';
 import { writeTable } from '../dist/protocol/parquet-write.js';
 import { decodeParquet, encodeParquet } from '../dist/protocol/parquet.js';
@@ -182,7 +182,7 @@ test('Parquet preserves unsigned extrema, large decimals, and named timezones ac
   });
   const file = writeTable(source, { rowGroupSize: 2 });
   const footer = file.subarray(file.length - 8 - file.readUInt32LE(file.length - 8), -8);
-  const { metadata } = parquetFooter.parseParquetFooter(footer);
+  const { metadata } = parseParquetFooter(footer);
   assert.deepEqual(metadata.row_groups.map(group => group.num_rows), [2n, 1n]);
   for (const [i, length] of [8, 4].entries()) {
     const stats = metadata.row_groups[0].columns[i].meta_data.statistics;
